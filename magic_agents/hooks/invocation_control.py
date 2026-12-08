@@ -61,9 +61,15 @@ def error_code(error):
     # Keep safe provider classifications when a failed LLM crosses an Inner
     # Flow boundary. Its exception cause and provider body are not portable.
     from magic_llm.engine.attempt_control import ProviderAttemptControlError
-    from magic_llm.util.provider_errors import provider_error_detail
+    from magic_llm.exception.ChatException import RequestValidationError
+    from magic_llm.util.provider_errors import MESSAGES, provider_error_detail
     if isinstance(error, ProviderAttemptControlError):
         return provider_error_detail(error)['code']
+    # A request refused by the caller's own limits names which limit it passed
+    # (EXECUTION_INPUT_LIMIT_EXCEEDED). Keep that across an Inner Flow boundary
+    # too; any other validation code stays unclassified.
+    if isinstance(error, RequestValidationError) and getattr(error, 'code', None) in MESSAGES:
+        return error.code
     return None
 
 

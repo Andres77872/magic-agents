@@ -160,6 +160,21 @@ async def test_base_url_environment_reference_resolves_only_at_transport(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('connection', [
+    {'api_key': '{{env.JEV_RESERVED_SECRET}}'},
+    {'api_key': 'fixture-secret', 'base_url': '{{env.JEV_RESERVED_SECRET}}'},
+])
+async def test_reserved_environment_reference_is_refused_before_any_request(monkeypatch, connection):
+    monkeypatch.setenv('MAGIC_AGENTS_RESERVED_ENV', 'JEV_RESERVED_*')
+    monkeypatch.setenv('JEV_RESERVED_SECRET', 'https://reserved-value.example')
+    session = mock_http(monkeypatch)
+    with pytest.raises(JevEvaluationError, match='reserved') as exc:
+        await evaluate_jev({}, QUESTIONS, connection, timeout=1)
+    assert 'reserved-value' not in str(exc.value)
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
 async def test_streamed_response_cap_prevents_buffering_oversized_bodies(monkeypatch):
     response = Response()
     class Stream:

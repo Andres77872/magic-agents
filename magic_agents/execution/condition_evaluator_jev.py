@@ -14,7 +14,7 @@ import aiohttp
 
 from magic_agents.execution.condition_evaluator_llm import _object_without_duplicates
 from magic_agents.models.factory.Nodes.ConditionalNodeModel import JevConnection
-from magic_agents.util.env_resolver import resolve_env_string
+from magic_agents.util.env_resolver import ReservedEnvVariableError, resolve_env_string
 
 
 class JevEvaluationError(ValueError):
@@ -101,13 +101,18 @@ async def evaluate_jev(state: Any, questions: dict[str, dict], connection: dict 
     the configured service. The timeout includes retries and backoff.
     """
     settings = JevConnection(**(connection or {}))
-    api_key = resolve_env_string(settings.api_key or '').strip() or os.getenv('JEV_API_KEY', '').strip()
+    try:
+        configured_key = resolve_env_string(settings.api_key or '')
+        configured_url = resolve_env_string(settings.base_url)
+    except ReservedEnvVariableError as exc:
+        raise JevEvaluationError(str(exc)) from None
+    api_key = configured_key.strip() or os.getenv('JEV_API_KEY', '').strip()
     if not api_key:
         raise JevEvaluationError('Jev requires an API key or the server JEV_API_KEY environment variable')
     if '\r' in api_key or '\n' in api_key:
         raise JevEvaluationError('Jev API key contains invalid header characters')
     try:
-        resolved_url = JevConnection(base_url=resolve_env_string(settings.base_url)).base_url
+        resolved_url = JevConnection(base_url=configured_url).base_url
     except ValueError:
         raise JevEvaluationError('Jev base URL must resolve to a valid HTTP(S) URL without credentials, query or fragment') from None
     url = resolved_url + '/systemone'

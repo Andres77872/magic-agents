@@ -375,3 +375,15 @@ async def test_graph_lifecycle_paths_name_the_graph_scope_only(method, kwargs):
         await getattr(hook, method)(context(), **kwargs)
     assert [event["source_node_path"] for event in sink.events] == [[], ["outer"], ["outer", "inner"]]
     assert all("node_id" not in event["content"] for event in sink.events)
+
+
+def test_a_request_refused_by_the_callers_own_limit_keeps_its_typed_code():
+    """EXECUTION_INPUT_LIMIT_EXCEEDED must survive as a node's error code; other validation codes stay unclassified."""
+    from magic_agents.hooks.invocation_control import error_code
+    from magic_llm.exception.ChatException import ChatException, RequestValidationError
+
+    limit = RequestValidationError(ChatException('Execution request is outside its limits',
+                                                 error_code='EXECUTION_INPUT_LIMIT_EXCEEDED'))
+    assert error_code(limit) == 'EXECUTION_INPUT_LIMIT_EXCEEDED'
+    assert error_code(RequestValidationError(ChatException('x', error_code='EXECUTION_OVERRIDE_FORBIDDEN'))) is None
+    assert error_code(ValueError('untyped')) is None

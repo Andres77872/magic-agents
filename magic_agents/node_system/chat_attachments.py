@@ -9,13 +9,12 @@ import importlib
 import inspect
 import json
 import logging
-import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from magic_agents.util.env_resolver import resolve_env_placeholders
+from magic_agents.util.env_resolver import ReservedEnvVariableError, read_env, resolve_env_placeholders
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +63,7 @@ class ChatAttachmentProcessor:
             if env_name is not None:
                 if not isinstance(env_name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', env_name):
                     raise ValueError('url_env must name a server environment variable')
-                url = os.environ.get(env_name)
+                url = read_env(env_name)
                 if not url:
                     self._warn(f'PDF attachment cache is unavailable: Redis URL environment variable {env_name} is not set.')
                     return None
@@ -82,6 +81,10 @@ class ChatAttachmentProcessor:
             else:
                 raise ValueError('Redis configuration requires url_env, url or host')
             return self._owned_cache
+        except ReservedEnvVariableError as exc:
+            # The message names the variable only, never a value.
+            self._warn(f'PDF attachment cache is unavailable: {exc}.')
+            return None
         except Exception as exc:
             # Redis library exceptions can embed credentials in their text.
             self._warn(f'PDF attachment cache is unavailable: check the Chat node Redis setup ({type(exc).__name__}).')

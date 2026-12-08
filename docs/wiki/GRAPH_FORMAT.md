@@ -160,6 +160,16 @@ That is **21** implemented node types.
 }
 ```
 
+The host can reserve variables a graph must never read, such as its own
+database or service credentials. A `{{env.NAME}}` placeholder or a Chat cache
+`url_env` that names a reserved variable raises `ReservedEnvVariableError`
+instead of resolving. Any other variable resolves as before. Hosts reserve
+names with `magic_agents.util.env_resolver.reserve_env_names(...)`, and
+operators add more names or `*`/`?` globs, separated by commas or whitespace,
+in `MAGIC_AGENTS_RESERVED_ENV`. Neither can remove a reservation, and matching
+ignores case. `find_reserved_env_placeholders(graph)` lets a host reject such a
+graph before running it.
+
 ## Important format nuances
 
 ### Handle overrides live inside `data.handles`

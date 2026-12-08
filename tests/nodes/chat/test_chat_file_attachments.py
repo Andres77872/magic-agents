@@ -207,6 +207,23 @@ async def test_redis_environment_configuration_closed_without_exposing_secrets(m
 
 
 @pytest.mark.asyncio
+async def test_reserved_redis_url_env_is_refused_and_parsing_continues(monkeypatch):
+    parser_mock(monkeypatch)
+    constructor = Mock()
+    monkeypatch.setitem(sys.modules, 'redis.asyncio', SimpleNamespace(Redis=SimpleNamespace(from_url=constructor)))
+    monkeypatch.setenv('MAGIC_AGENTS_RESERVED_ENV', 'MAGIC_CHAT_RESERVED_*')
+    monkeypatch.setenv('MAGIC_CHAT_RESERVED_REDIS_URL', 'redis://:private@internal:6379/0')
+    node = NodeChat(ChatNodeModel(file_cache_redis={'url_env': 'MAGIC_CHAT_RESERVED_REDIS_URL'}))
+    messages = await node.prepare_messages([{'role': 'user', 'content': '',
+        'files': [attachment('native.pdf', b'%PDF-content', 'application/pdf')]}])
+    constructor.assert_not_called()
+    assert messages
+    warnings = node._attachment_processor.warnings
+    assert any('reserved' in warning for warning in warnings)
+    assert 'private' not in str(warnings) and 'private' not in str(node._capture_internal_state())
+
+
+@pytest.mark.asyncio
 async def test_missing_env_configuration_warns_and_parser_cleanup_on_ocr_failure(monkeypatch):
     parser, paths = parser_mock(monkeypatch, markdown=None)
     parser.process_pdf_with_ocr.side_effect = RuntimeError('runtime not installed')

@@ -4,7 +4,7 @@ from typing import Optional
 
 from magic_agents.models.factory.Nodes import ClientNodeModel
 from magic_agents.node_system.Node import Node
-from magic_agents.util.env_resolver import resolve_env_placeholders, resolve_env_string
+from magic_agents.util.env_resolver import ReservedEnvVariableError, resolve_env_placeholders, resolve_env_string
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
 from magic_llm import MagicLLM
 
@@ -122,7 +122,7 @@ class NodeClientLLM(Node):
             self._current_engine = engine
             self._current_model = model
             logger.info("NodeClientLLM:%s client initialized", self.node_id)
-        except ClientConfigurationError as e:
+        except (ClientConfigurationError, ReservedEnvVariableError) as e:
             self.init_error = str(e)
             self.init_error_type = type(e).__name__
             logger.error("NodeClientLLM:%s invalid client configuration: %s", self.node_id, self.init_error)
