@@ -295,18 +295,20 @@ class TestNonStreamingContentDelta:
         ]
         assert len(tool_events) == 1
         envelope = tool_events[0]["content"]["content"]
+        call = {
+            "id": "call-create-deck-1",
+            "type": "function",
+            "function": {
+                "name": "create_deck",
+                "arguments": '{"title":"Tool deck","slides":[]}',
+            },
+        }
         assert envelope == {
             "execution": "client",
             "source": "schema_only",
             "node_id": "llm-tool-call-only",
-            "tool_calls": [{
-                "id": "call-create-deck-1",
-                "type": "function",
-                "function": {
-                    "name": "create_deck",
-                    "arguments": '{"title":"Tool deck","slides":[]}',
-                },
-            }],
+            "tool_calls": [call],
+            "messages": [{"role": "assistant", "content": None, "tool_calls": [call]}],
         }
 
         generated_events = [
@@ -365,7 +367,7 @@ class TestNonStreamingContentDelta:
 # ── No-CHAT Windowing Integration Tests (Task 6.3) ────────────────────────────
 
 class TestNoChatWindowing:
-    """Prove NodeLLM no-CHAT fallback applies STM windowing correctly (spec X3)."""
+    """History written on an llm without a chat: its max_messages windows it (spec X3)."""
 
     def _make_capturing_client(self, mock_response):
         """Build a mock client whose async_generate captures the chat argument."""
@@ -379,12 +381,11 @@ class TestNoChatWindowing:
         mock_client.llm.async_generate = AsyncMock(side_effect=capturing_generate)
         return mock_client, captured_chat
 
-    # ── Test 1: DEFAULT_MAX_MESSAGES=30 applied with no config ─────────────────
+    # ── Test 1: no window unless max_messages is set ──────────────────────────
 
     @pytest.mark.asyncio
-    async def test_default_max_messages_30(self):
-        """No-CHAT path applies DEFAULT_MAX_MESSAGES=30 when no explicit max_messages (L2)."""
-        # 50 history msgs → windowing keeps at most 30 + 1 current turn = 31
+    async def test_no_default_window(self):
+        """Without max_messages the node's history is sent whole: there is no default window."""
         history = [
             {"role": "user", "content": f"history-msg-{i}"} for i in range(50)
         ]
@@ -412,27 +413,10 @@ class TestNoChatWindowing:
 
         assert len(captured_chat) == 1, "async_generate should be called once"
         chat = captured_chat[0]
+        assert [m["content"] for m in chat.messages] == (
+            [f"history-msg-{i}" for i in range(50)] + ["Current turn prompt"])
 
-        user_msgs = [m for m in chat.messages if m["role"] == "user"]
-        # 30 history (default) + 1 current turn = 31
-        assert len(user_msgs) == 31, (
-            f"Expected 31 user messages (30 windowed + 1 turn), got {len(user_msgs)}. "
-            f"All roles: {[m['role'] for m in chat.messages]}"
-        )
-        # Last message must be the current turn
-        assert user_msgs[-1]["content"] == "Current turn prompt", (
-            f"Last user msg should be current turn, got {user_msgs[-1]['content']!r}"
-        )
-        # First history message (msg-0) should NOT appear (dropped by windowing)
-        first_history = next(
-            (m for m in chat.messages if "history-msg-0" in str(m.get("content", ""))),
-            None,
-        )
-        assert first_history is None, (
-            "Oldest history message (msg-0) should have been dropped by windowing"
-        )
-
-    # ── Test 2: Explicit max_messages overrides default ────────────────────────
+    # ── Test 2: Explicit max_messages ──────────────────────────────────────────
 
     @pytest.mark.asyncio
     async def test_explicit_max_messages(self):
@@ -463,17 +447,12 @@ class TestNoChatWindowing:
         async for _ in node.process(chat_log=None):
             pass
 
+        # The chat carries the window; magic-llm applies it when the request is sent.
         chat = captured_chat[0]
-        user_msgs = [m for m in chat.messages if m["role"] == "user"]
-        assert len(user_msgs) == 6, (
-            f"Expected 6 user messages (5 windowed + 1 turn), got {len(user_msgs)}"
-        )
-        # Verify the kept messages are the newest ones
-        kept_contents = [m["content"] for m in user_msgs[:-1]]  # exclude current turn
-        expected_newest = [f"history-msg-{i}" for i in range(15, 20)]
-        assert kept_contents == expected_newest, (
-            f"Expected newest 5 messages, got {kept_contents}"
-        )
+        assert chat.max_messages == 5
+        user_msgs = [m for m in chat.get_messages() if m["role"] == "user"]
+        # Five in all: the current turn and the newest four history messages.
+        assert [m["content"] for m in user_msgs] == [f"history-msg-{i}" for i in range(16, 20)] + ["Turn"]
 
     # ── Test 3: System messages preserved ──────────────────────────────────────
 
@@ -511,8 +490,8 @@ class TestNoChatWindowing:
             pass
 
         chat = captured_chat[0]
-        system_msgs = [m for m in chat.messages if m["role"] == "system"]
-        user_msgs = [m for m in chat.messages if m["role"] == "user"]
+        system_msgs = [m for m in chat.get_messages() if m["role"] == "system"]
+        user_msgs = [m for m in chat.get_messages() if m["role"] == "user"]
 
         # All 3 system messages must be present
         assert len(system_msgs) == 3, (
@@ -522,9 +501,9 @@ class TestNoChatWindowing:
         assert system_msgs[1]["content"] == "system-rule-2"
         assert system_msgs[2]["content"] == "system-rule-3"
 
-        # 10 user msgs from history + 1 current turn = 11
-        assert len(user_msgs) == 11, (
-            f"Expected 11 user msgs (10 windowed + 1 turn), got {len(user_msgs)}"
+        # System messages are not counted; the current turn is: 9 from history + 1 = 10
+        assert len(user_msgs) == 10, (
+            f"Expected 10 user msgs (9 windowed + 1 turn), got {len(user_msgs)}"
         )
 
     # ── Test 4: Last user message preserved ────────────────────────────────────
@@ -560,11 +539,11 @@ class TestNoChatWindowing:
             pass
 
         chat = captured_chat[0]
-        user_msgs = [m for m in chat.messages if m["role"] == "user"]
+        user_msgs = [m for m in chat.get_messages() if m["role"] == "user"]
 
-        # Total: 5 windowed + 1 current = 6 user msgs
-        assert len(user_msgs) == 6, (
-            f"Expected 6 user msgs (5 windowed + 1 turn), got {len(user_msgs)}"
+        # Total: 4 windowed + 1 current = 5 user msgs (the window counts the current turn)
+        assert len(user_msgs) == 5, (
+            f"Expected 5 user msgs (4 windowed + 1 turn), got {len(user_msgs)}"
         )
         # The last user message from history (pre-turn-msg-19) must be present
         history_in_chat = [m["content"] for m in user_msgs[:-1]]

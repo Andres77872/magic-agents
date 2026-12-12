@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Search a provider and read the pages",
+    "description": "serp_search and web_read as llm tools: the model searches the web with Serper, Tavily or Exa (the search_provider input; the provider key comes from its env variable through serp_search's own defaults) and reads the pages it picks. The provider and its endpoint are wired, so the model only chooses the query, the number of results and the pages. Model role: assistant."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "provider", "type": "user_input", "data": {
+      "input": "search_provider", "port": "TEXT", "default": "serper",
+      "description": "The search provider: serper, tavily or exa."}},
+    {"id": "endpoint", "type": "user_input", "data": {
+      "input": "serper_endpoint", "port": "TEXT", "default": "https://google.serper.dev/search",
+      "description": "The Serper search endpoint."}},
+    {"id": "search", "type": "inner", "data": {
+      "ref": "serp_search", "tool_mode": true, "tool_name": "search",
+      "tool_description": "Search the web. Returns results with title, snippet, URL and rank.",
+      "tool_parameters": {"type": "object", "required": ["query"], "properties": {
+        "query": {"type": "string", "description": "What to search for."},
+        "max_results": {"type": "integer", "description": "How many results, 1 to 20. Defaults to 10."}}}}},
+    {"id": "read", "type": "inner", "data": {"ref": "web_read", "tool_mode": true, "tool_name": "read"}},
+    {"id": "model", "type": "client", "data": {"ref": "assistant"}},
+    {"id": "instructions", "type": "text", "data": {
+      "text": "Answer with what you find on the web. Search first, read the most relevant pages, and cite their URLs."}},
+    {"id": "assistant", "type": "llm", "data": {"stream": true}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}}
+  ],
+  "edges": [
+    {"id": "fix-provider", "source": "provider", "sourceHandle": "value", "target": "search", "targetHandle": "provider"},
+    {"id": "fix-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "search", "targetHandle": "serper_endpoint"},
+    {"id": "tool-search", "source": "search", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "tool-read", "source": "read", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "assistant", "targetHandle": "client"},
+    {"id": "instruct", "source": "instructions", "sourceHandle": "text", "target": "assistant", "targetHandle": "system"},
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "assistant", "targetHandle": "message"},
+    {"id": "converse", "source": "in", "sourceHandle": "history", "target": "assistant", "targetHandle": "chat"},
+    {"id": "answer", "source": "assistant", "sourceHandle": "content", "target": "reply", "targetHandle": "input"}
+  ]
+}

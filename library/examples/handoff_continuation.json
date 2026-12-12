@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Executed custom-node tool with a caller-run tool",
+    "description": "One llm with web_read (a custom node, executed by the runtime) and ask_user (a node_tool, run by the caller). When the model calls ask_user the run ends: pending carries the call and the messages to add to the history; the caller answers with a role tool message and runs the graph again with that history, which reaches the llm on its chat input, wired from the chat input's history. Model role: assistant."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "read", "type": "inner", "data": {"ref": "web_read", "tool_mode": true}},
+    {"id": "ask-user", "type": "node_tool", "data": {"tool": {
+      "type": "function",
+      "function": {
+        "name": "ask_user",
+        "description": "Ask the person a question and wait for the answer.",
+        "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}
+      }
+    }}},
+    {"id": "model", "type": "client", "data": {"ref": "assistant"}},
+    {"id": "assistant", "type": "llm", "data": {}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}},
+    {"id": "pending", "type": "end", "data": {"output": "pending"}}
+  ],
+  "edges": [
+    {"id": "tool-read", "source": "read", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "tool-ask", "source": "ask-user", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "assistant", "targetHandle": "client"},
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "assistant", "targetHandle": "message"},
+    {"id": "history", "source": "in", "sourceHandle": "history", "target": "assistant", "targetHandle": "chat"},
+    {"id": "answer", "source": "assistant", "sourceHandle": "content", "target": "reply", "targetHandle": "input"},
+    {"id": "calls", "source": "assistant", "sourceHandle": "tool_calls", "target": "pending", "targetHandle": "input"}
+  ]
+}

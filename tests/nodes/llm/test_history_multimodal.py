@@ -1,4 +1,4 @@
-"""History content parts reach the provider intact when no Chat node is present."""
+"""History content parts written on an llm without a chat reach the provider intact."""
 import json
 
 import pytest
@@ -10,13 +10,13 @@ from magic_agents.agt_flow import build
 IMAGE = 'data:image/png;base64,iVBORw0KGgo='
 
 
-def graph():
+def graph(history):
     return {
         'nodes': [
             {'id': 'input', 'type': 'user_input', 'data': {}},
             {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'fake',
                                                         'api_info': {'api_key': 'test-only'}}},
-            {'id': 'llm', 'type': 'llm', 'data': {'stream': False}},
+            {'id': 'llm', 'type': 'llm', 'data': {'stream': False, 'history_messages': history}},
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
@@ -48,7 +48,7 @@ async def test_multimodal_history_is_not_flattened(monkeypatch):
     monkeypatch.setattr(engine_openai, 'AsyncHttpClient', FakeHTTP)
     parts = [{'type': 'text', 'text': 'what is this?'}, {'type': 'image_url', 'image_url': {'url': IMAGE}}]
     history = [{'role': 'user', 'content': parts}, {'role': 'assistant', 'content': 'a logo'}]
-    built = build(graph(), message='and now?', history_messages=history)
+    built = build(graph(history), message='and now?')
     [event async for event in run_agent(built)]
     assert len(sent) == 1
     assert sent[0][0] == {'role': 'user', 'content': parts}

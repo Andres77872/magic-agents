@@ -6,10 +6,6 @@ Phase 9.5: Tests for:
 - NodeHook error isolation (test with exception-raising function)
 - NodeHook emits via emit.user
 - NodeHook compiles function template correctly
-
-NOTE: NodeHook inherits magic_telemetry via Node.__init_subclass__, which
-wraps process() and yields start/end telemetry events around the actual
-hook output. Tests account for this by filtering telemetry events.
 """
 import pytest
 
@@ -152,7 +148,7 @@ class TestNodeHookContextHandling:
 
     @pytest.mark.asyncio
     async def test_no_hook_context_skips_execution(self):
-        """When no HookContext received, process() yields nothing (only telemetry)."""
+        """When no HookContext received, process() yields nothing."""
         node = make_hook_node(
             function_template="async def hook(ctx, log): return {'ok': True}"
         )
@@ -161,10 +157,7 @@ class TestNodeHookContextHandling:
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # Only 2 telemetry events (start + end), no hook output
-        assert len(results) == 2, (
-            "Expected only telemetry start/end events when no HookContext"
-        )
+        assert results == []
 
     @pytest.mark.asyncio
     async def test_invalid_input_type_skips(self):
@@ -179,10 +172,7 @@ class TestNodeHookContextHandling:
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # Only 2 telemetry events (start + end), no hook output
-        assert len(results) == 2, (
-            "Expected only telemetry events when input is not HookContext"
-        )
+        assert results == []
 
     @pytest.mark.asyncio
     async def test_hook_context_received_and_used(self):
@@ -201,13 +191,7 @@ async def my_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + hook_result + telemetry_end
-        assert len(results) == 3, (
-            f"Expected 3 events (telemetry + result + telemetry), got {len(results)}"
-        )
-        # Hook result is the middle event
-        assert results[1]["type"] == "result"
-        assert results[1]["content"] == "node=target-node-1"
+        assert results == [{"type": "result", "content": "node=target-node-1"}]
 
     @pytest.mark.asyncio
     async def test_emit_interface_injected_into_context(self):
@@ -226,9 +210,7 @@ async def my_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + result + telemetry_end
-        assert len(results) == 3
-        assert results[1]["content"] == "emit_ok"
+        assert results == [{"type": "result", "content": "emit_ok"}]
 
 
 class TestNodeHookTimeout:
@@ -253,11 +235,8 @@ async def slow_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + error_event + telemetry_end
-        assert len(results) == 3, (
-            f"Expected 3 events (telemetry + error + telemetry), got {len(results)}"
-        )
-        error = results[1]
+        assert len(results) == 1, f"Expected only the error event, got {len(results)}"
+        error = results[0]
         assert error.get("type") == "debug", (
             f"Expected type='debug', got '{error.get('type')}'"
         )
@@ -282,9 +261,7 @@ async def quick_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + result + telemetry_end
-        assert len(results) == 3
-        assert results[1]["content"] == "completed"
+        assert results == [{"type": "result", "content": "completed"}]
 
     def test_default_timeout_applied(self):
         """NodeHook uses DEFAULT_TIMEOUT_SECONDS when no override."""
@@ -332,11 +309,8 @@ async def failing_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + error_event + telemetry_end
-        assert len(results) == 3, (
-            f"Expected 3 events, got {len(results)}"
-        )
-        error = results[1]
+        assert len(results) == 1, f"Expected only the error event, got {len(results)}"
+        error = results[0]
         assert error.get("type") == "debug", (
             f"Expected type='debug', got '{error.get('type')}'"
         )
@@ -365,11 +339,9 @@ async def hook_with_emit(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        content = [r["content"] for r in results if r["type"] == "content"]
-        # emit.user returns the prep-wrapped ChatCompletionModel; the telemetry
-        # wrapper adds empty content frames around it.
-        texts = [chunk["content"].choices[0].delta.content for chunk in content]
-        assert [text for text in texts if text] == ["Progress: 50%"]
+        # emit.user returns the prep-wrapped ChatCompletionModel.
+        assert [r["type"] for r in results] == ["content"]
+        assert results[0]["content"]["content"].choices[0].delta.content == "Progress: 50%"
 
     @pytest.mark.asyncio
     async def test_hook_returns_emit_debug_result(self):
@@ -387,15 +359,14 @@ async def multi_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # 3 events: telemetry_start + debug_result + telemetry_end
-        assert len(results) == 3
-        debug_result = results[1]
+        assert len(results) == 1
+        debug_result = results[0]
         assert debug_result["type"] == "debug"
         assert debug_result["content"]["event_type"] == "STEP"
 
     @pytest.mark.asyncio
     async def test_hook_function_returning_none(self):
-        """Hook function that returns None yields no hook output (only telemetry)."""
+        """Hook function that returns None yields no hook output."""
         node = make_hook_node(
             function_template="""
 async def noop_hook(context, chat_log):
@@ -409,10 +380,7 @@ async def noop_hook(context, chat_log):
         async for result in node.process(chat_log=None):
             results.append(result)
 
-        # Only 2 telemetry events, no hook output since function returned None
-        assert len(results) == 2, (
-            f"Expected 2 telemetry events, got {len(results)}"
-        )
+        assert results == []
 
 
 class TestNodeHookHandleConstants:

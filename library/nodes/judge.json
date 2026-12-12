@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "judge",
+    "title": "Judge",
+    "description": "Judge a candidate answer against criteria and return a verdict: whether it passes, a score from 0 to 1 and the reason."
+  },
+  "nodes": [
+    {"id": "candidate", "type": "user_input", "data": {
+      "input": "candidate", "port": "TEXT",
+      "description": "The answer to judge."}},
+    {"id": "criteria", "type": "user_input", "data": {
+      "input": "criteria", "port": "TEXT",
+      "description": "What a passing answer must do."}},
+    {"id": "instructions", "type": "text", "data": {
+      "text": "You are a strict evaluator. Judge the candidate only against the criteria. Set pass to true only when every criterion is met, score from 0 (fails all) to 1 (meets all), and give a short reason."}},
+    {"id": "prompt", "type": "parser", "data": {
+      "text": "Criteria:\n{{ criteria }}\n\nCandidate:\n{{ candidate }}"}},
+    {"id": "model", "type": "client", "data": {"ref": "judge"}},
+    {"id": "evaluate", "type": "llm", "data": {
+      "structured_output": {
+        "name": "verdict",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "pass": {"type": "boolean"},
+            "score": {"type": "number", "minimum": 0, "maximum": 1},
+            "reason": {"type": "string"}
+          },
+          "required": ["pass", "score", "reason"],
+          "additionalProperties": false
+        }
+      }}},
+    {"id": "verdict", "type": "end", "data": {"output": "verdict"}}
+  ],
+  "edges": [
+    {"id": "fill-criteria", "source": "criteria", "sourceHandle": "value", "target": "prompt", "targetHandle": "criteria"},
+    {"id": "fill-candidate", "source": "candidate", "sourceHandle": "value", "target": "prompt", "targetHandle": "candidate"},
+    {"id": "instruct", "source": "instructions", "sourceHandle": "text", "target": "evaluate", "targetHandle": "system"},
+    {"id": "ask", "source": "prompt", "sourceHandle": "text", "target": "evaluate", "targetHandle": "message"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "evaluate", "targetHandle": "client"},
+    {"id": "decide", "source": "evaluate", "sourceHandle": "structured", "target": "verdict", "targetHandle": "input"}
+  ]
+}

@@ -9,6 +9,15 @@ Prepend trigger-matched context to a user message. Matched entries are wrapped a
 - `NodeCodex`
 - model: `CodexNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `input` | TEXT | one edge |
+| out | `output` | TEXT |  |
+
 ## Handles
 
 | Direction | Handle | Purpose |

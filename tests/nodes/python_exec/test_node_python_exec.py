@@ -271,14 +271,16 @@ async def test_tool_mode_handler_calls_use_the_configured_runner_settings():
     """Regression: handler calls used CodeRunner() defaults, ignoring the node config."""
     node = NodePythonExec(
         # subprocess mode so the runaway loop below is really killed at the timeout.
-        data=PythonExecNodeModel(safety_mode='subprocess', timeout=0.5, max_output_chars=5),
+        data=PythonExecNodeModel(safety_mode='subprocess', timeout=0.5, max_output_chars=80),
         node_id='py-tool',
         debug=False,
     )
     tool = [event['content']['content'] async for event in node.process(None) if event['type'] == node.OUTPUT_HANDLE][0]
 
     assert node._code_runner.safety_mode == 'subprocess'
-    truncated = json.loads(await tool(code="def run(handler):\n    return 'x' * 100", handler={}))
-    assert len(truncated['result']) < 100
+    from magic_llm.exception.ChatException import ToolOutputLimitError
+    with pytest.raises(ToolOutputLimitError) as over:
+        await tool(code="def run(handler):\n    return 'x' * 100", handler={})
+    assert (over.value.output_chars, over.value.limit_chars) == (len(json.dumps({'result': 'x' * 100})), 80)
     with pytest.raises(RuntimeError, match='timed out'):
         await tool(code="def run(handler):\n    while True:\n        pass", handler={})

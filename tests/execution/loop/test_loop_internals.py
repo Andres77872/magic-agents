@@ -17,7 +17,6 @@ from magic_agents.agt_flow import build
 from magic_agents.debug.events import DebugEventType
 from magic_agents.execution.reactive_executor import (
     find_iteration_subgraph,
-    topological_sort_iteration,
     emit_loop_progress,
 )
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
@@ -125,47 +124,6 @@ class TestFindIterationSubgraph:
         result = find_iteration_subgraph('loop', nodes, edges)
         assert 'node_a' in result
         assert 'node_end' not in result
-
-
-class TestTopologicalSortIteration:
-    """Tests for iteration node sorting."""
-
-    def test_linear_order(self):
-        """Test sorting a linear chain of nodes."""
-        iteration_nodes = {'a', 'b', 'c'}
-        item_edges = [EdgeNodeModel(id="item", source="loop", target="a",
-                                    sourceHandle="out", targetHandle="in")]
-        loop_back_edges = [
-            EdgeNodeModel(id="ab", source="a", target="b", sourceHandle="out", targetHandle="in"),
-            EdgeNodeModel(id="bc", source="b", target="c", sourceHandle="out", targetHandle="in"),
-            EdgeNodeModel(id="back", source="c", target="loop", sourceHandle="out", targetHandle="in"),
-        ]
-
-        result = topological_sort_iteration(iteration_nodes, item_edges, loop_back_edges)
-
-        # Verify order: a before b before c
-        assert result.index('a') < result.index('b')
-        assert result.index('b') < result.index('c')
-
-    def test_parallel_nodes(self):
-        """Test nodes with no dependencies between them."""
-        # Both a and b receive from loop, both feed to c
-        iteration_nodes = {'a', 'b', 'c'}
-        item_edges = [
-            EdgeNodeModel(id="item-a", source="loop", target="a", sourceHandle="out", targetHandle="in"),
-            EdgeNodeModel(id="item-b", source="loop", target="b", sourceHandle="out", targetHandle="in"),
-        ]
-        loop_back_edges = [
-            EdgeNodeModel(id="ac", source="a", target="c", sourceHandle="out", targetHandle="in"),
-            EdgeNodeModel(id="bc", source="b", target="c", sourceHandle="out", targetHandle="in"),
-            EdgeNodeModel(id="back", source="c", target="loop", sourceHandle="out", targetHandle="in"),
-        ]
-
-        result = topological_sort_iteration(iteration_nodes, item_edges, loop_back_edges)
-
-        # a and b can be in any order, but both before c
-        assert result.index('c') > result.index('a')
-        assert result.index('c') > result.index('b')
 
 
 class TestProgressEvents:

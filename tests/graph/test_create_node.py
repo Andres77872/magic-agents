@@ -171,8 +171,10 @@ _REQUIRED_DATA = {
 
 
 def _declared_types():
-    return [value for name, value in vars(ModelAgentFlowTypesModel).items()
-            if name.isupper() and isinstance(value, str)]
+    # The constants come from the node registry; dir() lists them.
+    types = [getattr(ModelAgentFlowTypesModel, name) for name in dir(ModelAgentFlowTypesModel) if name.isupper()]
+    assert types, "ModelAgentFlowTypesModel lists no node types"
+    return types
 
 
 @pytest.mark.parametrize("node_type", _declared_types())

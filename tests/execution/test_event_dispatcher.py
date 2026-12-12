@@ -25,8 +25,6 @@ def make_mock_node(node_id: str):
             self.outputs = {}
             self._response = None
             self.generated = ""
-        def mark_bypassed(self):
-            pass
     return MockNode()
 
 
@@ -192,23 +190,27 @@ class TestDispatcherStateTransitions:
         assert dispatcher.get_state("a") == NodeState.COMPLETED
 
     @pytest.mark.asyncio
-    async def test_dispatcher_reset_for_iteration(self):
-        """Trackers reset, states cleared."""
-        nodes = make_mock_graph(["a", "b"], [])
+    async def test_dispatcher_reset_iteration(self):
+        """States back to pending; the iteration's edges are forgotten, the others kept."""
+        nodes = make_mock_graph(["a", "s", "b"], [])
         edges = [
             EdgeNodeModel(id="e1", source="a", target="b", sourceHandle="out", targetHandle="in"),
+            EdgeNodeModel(id="e2", source="s", target="b", sourceHandle="out", targetHandle="static"),
         ]
         dispatcher = GraphEventDispatcher(nodes, edges)
 
         await dispatcher.propagate_outputs("a", {"out": {"content": "data"}})
+        await dispatcher.propagate_outputs("s", {"out": {"content": "kept"}})
         dispatcher.set_state("a", NodeState.COMPLETED)
+        assert dispatcher.get_tracker("b").is_ready is True
 
-        dispatcher.reset_for_iteration()
+        dispatcher.reset_iteration(["a", "b"], {"b": {"e1"}})
 
         assert dispatcher.get_state("a") == NodeState.PENDING
         assert dispatcher.get_state("b") == NodeState.PENDING
-        tracker_a = dispatcher.get_tracker("a")
-        assert tracker_a.is_ready is True
+        tracker_b = dispatcher.get_tracker("b")
+        assert tracker_b.is_ready is False
+        assert tracker_b.received_edges == {"e2"}
 
     def test_dispatcher_all_completed(self):
         """all_completed returns True when all nodes done."""

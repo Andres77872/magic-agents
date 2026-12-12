@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Research with custom-node tools",
+    "description": "Custom nodes used as llm tools: web_search and web_read give the model search and page reading. The search endpoint and its headers are graph inputs wired into web_search, so the model only chooses the query. Model role: assistant."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "endpoint", "type": "user_input", "data": {
+      "input": "search_endpoint", "port": "TEXT",
+      "description": "The search endpoint URL (it takes the query as its q parameter)."}},
+    {"id": "headers", "type": "user_input", "data": {
+      "input": "search_headers", "port": "JSON", "default": {},
+      "description": "HTTP headers for the search endpoint (for example its API key header)."}},
+    {"id": "search", "type": "inner", "data": {"ref": "web_search", "tool_mode": true}},
+    {"id": "read", "type": "inner", "data": {"ref": "web_read", "tool_mode": true}},
+    {"id": "model", "type": "client", "data": {"ref": "assistant"}},
+    {"id": "instructions", "type": "text", "data": {
+      "text": "Answer with what you find on the web. Search first, read the most relevant pages, and cite their URLs."}},
+    {"id": "assistant", "type": "llm", "data": {"stream": true}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}}
+  ],
+  "edges": [
+    {"id": "fix-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "search", "targetHandle": "endpoint"},
+    {"id": "fix-headers", "source": "headers", "sourceHandle": "value", "target": "search", "targetHandle": "headers"},
+    {"id": "tool-search", "source": "search", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "tool-read", "source": "read", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "assistant", "targetHandle": "client"},
+    {"id": "instruct", "source": "instructions", "sourceHandle": "text", "target": "assistant", "targetHandle": "system"},
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "assistant", "targetHandle": "message"},
+    {"id": "converse", "source": "in", "sourceHandle": "history", "target": "assistant", "targetHandle": "chat"},
+    {"id": "answer", "source": "assistant", "sourceHandle": "content", "target": "reply", "targetHandle": "input"}
+  ]
+}

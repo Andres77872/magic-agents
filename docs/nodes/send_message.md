@@ -9,6 +9,18 @@ Emit a user-facing `ChatCompletionModel` payload, optionally with extras.
 - `NodeSendMessage`
 - model: `SendMessageNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `extra` | JSON | one edge |
+| out | `message` | TEXT |  |
+| out | `stream` | TEXT | streams to the run |
+
+Version 1 field aliases, rejected in version 2: `content` → `message`, `extras` → `json_extras`.
+
 ## Default input
 
 - `handle_send_extra`

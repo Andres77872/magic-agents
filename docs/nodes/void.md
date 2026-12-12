@@ -8,6 +8,14 @@ Internal sink node for outputs that should be dropped.
 
 - implemented with the dedicated silent `NodeVoid` sink
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `input` | ANY | many edges |
+
 ## Why it is special
 
 - build injects it automatically with a generated UUID

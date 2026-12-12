@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Draft and judge",
+    "description": "A custom node with structured output: agent_loop drafts a reply, judge returns a validated verdict object for it. The conversation so far reaches the agent on its history input. The caller gets both outputs, reply and verdict. Model roles: agent, judge."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "criteria", "type": "user_input", "data": {
+      "input": "criteria", "port": "TEXT",
+      "default": "Answers the question directly, in at most three sentences.",
+      "description": "What a good reply must do."}},
+    {"id": "draft", "type": "inner", "data": {"ref": "agent_loop"}},
+    {"id": "judge", "type": "inner", "data": {"ref": "judge"}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}},
+    {"id": "verdict", "type": "end", "data": {"output": "verdict"}}
+  ],
+  "edges": [
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "draft", "targetHandle": "message"},
+    {"id": "converse", "source": "in", "sourceHandle": "history", "target": "draft", "targetHandle": "history"},
+    {"id": "candidate", "source": "draft", "sourceHandle": "reply", "target": "judge", "targetHandle": "candidate"},
+    {"id": "against", "source": "criteria", "sourceHandle": "value", "target": "judge", "targetHandle": "criteria"},
+    {"id": "drafted", "source": "draft", "sourceHandle": "reply", "target": "reply", "targetHandle": "input"},
+    {"id": "judged", "source": "judge", "sourceHandle": "verdict", "target": "verdict", "targetHandle": "input"}
+  ]
+}

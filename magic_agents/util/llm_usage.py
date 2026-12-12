@@ -92,3 +92,17 @@ def usage_detail_outputs(usage: Any, *, response_id: Any = None) -> dict[str, An
         'raw_usage_json': raw_usage_json,
     }
 
+
+def merge_provider_extra(merged: dict, extra: Any) -> dict:
+    """Fold one response's ``provider_extra`` into the records of a run.
+
+    ``request_adjustments`` lists the entries of every request in order; any
+    other key keeps the latest response's value.
+    """
+    if not isinstance(extra, dict) or not extra:
+        return merged
+    result = {**merged, **{key: value for key, value in extra.items() if key != 'request_adjustments'}}
+    adjustments = extra.get('request_adjustments')
+    if adjustments:
+        result['request_adjustments'] = [*merged.get('request_adjustments', []), *adjustments]
+    return result

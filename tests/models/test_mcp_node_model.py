@@ -97,9 +97,7 @@ class TestMcpNodeModelValidation:
         with pytest.raises(ValidationError) as exc_info:
             McpNodeModel(servers=[])
         
-        error_str = str(exc_info.value)
-        assert "servers" in error_str.lower()
-        assert "at least one" in error_str.lower() or "min_length" in error_str.lower()
+        assert "at least one server" in str(exc_info.value)
     
     def test_rejects_missing_servers(self):
         """Test McpNodeModel requires servers field."""
@@ -124,15 +122,14 @@ class TestMcpNodeModelValidation:
         assert len(model.servers) == 1
         assert model.servers[0].command == "uvx"
     
-    def test_accepts_multiple_servers(self):
-        """Test McpNodeModel accepts multiple servers (schema allows, runtime enforces v1)."""
+    def test_the_config_model_reads_a_list_of_servers(self):
+        """The one-server rule is validate_spec's (MCP_SERVER_COUNT) and the node's at run time."""
         model = McpNodeModel(
             servers=[
                 MCPServerConfig(transport="stdio", command="server1"),
                 MCPServerConfig(transport="stdio", command="server2"),
             ]
         )
-        # Schema allows multiple (min_length=1), runtime enforces v1 constraint
         assert len(model.servers) == 2
 
 

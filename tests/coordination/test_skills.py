@@ -130,7 +130,7 @@ def test_guard_resume_preserves_projection_and_finite_token_limit():
     restored(ctx)
     assert PRIVATE in repr(chat.messages)
     assert PRIVATE not in repr(chat.observer_projection().messages)
-    chat.messages.append({'role': 'user', 'content': 'x' * 5000})
+    chat.messages.append({'role': 'user', 'content': ' '.join(str(index % 10) for index in range(5000))})
     from magic_agents.hooks.invocation_control import OperationFailure, error_code
     with pytest.raises(OperationFailure) as denied:
         restored(ctx)

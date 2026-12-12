@@ -81,7 +81,8 @@ class NodeMcp(Node):
           then raise so the executor marks failure and bypasses dependents.
         - Cleanup runs before errors leave the node.
         """
-        # Validate v1 constraint: exactly one server
+        # One server per node. validate_spec refuses another count in version 2
+        # (MCP_SERVER_COUNT); a version 1 graph builds and fails here.
         if len(self._config.servers) != 1:
             logger.error(
                 "NodeMcp:%s v1 requires exactly 1 server (got %d)",
@@ -97,7 +98,7 @@ class NodeMcp(Node):
                 }
             )
             raise ValueError("MCP node requires exactly 1 server in v1")
-        
+
         server_config = self._config.servers[0]
         scope = getattr(chat_log, 'coordination', None)
         if scope is not None and getattr(scope.runtime, 'invocation_mode', False):

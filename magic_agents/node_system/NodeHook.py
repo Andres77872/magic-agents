@@ -29,6 +29,7 @@ from magic_agents.models.factory.Nodes.HookNodeModel import (
 )
 from magic_agents.node_system.Node import Node
 from magic_agents.util.aio import wait_for
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,9 @@ class NodeHook(Node):
     DEFAULT_OUTPUT_USER = DEFAULT_OUTPUT_USER
     DEFAULT_OUTPUT_DEBUG = DEFAULT_OUTPUT_DEBUG
     DEFAULT_OUTPUT_FEEDBACK = DEFAULT_OUTPUT_FEEDBACK
+    # Child-call output of a lifecycle Hook. The name avoids 'OUTPUT': edge
+    # validation reads every *OUTPUT* string attribute as an emitted handle.
+    DEFAULT_CHILD_CALL = 'handle-child-call'
 
     def __init__(self, data: HookNodeModel, **kwargs):
         """Initialize NodeHook from HookNodeModel.
@@ -92,7 +96,7 @@ class NodeHook(Node):
         self.target_node_id = data.target_node_id
         self.target_node_ids = data.target_ids
         self.failure_policy = data.failure_policy
-        self.OUTPUT_HANDLE_CALL = handles.get('child_call', 'handle-child-call')
+        self.OUTPUT_HANDLE_CALL = handles.get('child_call', self.DEFAULT_CHILD_CALL)
         self._hook_type = data.hook_type  # 'pre', 'post', 'error', 'custom'
 
         # Resolve handle names from JSON override (handles dict)
@@ -359,3 +363,29 @@ class NodeHook(Node):
         state['template_length'] = len(self._function_template)
         state['template_preview'] = self._function_template[:100]
         return state
+
+
+register_node(NodeDefinition(
+    type='hook',
+    title='Hook',
+    category='control',
+    description=('Python lifecycle callback bound to an edge or to target nodes, or a Messages '
+                 'binding for llm nodes. Its outputs carry whatever the template returns.'),
+    node_class=NodeHook,
+    config_model=HookNodeModel,
+    hook_target=False,
+    inputs=(
+        Port(NodeHook.DEFAULT_INPUT_HOOK_CONTEXT, T.ANY, 'The HookContext, delivered by the runtime.',
+             cardinality='one', rename=('hook_context',), name='context'),
+    ),
+    outputs=(
+        Port(NodeHook.DEFAULT_OUTPUT_USER, T.ANY, 'User-facing output.', rename=('user_output',), name='user'),
+        Port(NodeHook.DEFAULT_OUTPUT_DEBUG, T.ANY, 'Debug output.', rename=('debug_output',), name='debug'),
+        Port(NodeHook.DEFAULT_OUTPUT_FEEDBACK, T.ANY, 'Feedback output.', rename=('feedback_output',),
+             name='feedback'),
+        Port(NodeHook.DEFAULT_CHILD_CALL, T.ANY,
+             "A lifecycle Hook's call into a target node's data input.", rename=('child_call',), name='child_call'),
+    ),
+    # No effect: the lifecycle point comes from lifecycle_event or the bound edge.
+    v1_only_fields=('hook_type',),
+))

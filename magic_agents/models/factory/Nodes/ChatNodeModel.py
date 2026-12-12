@@ -25,7 +25,9 @@ class ChatNodeModel(BaseNodeModel):
     
     # History configuration - BACKEND-AUTHORITATIVE
     # history_messages: Backend-injected persisted + runtime messages (Slot 1)
-    # This field is populated by backend via build() call, NOT from JSON config
+    # This field is populated by backend via build() call, NOT from JSON config.
+    # build() gives the run's history to chat nodes only: an llm has it when a
+    # chat is wired to its chat input.
     history_messages: Optional[list[dict[str, Any]]] = None  # Backend-authoritative history base
     custom_messages: Optional[list[dict[str, Any]]] = None  # Pre-user context injection (Slot 3)
     messages_append_mode: bool = False  # False=legacy REPLACE, True=APPEND
@@ -38,26 +40,30 @@ class ChatNodeModel(BaseNodeModel):
     # STM windowing fields
     max_messages: Optional[int] = Field(
         default=None, ge=1,
-        description="Maximum non-system conversation messages to keep. "
-                    "System messages are always preserved and NOT counted. "
-                    "Applied after 5-slot merge, before yield."
+        description="Most messages other than system messages a request carries, the current user "
+                    "message included. Carried by the chat and applied once by magic-llm's ModelChat "
+                    "when the request is sent: whole older turns are left out, oldest first (a turn is a "
+                    "user message and what follows it, so a tool call stays with its results); system "
+                    "messages and the current turn are always sent, and when the current turn alone has "
+                    "more messages the request fails with COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT."
     )
     max_input_tokens: Optional[int] = Field(
         default=None, ge=1,
-        description="Maximum estimated tokens for the assembled chat. "
-                    "Applied AFTER max_messages. When None and legacy "
-                    "memory.max_input_tokens is set, falls back to legacy value."
+        description="Token budget of the conversation, carried by the chat and applied once by "
+                    "magic-llm's ModelChat when the request is sent: whole older turns are left "
+                    "out; system messages and the current turn are always sent, and when they "
+                    "alone exceed it the request fails with COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT. "
+                    "When None and legacy memory.max_input_tokens is set, falls back to legacy value."
     )
     truncation_strategy: Literal['tail', 'token_budget'] = Field(
         default='tail',
-        description="Windowing strategy: 'tail' (keep newest N), "
-                    "'token_budget' (token-aware selection)."
+        description="Windowing strategy: 'tail' (max_messages window, then the token budget), "
+                    "'token_budget' (the token budget alone; max_messages is not applied)."
     )
     model: Optional[str] = Field(
         default=None,
         description="Model name for usage/logging tracking. "
-                    "Does NOT affect STM windowing token estimation, "
-                    "which uses a hardcoded GPT-5 tokenizer. "
+                    "Does not affect windowing. "
                     "Optional — purely informational."
     )
 

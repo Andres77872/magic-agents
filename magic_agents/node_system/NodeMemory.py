@@ -15,6 +15,7 @@ from magic_agents.models.factory.Nodes.MemoryNodeModel import (
     MemoryNodeModel,
 )
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +299,7 @@ class NodeMemory(Node):
                 # Include context messages if configured
                 if self._context_messages_count > 0 and self._history_messages:
                     context_msgs = self._history_messages[-self._context_messages_count:]
+                    skipped: dict[str, int] = {}
                     for hist_msg in context_msgs:
                         role = hist_msg.get('role', 'user')
                         content = hist_msg.get('content', '')
@@ -305,8 +307,18 @@ class NodeMemory(Node):
                             extraction_chat.add_user_message(content)
                         elif role == 'assistant':
                             extraction_chat.add_assistant_message(content)
-                        elif role == 'system':
+                        elif role in ('system', 'developer'):
                             extraction_chat.add_system_message(content)
+                        else:
+                            skipped[role] = skipped.get(role, 0) + 1
+                    if skipped:
+                        # A tool result is only valid after the assistant turn that
+                        # called it, and the extraction prompt keeps assistant text
+                        # only, so such messages cannot be sent here.
+                        logger.warning(
+                            "Memory node %s: extraction context left out %s message(s) by role: %s",
+                            self.node_id, sum(skipped.values()), skipped,
+                        )
 
                 extraction_chat.add_user_message(msg_str)
 
@@ -408,3 +420,29 @@ class NodeMemory(Node):
         state["_context_messages_count"] = self._context_messages_count
         state["_history_messages_count"] = len(self._history_messages)
         return state
+
+
+def _create_memory(data, extra, context):
+    # Constructor dependencies (vector_db, embedding_client, ...) come from build(..., deps=...).
+    return NodeMemory(**extra, data=MemoryNodeModel(**data), **context.node_deps())
+
+
+register_node(NodeDefinition(
+    type='memory',
+    title='Memory',
+    category='context',
+    description='Long-term memory: stores memories from the conversation and prepends the relevant ones.',
+    node_class=NodeMemory,
+    config_model=MemoryNodeModel,
+    factory=_create_memory,
+    inputs=(
+        Port(NodeMemory.DEFAULT_INPUT_HANDLE, T.TEXT, 'The message.', cardinality='one', rename=('input',),
+             name='input'),
+        Port(NodeMemory.DEFAULT_CLIENT_HANDLE, T.MODEL, 'Client for memory extraction.', rename=('client',),
+             cardinality='one', name='client'),
+    ),
+    outputs=(
+        Port(NodeMemory.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The message with relevant memories prepended.',
+             rename=('output',), name='output'),
+    ),
+))

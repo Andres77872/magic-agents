@@ -1,0 +1,488 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "serp_search",
+    "title": "Search provider search",
+    "description": "Search the web with Serper, Tavily or Exa and return the results as one JSON text: ok, search_id, query, normalized_query, results (result_id, rank, title, url, canonical_url_hash, display_url, source_domain, snippet, result_type, published_at) and warnings; a failure is the same kind of text with ok false, error_code, message and retryable."
+  },
+  "nodes": [
+    {
+      "id": "query",
+      "type": "user_input",
+      "data": {
+        "input": "query",
+        "port": "TEXT",
+        "description": "What to search for."
+      }
+    },
+    {
+      "id": "max_results",
+      "type": "user_input",
+      "data": {
+        "input": "max_results",
+        "port": "JSON",
+        "default": 10,
+        "description": "How many results to return, 1 to 20."
+      }
+    },
+    {
+      "id": "provider",
+      "type": "user_input",
+      "data": {
+        "input": "provider",
+        "port": "TEXT",
+        "default": "serper",
+        "description": "The search provider: serper, tavily or exa."
+      }
+    },
+    {
+      "id": "serper_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "serper_endpoint",
+        "port": "TEXT",
+        "default": "https://google.serper.dev/search",
+        "description": "The serper search endpoint."
+      }
+    },
+    {
+      "id": "serper_headers",
+      "type": "user_input",
+      "data": {
+        "input": "serper_headers",
+        "port": "JSON",
+        "default": {
+          "X-API-KEY": "{{env.SERPER_API_KEY}}",
+          "Content-Type": "application/json"
+        },
+        "description": "Headers of the serper request; its key (X-API-KEY) by env reference."
+      }
+    },
+    {
+      "id": "tavily_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "tavily_endpoint",
+        "port": "TEXT",
+        "default": "https://api.tavily.com/search",
+        "description": "The tavily search endpoint."
+      }
+    },
+    {
+      "id": "tavily_headers",
+      "type": "user_input",
+      "data": {
+        "input": "tavily_headers",
+        "port": "JSON",
+        "default": {
+          "Content-Type": "application/json",
+          "api-key": "{{env.TAVILY_API_KEY}}"
+        },
+        "description": "Headers of the tavily request; its key (api-key) by env reference."
+      }
+    },
+    {
+      "id": "exa_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "exa_endpoint",
+        "port": "TEXT",
+        "default": "https://api.exa.ai/search",
+        "description": "The exa search endpoint."
+      }
+    },
+    {
+      "id": "exa_headers",
+      "type": "user_input",
+      "data": {
+        "input": "exa_headers",
+        "port": "JSON",
+        "default": {
+          "Content-Type": "application/json",
+          "x-api-key": "{{env.EXA_API_KEY}}"
+        },
+        "description": "Headers of the exa request; its key (x-api-key) by env reference."
+      }
+    },
+    {
+      "id": "check",
+      "type": "parser",
+      "data": {
+        "text": "{%- if provider not in ['serper', 'tavily', 'exa'] -%}{{ {'route': 'unsupported', 'provider': provider} | tojson }}{%- else -%}{%- set q = query.strip() if query is string else '' -%}{%- set n = max_results -%}{%- if not q or q | length > 500 or n is not number or n is boolean or n != n | int or n < 1 or n > 20 -%}{{ {'route': 'invalid'} | tojson }}{%- else -%}{%- set n = n | int -%}{%- if provider == 'serper' -%}{%- set body = {'q': q, 'num': n} -%}{%- set endpoint = serper_endpoint -%}{%- elif provider == 'tavily' -%}{%- set body = {'query': q, 'max_results': n, 'search_depth': 'advanced'} -%}{%- set endpoint = tavily_endpoint -%}{%- else -%}{%- set body = {'query': q, 'num_results': n, 'use_autoprompt': true} -%}{%- set endpoint = exa_endpoint -%}{%- endif -%}{{ {'route': provider, 'provider': provider, 'query': q, 'max_results': n, 'endpoint': endpoint, 'body': body} | tojson }}{%- endif -%}{%- endif -%}"
+      }
+    },
+    {
+      "id": "route",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "serper",
+          "tavily",
+          "exa",
+          "invalid",
+          "unsupported"
+        ]
+      }
+    },
+    {
+      "id": "serper_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.endpoint }}"
+      }
+    },
+    {
+      "id": "serper_body",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.body | tojson }}"
+      }
+    },
+    {
+      "id": "serper_search",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "tavily_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.endpoint }}"
+      }
+    },
+    {
+      "id": "tavily_body",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.body | tojson }}"
+      }
+    },
+    {
+      "id": "tavily_search",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "exa_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.endpoint }}"
+      }
+    },
+    {
+      "id": "exa_body",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.body | tojson }}"
+      }
+    },
+    {
+      "id": "exa_search",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "search_id",
+      "type": "unique_id",
+      "data": {}
+    },
+    {
+      "id": "render",
+      "type": "parser",
+      "data": {
+        "text": "{%- macro text(values) -%}{{ values | select('string') | map('trim') | select | first | default('') }}{%- endmacro -%}{%- set provider = args.provider -%}{%- if args.route == 'invalid' -%}{{ {'ok': false, 'error_code': 'BROWSING_INTERNAL_ERROR', 'message': 'Browsing failed with an internal error.', 'retryable': false} | tojson(sort_keys=true, ensure_ascii=false) }}{%- elif args.route == 'unsupported' -%}{{ {'ok': false, 'error_code': 'BROWSING_PROVIDER_UNSUPPORTED', 'message': 'The selected browsing provider is not supported.', 'retryable': false, 'provider': args.provider} | tojson(sort_keys=true, ensure_ascii=false) }}{%- elif error or response is not mapping -%}{{ {'ok': false, 'error_code': 'BROWSING_PROVIDER_ERROR', 'message': 'The browsing provider failed.', 'retryable': false, 'provider': provider} | tojson(sort_keys=true, ensure_ascii=false) }}{%- else -%}{%- if provider == 'serper' -%}{%- set found = response['organic'] or response['results'] or [] -%}{%- else -%}{%- set found = response['results'] or response['organic'] or [] -%}{%- endif -%}{%- set ns = namespace(results=[], warnings=[]) -%}{%- for item in (found | select('mapping') | list)[:args.max_results] -%}{%- set rank = loop.index -%}{%- set url = text([item['url'], item['link'], item['href']]) -%}{%- if not url -%}{%- set ns.warnings = ns.warnings + ['result_' ~ rank ~ '_missing_url'] -%}{%- else -%}{%- set parts = url | urlsplit -%}{%- set host = (parts.hostname or '') | regex_replace('\\\\.+$', '') | lower if parts else '' -%}{%- set domain = host or none -%}{%- set display = domain or url -%}{%- if parts and parts.scheme in ['http', 'https'] and parts.netloc -%}{%- set port = '' if parts.port in [none, (443 if parts.scheme == 'https' else 80)] else ':' ~ parts.port -%}{%- set canonical = parts.scheme ~ '://' ~ host ~ port ~ (parts.path or '/') ~ ('?' ~ parts.query if parts.query else '') -%}{%- else -%}{%- set canonical = none -%}{%- endif -%}{%- set kind = text([item['type'], item['result_type']]) or 'organic' -%}{%- set ns.results = ns.results + [{'result_id': text([item['id']]) or 'r' ~ rank ~ '-' ~ ((canonical or url) | sha256)[:12], 'rank': ns.results | length + 1, 'title': text([item['title'], item['name']]) or display, 'url': url, 'canonical_url_hash': canonical | sha256 if canonical else none, 'display_url': display, 'source_domain': domain, 'snippet': text([item['snippet'], item['content'], item['text'], item['summary'], item['description']]) or none, 'result_type': kind if kind in ['organic', 'news', 'answer', 'image', 'video', 'pdf', 'unknown'] else 'organic', 'published_at': text([item['publishedDate'], item['published_at'], item['date']]) or none}] -%}{%- endif -%}{%- endfor -%}{%- set code = response['error_code'] if response['error_code'] is string and response['error_code'].startswith('BROWSING_') else none -%}{%- set out = {'ok': code is none, 'search_id': ((args.query ~ ':' ~ uid | replace('-', '')) | sha256)[:16], 'query': args.query, 'normalized_query': args.query.split() | join(' '), 'results': ns.results, 'warnings': ns.warnings} -%}{%- if code -%}{%- set _ = out.update({'error_code': code}) -%}{%- endif -%}{{ out | tojson(sort_keys=true, ensure_ascii=false) }}{%- endif -%}"
+      }
+    },
+    {
+      "id": "result",
+      "type": "end",
+      "data": {
+        "output": "results"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "check-query",
+      "source": "query",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "query"
+    },
+    {
+      "id": "check-max-results",
+      "source": "max_results",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "max_results"
+    },
+    {
+      "id": "check-provider",
+      "source": "provider",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "provider"
+    },
+    {
+      "id": "check-serper-endpoint",
+      "source": "serper_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "serper_endpoint"
+    },
+    {
+      "id": "check-tavily-endpoint",
+      "source": "tavily_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "tavily_endpoint"
+    },
+    {
+      "id": "check-exa-endpoint",
+      "source": "exa_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "exa_endpoint"
+    },
+    {
+      "id": "checked",
+      "source": "check",
+      "sourceHandle": "text",
+      "target": "route",
+      "targetHandle": "input"
+    },
+    {
+      "id": "serper-url-args",
+      "source": "route",
+      "sourceHandle": "serper",
+      "target": "serper_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "serper-body-args",
+      "source": "route",
+      "sourceHandle": "serper",
+      "target": "serper_body",
+      "targetHandle": "args"
+    },
+    {
+      "id": "serper-url",
+      "source": "serper_url",
+      "sourceHandle": "text",
+      "target": "serper_search",
+      "targetHandle": "url"
+    },
+    {
+      "id": "serper-body",
+      "source": "serper_body",
+      "sourceHandle": "text",
+      "target": "serper_search",
+      "targetHandle": "json_data"
+    },
+    {
+      "id": "serper-headers",
+      "source": "serper_headers",
+      "sourceHandle": "value",
+      "target": "serper_search",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "serper-answer",
+      "source": "serper_search",
+      "sourceHandle": "response",
+      "target": "render",
+      "targetHandle": "response"
+    },
+    {
+      "id": "serper-render-args",
+      "source": "route",
+      "sourceHandle": "serper",
+      "target": "render",
+      "targetHandle": "args"
+    },
+    {
+      "id": "serper-id",
+      "source": "serper_search",
+      "sourceHandle": "response",
+      "target": "search_id",
+      "targetHandle": "input"
+    },
+    {
+      "id": "serper-error",
+      "source": "serper_search",
+      "sourceHandle": "error",
+      "target": "render",
+      "targetHandle": "error"
+    },
+    {
+      "id": "tavily-url-args",
+      "source": "route",
+      "sourceHandle": "tavily",
+      "target": "tavily_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "tavily-body-args",
+      "source": "route",
+      "sourceHandle": "tavily",
+      "target": "tavily_body",
+      "targetHandle": "args"
+    },
+    {
+      "id": "tavily-url",
+      "source": "tavily_url",
+      "sourceHandle": "text",
+      "target": "tavily_search",
+      "targetHandle": "url"
+    },
+    {
+      "id": "tavily-body",
+      "source": "tavily_body",
+      "sourceHandle": "text",
+      "target": "tavily_search",
+      "targetHandle": "json_data"
+    },
+    {
+      "id": "tavily-headers",
+      "source": "tavily_headers",
+      "sourceHandle": "value",
+      "target": "tavily_search",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "tavily-answer",
+      "source": "tavily_search",
+      "sourceHandle": "response",
+      "target": "render",
+      "targetHandle": "response"
+    },
+    {
+      "id": "tavily-render-args",
+      "source": "route",
+      "sourceHandle": "tavily",
+      "target": "render",
+      "targetHandle": "args"
+    },
+    {
+      "id": "tavily-id",
+      "source": "tavily_search",
+      "sourceHandle": "response",
+      "target": "search_id",
+      "targetHandle": "input"
+    },
+    {
+      "id": "tavily-error",
+      "source": "tavily_search",
+      "sourceHandle": "error",
+      "target": "render",
+      "targetHandle": "error"
+    },
+    {
+      "id": "exa-url-args",
+      "source": "route",
+      "sourceHandle": "exa",
+      "target": "exa_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "exa-body-args",
+      "source": "route",
+      "sourceHandle": "exa",
+      "target": "exa_body",
+      "targetHandle": "args"
+    },
+    {
+      "id": "exa-url",
+      "source": "exa_url",
+      "sourceHandle": "text",
+      "target": "exa_search",
+      "targetHandle": "url"
+    },
+    {
+      "id": "exa-body",
+      "source": "exa_body",
+      "sourceHandle": "text",
+      "target": "exa_search",
+      "targetHandle": "json_data"
+    },
+    {
+      "id": "exa-headers",
+      "source": "exa_headers",
+      "sourceHandle": "value",
+      "target": "exa_search",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "exa-answer",
+      "source": "exa_search",
+      "sourceHandle": "response",
+      "target": "render",
+      "targetHandle": "response"
+    },
+    {
+      "id": "exa-render-args",
+      "source": "route",
+      "sourceHandle": "exa",
+      "target": "render",
+      "targetHandle": "args"
+    },
+    {
+      "id": "exa-id",
+      "source": "exa_search",
+      "sourceHandle": "response",
+      "target": "search_id",
+      "targetHandle": "input"
+    },
+    {
+      "id": "exa-error",
+      "source": "exa_search",
+      "sourceHandle": "error",
+      "target": "render",
+      "targetHandle": "error"
+    },
+    {
+      "id": "id",
+      "source": "search_id",
+      "sourceHandle": "id",
+      "target": "render",
+      "targetHandle": "uid"
+    },
+    {
+      "id": "rendered",
+      "source": "render",
+      "sourceHandle": "text",
+      "target": "result",
+      "targetHandle": "input"
+    },
+    {
+      "id": "invalid-args",
+      "source": "route",
+      "sourceHandle": "invalid",
+      "target": "render",
+      "targetHandle": "args"
+    },
+    {
+      "id": "unsupported-args",
+      "source": "route",
+      "sourceHandle": "unsupported",
+      "target": "render",
+      "targetHandle": "args"
+    }
+  ]
+}

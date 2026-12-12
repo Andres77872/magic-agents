@@ -259,14 +259,15 @@ class TestSchemaOnlyNodeToolCollection:
             await node._collect_tools()
 
     @pytest.mark.asyncio
-    async def test_mixed_callable_and_schema_only_is_rejected_for_v1(self):
+    async def test_callable_and_schema_only_tools_are_collected_together(self):
         node = create_node_llm_with_inputs({
             "handle-tool-definition-0": schema_tool("client_lookup"),
             "handle-tool-definition-1": MockFetchToolCallable("server_fetch"),
         })
 
-        with pytest.raises(ValueError, match="mixed callable and schema-only tools"):
-            await node._collect_tools()
+        schemas, functions, _ = await node._collect_tools()
+        assert [schema["function"]["name"] for schema in schemas] == ["client_lookup", "server_fetch"]
+        assert list(functions) == ["server_fetch"]
     
     @pytest.mark.asyncio
     async def test_bundle_and_plain_callable(self):
@@ -471,11 +472,10 @@ class TestToolManifestBuilder:
         assert "**sub_tool**" in manifest
         assert "Subagent helper" in manifest
 
-    def test_manifest_truncation_at_4096_chars(self):
-        """Manifest truncated at 4096 chars with warning logged."""
+    def test_manifest_is_never_cut(self):
+        """A manifest longer than 4096 characters is returned whole."""
         node = self._make_node()
 
-        # Create enough tools to exceed 4096 chars
         schemas = []
         functions = {}
         for i in range(100):
@@ -483,15 +483,13 @@ class TestToolManifestBuilder:
             schemas.append(self._make_schema(name, "A" * 80))
             functions[name] = MagicMock()
 
-        with patch('magic_agents.node_system.NodeLLM.logger') as mock_logger:
-            manifest = node._build_tool_manifest(
-                tools_schemas=schemas,
-                tool_functions=functions,
-            )
+        manifest = node._build_tool_manifest(
+            tools_schemas=schemas,
+            tool_functions=functions,
+        )
 
-            assert len(manifest) <= 4096
-            mock_logger.warning.assert_called_once()
-            assert "truncated" in mock_logger.warning.call_args[0][0]
+        assert len(manifest) > 4096
+        assert all(f"### Tool: very_long_tool_name_{i:04d}" in manifest for i in range(100))
 
     def test_manifest_empty_tools(self):
         """Empty tools list produces empty manifest."""

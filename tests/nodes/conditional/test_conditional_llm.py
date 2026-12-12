@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from magic_agents.agt_flow import create_node
 from magic_agents.execution.condition_evaluator_llm import parse_judgments
-from magic_agents.execution.reactive_executor import execute_graph_reactive, execute_graph_loop_reactive
+from magic_agents.execution.reactive_executor import execute_graph_reactive
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
 from magic_agents.models.factory.Nodes.ConditionalNodeModel import ConditionalNodeModel
@@ -347,7 +347,7 @@ async def test_loop_client_readiness_does_not_evaluate_before_item_and_failure_d
         edge('yes', 'loop', target_handle='handle_loop'), edge('no', 'loop', target_handle='handle_loop'),
         edge('loop', 'end', 'handle_end'),
     ])
-    events = await wait_for(collect(execute_graph_loop_reactive(g, hooks=HookRegistry(global_hooks=[lifecycle]))), 2)
+    events = await wait_for(collect(execute_graph_reactive(g, hooks=HookRegistry(global_hooks=[lifecycle]))), 2)
     assert llm_client.llm.async_generate.call_count == 3
     states = [json.loads(call.args[0].messages[-1]['content'])['state']['value'] for call in llm_client.llm.async_generate.call_args_list]
     assert states == ['first', 'second', 'third']
@@ -374,5 +374,5 @@ async def test_loop_failure_bypasses_branches_in_each_phase(phase):
         edges += [edge('state', 'cond', target_handle='handle_input'), edge('loop', 'end', 'handle_end')]
     else:
         edges += [edge('loop', 'cond', 'handle_end', 'handle_input'), edge('yes', 'end'), edge('no', 'end')]
-    await wait_for(collect(execute_graph_loop_reactive(graph(nodes, edges))), 2)
+    await wait_for(collect(execute_graph_reactive(graph(nodes, edges))), 2)
     assert not yes.seen and not no.seen

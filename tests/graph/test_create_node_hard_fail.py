@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from magic_agents.agt_flow import create_node, build
+from magic_agents.spec import GraphValidationError
 from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
 from magic_agents.node_system import (
     NodeLLM,
@@ -98,7 +99,7 @@ class TestCreateNodeHardFailsOnExtraFields:
 
 
 class TestBuildHardFails:
-    """build() MUST propagate exceptions from create_node()."""
+    """build() MUST fail on invalid node configs (validation names them before create_node())."""
 
     def test_build_accepts_llm_node_with_model_field(self):
         """build() accepts LLM model metadata."""
@@ -120,7 +121,7 @@ class TestBuildHardFails:
         assert isinstance(flow.nodes["llm-bad"], NodeLLM)
 
     def test_build_raises_on_fetch_node_with_extra_field(self):
-        """build() raises ValidationError when Fetch node has extra field."""
+        """build() raises GraphValidationError naming the Fetch node's extra field."""
         graph_data = {
             "nodes": [
                 {"id": "start", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -132,7 +133,7 @@ class TestBuildHardFails:
                 {"id": "e2", "source": "fetch-bad", "target": "end"},
             ],
         }
-        with pytest.raises(ValidationError):
+        with pytest.raises(GraphValidationError, match=r"\[UNKNOWN_DATA_FIELD\] Node 'fetch-bad' \(fetch\) has unknown data field 'bogus'"):
             build(graph_data, message="test")
 
     def test_build_raises_on_unsupported_node_type(self):
@@ -148,7 +149,7 @@ class TestBuildHardFails:
                 {"id": "e2", "source": "weird", "target": "end"},
             ],
         }
-        with pytest.raises(ValueError, match="Unsupported node type: alien_type"):
+        with pytest.raises(GraphValidationError, match=r"\[UNKNOWN_NODE_TYPE\] Node 'weird' has unknown type 'alien_type'"):
             build(graph_data, message="test")
 
     def test_build_succeeds_with_clean_graph(self):

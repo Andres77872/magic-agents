@@ -2,6 +2,20 @@
 
 This page documents what the current code validates and what it does not.
 
+## Graph JSON version 2 validation (blocking)
+
+Before anything is constructed, `build()` validates the spec with
+`magic_agents.spec.validate_spec` and raises `GraphValidationError` listing
+every error: unknown node type, unknown or invalid `data` field, edge to or
+from a missing node or port, port type mismatch, unconnected required input,
+more than one edge into a one-value input unless they are exclusive routes
+(see [GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md#one-value-per-input)), duplicate ids, self-loops, named input
+and model role errors. Codes and example messages are in
+[GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md#validation). A version 1 graph is
+migrated first; the errors version 1 did not block on are tolerated for it and
+listed in its `GRAPH_FORMAT_V1_DEPRECATED` diagnostic. The checks below run
+after that, on the internal graph.
+
 ## Build-time validation
 
 `magic_agents.agt_flow.validate_graph()` currently checks:
@@ -32,7 +46,11 @@ After the graph is instantiated as an `AgentFlowModel`, `run_all_validations()` 
 4. fan-in/cardinality validation (`validate_edge_fan_in_compatibility`)
 5. conditional-specific validation
 
+`build()` adds one more check to the same report: the port types of the authored edges (see below).
+
 The resulting diagnostics are attached as a `GraphContractReport` on the built graph model.
+
+The declared input handles, the port cardinalities and the dynamic handle prefixes these checks read come from the node registry ([NODE_REGISTRY.md](NODE_REGISTRY.md)); `magic_agents.util.handle_registry` exposes them under their old names.
 
 ### Target-handle validation
 
@@ -45,14 +63,14 @@ The code validates `edge.targetHandle` against the target node's declared input 
 
 ### Fan-in / cardinality validation
 
-The runtime now explicitly models multi-edge fan-in instead of treating it as universally invalid.
+Every input port declares `cardinality` `"one"` or `"many"`:
 
-- multi-edge fan-in to the same `targetHandle` is supported in principle
-- exclusive ports (`cardinality="one"`, `exclusive=true`) with multiple incoming edges surface diagnostics
-- ambiguous ports produce advisory warnings
-- explicitly multi-compatible ports (`cardinality="many"`, `multi_compatible=true`) are accepted
+- a `many` port (llm `tools`/`skills`, loop `loop`, an unnamed `end`, `void`) accepts every edge
+- a one-value port (every other port, every port family, a named `end`) with several incoming edges is accepted only when the edges are pairwise exclusive: guarded by different routes of one `conditional`, or by a node's outputs and its `error` output (`policy.on_error: "route"`), directly or downstream with no unrouted edge joining in (`magic_agents.util.branches`). Otherwise it is `CARDINALITY` (blocking in `validate_spec`, a diagnostic in the legacy `validate_edge_fan_in_compatibility`)
 
-This is why current docs should talk about fan-in compatibility, not just duplicate-edge rejection.
+### Port-type check
+
+Each port in the node registry has a type (`TEXT`, `JSON`, `MESSAGES`, `MODEL`, `TOOL`, ...). Before sorting, `build()` resolves both ends of every edge (after `data.handles` renames and the node's mode, for example `fetch` with `tool_mode`) and compares the types with `port_compatibility()`. An edge whose source type the target does not accept, for example a `text` output into an llm's `handle-client-provider` (`TEXT` into `MODEL`), gets a `PORT_TYPE_MISMATCH` warning naming the edge and both types. Only a version 1 graph built through the migration bridge can get here with a mismatch (in version 2 it is a blocking validation error), and the warning is always reported. Edges whose ends do not resolve to a declared port are not checked.
 
 ## Conditional validation
 
@@ -64,9 +82,11 @@ After node instantiation, `ConditionalEdgeValidator.validate()` checks condition
 
 These results are attached to the built graph and emitted by the executor.
 
-## Validation modes
+## Validation modes (removed)
 
-`AgentFlowModel.contract_config` supports:
+`build()` no longer reads `contract_config`: the version 1 migration drops it,
+version 2 rejects it, and the contract report always runs in `warn` mode. The
+former modes were:
 
 - `off` — skip the contract validation chain (`run_all_validations`); the conditional-edge and source-handle checks still run in every mode
 - `shadow` — compute diagnostics and attach the report, but do not surface them
@@ -87,14 +107,7 @@ Contract diagnostics are attached to `graph.contract_report`; they are not all t
 
 ## Actual cycle behavior
 
-This repo contains two different cycle-related ideas:
-
-- `detect_cycles()` in `magic_agents/node_system/__init__.py` raises `ValueError`
-- the build path actually calls `sort_nodes()`, which uses `perform_topological_sort()` and falls back to insertion order on `NetworkXUnfeasible`
-
-So the important truth is:
-
-> the current build path does **not** use `detect_cycles()` to hard-fail graphs.
+The build path calls `sort_edges()`, which uses `perform_topological_sort()` and falls back to insertion order on `NetworkXUnfeasible`. It does **not** hard-fail graphs that contain a cycle.
 
 That means older claims like "all cycles abort execution" are stale.
 

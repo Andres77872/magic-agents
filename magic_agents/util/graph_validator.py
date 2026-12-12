@@ -302,8 +302,11 @@ def validate_edge_handles(
             })
             continue
         
-        # Get output handles from the node instance
+        # Get output handles from the node instance (and the error output its policy may route)
         instance_handles = get_node_output_handles_from_instance(source_node)
+        if getattr(getattr(source_node, 'policy', None), 'routes_errors', False):
+            from magic_agents.registry.definition import ERROR_PORT
+            instance_handles = {*instance_handles, ERROR_PORT.handle}
         
         # Validate the source handle
         is_valid, reason = is_valid_source_handle(
@@ -506,6 +509,12 @@ def validate_edge_fan_in_compatibility(
         fan_in_groups.setdefault(target_node_id, {})
         fan_in_groups[target_node_id].setdefault(target_handle, []).append(edge)
     
+    # Edges that are mutually exclusive branches (different routes of one
+    # conditional, or a node's outputs and its routed error) never deliver
+    # together: such a group takes one value (magic_agents.util.branches).
+    from magic_agents.util.branches import built_edge_guards, non_exclusive_pairs
+    guards = None
+
     # Check each fan-in group
     for target_node_id, handle_groups in fan_in_groups.items():
         target_node = nodes.get(target_node_id)
@@ -519,6 +528,10 @@ def validate_edge_fan_in_compatibility(
         for target_handle, edges_to_handle in handle_groups.items():
             # Single edge - no fan-in concern
             if len(edges_to_handle) <= 1:
+                continue
+            if guards is None:
+                guards = built_edge_guards(nodes, edges)
+            if not non_exclusive_pairs([e.id for e in edges_to_handle], guards):
                 continue
             
             # Get cardinality info for this port

@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "metadata": {
+      "id": "image_generate_queue",
+      "title": "Generate an image (queued job)",
+      "description": "Generate an image from a prompt through an asynchronous queue API (fal.ai's queue: https://queue.fal.run/<model>): submit the request, check its status every poll interval until it is COMPLETED, then fetch the result and return its first image URL."
+  },
+  "nodes": [
+    {"id": "prompt", "type": "user_input", "data": {"input": "prompt", "port": "TEXT", "description": "What the image shows."}},
+    {"id": "endpoint", "type": "user_input", "data": {"input": "endpoint", "port": "TEXT", "description": "The model's queue endpoint URL (fal.ai: https://queue.fal.run/<model id>)."}},
+    {"id": "parameters", "type": "user_input", "data": {"input": "parameters", "port": "JSON", "default": {}, "description": "Other request fields (image_size, num_images, output_format...), sent as given. Optional."}},
+    {"id": "headers", "type": "user_input", "data": {"input": "headers", "port": "JSON", "default": {}, "description": "HTTP headers for every request of the job (fal.ai: Authorization: Key <key>). Optional."}},
+    {"id": "poll_interval", "type": "user_input", "data": {"input": "poll_interval", "port": "JSON", "default": 1, "description": "Seconds between two status checks. Default 1."}},
+    {"id": "max_polls", "type": "user_input", "data": {"input": "max_polls", "port": "JSON", "default": 60, "description": "The most status checks: a job still not COMPLETED after them fails the node (LOOP_MAX_ITERATIONS_EXCEEDED) instead of waiting without end. Default 60, about a minute at the default interval."}},
+    {"id": "request", "type": "parser", "data": {"text": "{\"prompt\": {{ prompt | tojson }}{% for key, value in parameters.items() %}, {{ key | tojson }}: {{ value | tojson }}{% endfor %}}"}},
+    {"id": "submit", "type": "fetch", "data": {"method": "POST"}},
+    {"id": "status-url", "type": "parser", "data": {"text": "{{ job.status_url }}"}},
+    {"id": "poll", "type": "loop", "data": {"until": "value.status == 'COMPLETED'"}},
+    {"id": "status", "type": "fetch", "data": {"method": "GET"}},
+    {"id": "result-url", "type": "parser", "data": {"text": "{%- set last = statuses | last -%}{{ last.response_url or job.response_url }}"}},
+    {"id": "result", "type": "fetch", "data": {"method": "GET"}},
+    {"id": "first", "type": "parser", "data": {"text": "{%- set items = answer.images or answer.data or [] -%}{%- set item = items[0] if items else {} -%}{{ item.url or '' }}"}},
+    {"id": "image", "type": "end", "data": {"output": "image"}},
+    {"id": "response", "type": "end", "data": {"output": "response"}}
+  ],
+  "edges": [
+    {"id": "with-prompt", "source": "prompt", "sourceHandle": "value", "target": "request", "targetHandle": "prompt"},
+    {"id": "with-parameters", "source": "parameters", "sourceHandle": "value", "target": "request", "targetHandle": "parameters"},
+    {"id": "submit-to", "source": "endpoint", "sourceHandle": "value", "target": "submit", "targetHandle": "url"},
+    {"id": "submit-headers", "source": "headers", "sourceHandle": "value", "target": "submit", "targetHandle": "headers"},
+    {"id": "submit-body", "source": "request", "sourceHandle": "text", "target": "submit", "targetHandle": "json_data"},
+    {"id": "queued", "source": "submit", "sourceHandle": "response", "target": "status-url", "targetHandle": "job"},
+    {"id": "start", "source": "submit", "sourceHandle": "response", "target": "poll", "targetHandle": "start"},
+    {"id": "interval", "source": "poll_interval", "sourceHandle": "value", "target": "poll", "targetHandle": "delay"},
+    {"id": "bound", "source": "max_polls", "sourceHandle": "value", "target": "poll", "targetHandle": "max_iterations"},
+    {"id": "status-to", "source": "status-url", "sourceHandle": "text", "target": "status", "targetHandle": "url"},
+    {"id": "status-headers", "source": "headers", "sourceHandle": "value", "target": "status", "targetHandle": "headers"},
+    {"id": "check", "source": "poll", "sourceHandle": "item", "target": "status", "targetHandle": "input"},
+    {"id": "checked", "source": "status", "sourceHandle": "response", "target": "poll", "targetHandle": "loop"},
+    {"id": "done", "source": "poll", "sourceHandle": "end", "target": "result-url", "targetHandle": "statuses"},
+    {"id": "submitted", "source": "submit", "sourceHandle": "response", "target": "result-url", "targetHandle": "job"},
+    {"id": "result-to", "source": "result-url", "sourceHandle": "text", "target": "result", "targetHandle": "url"},
+    {"id": "result-headers", "source": "headers", "sourceHandle": "value", "target": "result", "targetHandle": "headers"},
+    {"id": "answer", "source": "result", "sourceHandle": "response", "target": "first", "targetHandle": "answer"},
+    {"id": "image-out", "source": "first", "sourceHandle": "text", "target": "image", "targetHandle": "input"},
+    {"id": "response-out", "source": "result", "sourceHandle": "response", "target": "response", "targetHandle": "input"}
+  ]
+}

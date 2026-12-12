@@ -10,6 +10,32 @@ Perform an HTTP request, or expose an HTTP request as a callable tool.
 - model: `FetchNodeModel`
 - request rendering, execution and typed errors: `magic_agents/node_system/fetch_request.py`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `url` | TEXT | one edge |
+| in | `method` | TEXT | one edge |
+| in | `data` | JSON | one edge |
+| in | `json_data` | JSON | one edge |
+| in | `headers` | JSON | one edge; a context input: it never makes the node run on its own (a key wired from a named input does not send a request) |
+| in | `binary` | JSON | one edge; raw bytes body ([Bytes](#bytes)) |
+| in | `files` | JSON | one edge; multipart/form-data file parts ([Bytes](#bytes)) |
+| in | `input` | ANY | one edge |
+| out | `response` | JSON |  |
+
+Mode `tool` (tool_mode: the node emits a tool instead of sending) replaces the outputs:
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| out | `tool` | TOOL |  |
+
+Version 1 field aliases, rejected in version 2: `endpoint` → `url`, `query` → `params`, `body` → `data`, `json_body` → `json_data`.
+
+In tool mode (`tool_mode: true`) connect `tool` to an llm's `tools` input.
+
 ## Default output
 
 - `handle_fetch_output`
@@ -21,6 +47,7 @@ Perform an HTTP request, or expose an HTTP request as a callable tool.
 - `handle-fetch-data`
 - `handle-fetch-json_data`
 - `handle-fetch-headers`
+- `handle-fetch-binary`, `handle-fetch-files` — a bytes body ([Bytes](#bytes))
 - `handle_fetch_input` — template context only; exposed to Jinja rendering and does not override a request field
 
 `params`/`query` has no input handle; it always comes from the node data.
@@ -41,10 +68,24 @@ its input handle (`handle-url`, `handle-fetch-headers`, `handle-fetch-data`,
 JSON text on `handle-fetch-headers`/`handle-fetch-json_data` is parsed as
 JSON, not rendered.
 
+One exception: an **env reference**, the `{{env.NAME}}` text of a named
+input's graph-authored `default`, is resolved when it arrives unchanged on one
+of those four request-field inputs (in step and tool mode). Its env values are
+scrubbed from diagnostics like the node's own; a reserved name fails with
+`TemplateError` before sending. The same text reaching any other node stays
+the placeholder ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md), named
+inputs).
+
 All Fetch rendering (step mode, Hook-controlled mode, tool mode,
 `tool_parameters`) uses one `jinja2.sandbox.SandboxedEnvironment` with the
-project filters `fromjson`, `regex_replace`, `regex_findall` and `tojson`,
-plus the Jinja built-ins (`urlencode`, `default`, ...). The sandbox blocks
+project filters `fromjson` (with an optional fallback for text that is not
+JSON, `fromjson(none)`), `regex_replace`, `regex_findall`, `tojson`
+(`tojson(indent=None, sort_keys=False, ensure_ascii=True)`), `sha256` (hex
+digest of the UTF-8 text), `urlsplit` (a dict of `scheme`, `netloc`,
+`hostname`, `port`, `path`, `query`, `fragment`; none for a URL Python
+cannot split, such as a non-numeric port), `urlquote` and `urlunquote`
+(as in [parser.md](parser.md)), the function `now()` (the current
+time, `{"epoch_ms": <int>, "iso": "...Z"}`, as in [parser.md](parser.md)), plus the Jinja built-ins (`urlencode`, `default`, ...). The sandbox blocks
 attribute escapes (`__globals__`, `__class__`, `str.format`) with
 `TemplateError`; ordinary idioms such as `{% set _ = items.append(x) %}`
 work. Inputs are copied for each request, so a template that mutates a list
@@ -85,21 +126,74 @@ How each field is rendered:
   or a sibling list item. Text that does not parse fails with `TemplateError`.
 - **`data` given as a string** is the raw body: rendered as one leaf and sent
   as text.
+- **`binary`, `files`** (static): every string leaf is rendered as plain text,
+  so `"data:image/png;base64,{{ b64 }}"` works. From an input they are data.
+
+## Bytes
+
+A fetch sends and receives bytes as one JSON value, the **binary value**:
+
+```json
+{"content_type": "image/png", "base64": "iVBORw0KGgo..."}
+```
+
+`base64` is standard, padded base64 of the exact bytes. Nothing is decoded,
+re-encoded or cut on the way.
+
+### Binary responses
+
+The response's `Content-Type` decides how its body is returned (step mode,
+Hook-controlled mode and tool mode alike):
+
+| Content-Type | Output |
+| --- | --- |
+| `application/json`, `*+json` | decoded JSON |
+| `text/*`, any type with a `charset` parameter, `*+xml`, `*+yaml`, and the text application types (`application/xml`, `javascript`, `ecmascript`, `x-www-form-urlencoded`, `x-ndjson`, `yaml`, `x-yaml`, `toml`, `graphql`, `sql`) | text |
+| any other declared type (`image/png`, `application/pdf`, `application/octet-stream`, `audio/mpeg`, ...) | binary value, `content_type` = the header as sent |
+| none | text when the body is UTF-8, else a binary value with `content_type` `application/octet-stream` |
+
+A body declared as text that is not valid in its charset fails with
+`UnexpectedError`, as before. In tool mode the model receives the binary value
+as JSON text.
+
+### Sending bytes
+
+Two request fields (static in `data`, or on the `binary` / `files` inputs)
+send bytes. Each accepts, for one file:
+
+- a binary value `{"content_type", "base64", "filename"?}` (what a fetch returns, so a download can be sent on as is);
+- a `data:` URI (RFC 2397), base64 or percent-encoded; without a media type it is `text/plain;charset=US-ASCII`;
+- a chat file descriptor `{"name", "mime_type"?, "data": <data: URI>}` (what `user_input.files` delivers); `name` is the filename.
+
+A bare base64 string is refused: it does not say its type.
+
+| Field | Body sent | Combines with |
+| --- | --- | --- |
+| `binary` | the raw bytes, `Content-Type` from the value unless `headers` set one | nothing: with `json_data`, `data` or `files` it fails with `TemplateError` ("A request has one body") |
+| `files` | `multipart/form-data`: an object of `field name: file`, one file part per entry (filename = the value's `filename`/`name`, else the field name) | `data` as an object of text form fields (a non-string value is sent as its JSON text; on the `data` input, the object or its JSON text, as a parser renders it); not `json_data` |
+
+Malformed values fail with `TemplateError` before anything is sent (invalid
+base64, a value that is none of the three shapes, `files` that is not an
+object, `data` text with `files`, a field name with a line break).
+
+Under coordination (the controlled transport) a binary or multipart request
+is refused with `CoordinationError` `external_request_limit`: the controlled
+transport admits text and JSON bodies only.
 
 ## Step mode
 
-- sends the request when at least one input is set; with no inputs set it
-  yields `{}` and sends nothing
-- a non-GET request without a body yields `{}` and sends nothing
-- a JSON response (`Content-Type: application/json`) is decoded; any other
-  content type is returned as text
+- a step Fetch that runs sends its request, also with no input set: a source
+  node (no incoming edge) or inputs that delivered `null`. To not send, do not
+  run the node (route around it with a `conditional`)
+- a request without a body (any method: `POST`, `DELETE`, `PUT`...) is sent with no body
+- a JSON response (`Content-Type: application/json`) is decoded; a text
+  response is returned as text and a binary one as a binary value
+  ([Bytes](#bytes))
 - the same node sends the same request and returns the same output when a
   lifecycle Hook controls it: the Hook-controlled operation runs this
-  step-mode core (the "no inputs" rule included). Only the failure surface
-  differs, see below
-- a Hook child call or redirect into a step Fetch always sends its request,
-  also with empty content (`await context.call(edge, {})` into a static-URL
-  Fetch)
+  step-mode core. Only the failure surface differs, see below
+- a Hook child call or redirect into a step Fetch sends its request, also
+  with empty content (`await context.call(edge, {})` into a static-URL Fetch)
 
 ### Failures
 
@@ -171,9 +265,9 @@ input map (its template context), so another step Fetch's
   rendered exactly once; unknown keys become extra JSON body fields; a
   `headers` entry may be a dict or JSON object text
 - the tool returns a string to the model: the JSON-normalized body, the text
-  body, or `HTTP <code>: <reason>` plus the full response body on non-2xx
+  body, the binary value as JSON ([Bytes](#bytes)), or `HTTP <code>: <reason>` plus the full response body on non-2xx
   (env values used by the request scrubbed); logs carry a redacted preview
-- a non-GET call without a body returns `{"error": "No body provided for <METHOD> request"}`
+- a call without a body (any method) is sent with no body
 - a network failure returns `{"error": "Network error: <text>"}`; an invalid
   URL is named only as `scheme://host[:port]/path` (no query, user info or
   secrets), other client errors name at most host and port
@@ -184,6 +278,7 @@ input map (its template context), so another step Fetch's
 - `tool_name`
 - `tool_description` — optional explicit description exposed in the tool schema
 - `tool_parameters`
+- `approval` — `{"rejection": ..., "message"?: ...}`: each call waits for a person's approval ([RESUMABLE_RUNS.md](../wiki/RESUMABLE_RUNS.md))
 
 ## Gotchas
 

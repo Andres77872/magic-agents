@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional, AsyncGenerator, TYPE_CHECKING
 from datetime import datetime, UTC
 
 from magic_agents.models.model_agent_run_log import ModelAgentRunLog
-from magic_agents.models.debug_feedback import NodeDebugInfo
+from magic_agents.util.aio import wait_for
 from magic_agents.util.telemetry import magic_telemetry
 
 if TYPE_CHECKING:
@@ -20,11 +20,62 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class NodeReportedError(RuntimeError):
+    """A node reported an error and left an output its consumers wait on undelivered.
+
+    ``Node.__call__`` raises it once ``process()`` has finished, so a reported
+    failure takes the same path as a raised one: ``on_node_error`` hooks and
+    observers, the executor's failure frame, and the ``upstream_error`` bypass
+    of every node waiting on the missing output.
+    """
+
+    def __init__(self, node_id: Optional[str], error_type: str, error_message: str, undelivered):
+        self.node_id = node_id
+        self.error_type = error_type
+        self.error_message = error_message
+        self.undelivered = tuple(sorted(str(handle) for handle in undelivered))
+        super().__init__(
+            f"Node '{node_id}' reported {error_type}: {error_message} "
+            f"(not delivered: {', '.join(self.undelivered)})"
+        )
+
+
+async def _within(source, seconds: Optional[float], node_id: Optional[str]):
+    """The items of ``source``; with ``seconds``, a NODE_TIMEOUT failure once that long has passed.
+
+    Each item is awaited in the calling task (util.aio.wait_for), so the timeout
+    cancels the node's own work where it waits, as a cancelled run would.
+    """
+    if seconds is None:
+        async for item in source:
+            yield item
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while True:
+        try:
+            item = await wait_for(anext(source), timeout=max(0.0, deadline - loop.time()))
+        except StopAsyncIteration:
+            return
+        except TimeoutError:
+            if loop.time() < deadline:
+                raise  # the node's own timeout, not the policy's
+            from magic_agents.hooks.invocation_control import policy_timeout
+            raise policy_timeout(node_id, seconds) from None
+        yield item
+
+
 class Node(abc.ABC):
     """
     Abstract base class for a Node in the LLM orchestration system.
     Each subclass must implement the `process` method.
     """
+
+    # ``data.policy`` (NodePolicy), set by NodeDefinition.create(); None: no policy.
+    policy = None
+    # The handles of the node's context inputs (registry ports declared
+    # ``context``), set by NodeDefinition.create(): they never make it run on their own.
+    CONTEXT_INPUTS: frozenset = frozenset()
 
     def __init__(
             self,
@@ -54,18 +105,15 @@ class Node(abc.ABC):
         self._hooks = None
         self.node_id = node_id
         self.node_type = node_type
+        # Output handles that consumers wait on, set by the graph's event
+        # dispatcher. None outside a graph run: no delivery check applies.
+        self._connected_outputs: Optional[frozenset] = None
         self.extra_params = kwargs
-        # Add node_type to extra_params for telemetry
+        # Reported with extra_params in the debug internal state.
         self.extra_params['node_type'] = node_type
-        
-        # Debug tracking
-        self._debug_info: Optional[NodeDebugInfo] = None
-        self._execution_start: Optional[datetime] = None
-        self._execution_end: Optional[datetime] = None
-        
+
         if self.debug:
             logger.debug(f"Node ({self.node_id}) initialized with params: {kwargs}")
-            self._init_debug_info()
 
     def prep(self, content: Any) -> Dict[str, Any]:
         """
@@ -156,7 +204,38 @@ class Node(abc.ABC):
             "type": "debug",
             "content": error_info
         }
-    
+
+    def _is_own_error_report(self, frame: dict) -> bool:
+        """A ``yield_debug_error`` frame from this node that is not a warning.
+
+        Lifecycle frames (with ``event_type``) and frames a node forwards from
+        a child graph (another ``node_id``) are not this node's report.
+        """
+        content = frame.get('content')
+        return (frame.get('type') == 'debug' and isinstance(content, dict)
+                and bool(content.get('error_type')) and not content.get('event_type')
+                and content.get('severity', 'error') != 'warning'
+                and content.get('node_id') == (self.node_id or 'unknown'))
+
+    def _reported_failure(self, reported: Optional[dict], emitted: set) -> Optional[NodeReportedError]:
+        """The failure of a node that reported an error and left a waited-on output undelivered.
+
+        A report next to every connected output is a diagnostic, and so is one
+        from a node nothing waits on. A node that signalled BYPASS_ALL has
+        already failed through the executor.
+        """
+        connected = getattr(self, '_connected_outputs', None)
+        if reported is None or not connected:
+            return None
+        from magic_agents.models.factory.Nodes.ConditionalNodeModel import ConditionalSignalTypes
+        if ConditionalSignalTypes.BYPASS_ALL in emitted:
+            return None
+        undelivered = connected - emitted
+        if not undelivered:
+            return None
+        return NodeReportedError(self.node_id, str(reported.get('error_type')),
+                                 str(reported.get('error_message') or ''), undelivered)
+
     def yield_static(self, content: any, content_type: str = 'end'):
         """
         Creates an output event for routing to connected nodes.
@@ -215,8 +294,6 @@ class Node(abc.ABC):
         - Calls observer.on_node_end() AFTER process() completes successfully
         - Calls observer.on_node_error() in the exception handler (before re-raise)
         - Measures duration_ms internally
-        - Legacy _start_debug_tracking() / _end_debug_tracking() retained for
-          _debug_info state but no longer yield debug events inline.
         
         Phase 4: Hook Invocation
         - Invokes on_node_start hook BEFORE observer
@@ -282,22 +359,26 @@ class Node(abc.ABC):
                 inputs=self._safe_copy_dict(self.inputs),
             )
 
-        # Legacy debug tracking — ONLY when observer path is inactive.
-        # When observer is provided, the observer handles all debug event
-        # emission.  Legacy tracking creates NodeDebugInfo objects that can
-        # fail Pydantic validation on unusual inputs (loop sub-nodes, etc.)
-        # and is no longer needed for the observer path.
-        if observer is None:
-            self._run_legacy_debug_tracking(self._start_debug_tracking)
-
         error_msg = None
         completed = False
         try:
             # Execute subclass-specific logic.
             processor = control.process_node(self, chat_log) if controlled else self.process(chat_log)
-            async with aclosing(processor) as source:
-                async for result in source:
+            emitted: set = set()
+            reported: Optional[dict] = None
+            # A controlled node's policy timeout bounds each attempt (InvocationControl);
+            # otherwise it bounds this run of process().
+            timeout = None if controlled or self.policy is None else self.policy.timeout
+            async with aclosing(processor) as source, aclosing(_within(source, timeout, self.node_id)) as items:
+                async for result in items:
+                    if isinstance(result, dict):
+                        emitted.add(result.get('type'))
+                        if reported is None and self._is_own_error_report(result):
+                            reported = result['content']
                     yield result
+            failure = self._reported_failure(reported, emitted)
+            if failure is not None:
+                raise failure
             completed = True
         except (Exception, asyncio.CancelledError, GeneratorExit) as e:
             with CancelScope(shield=isinstance(e, (asyncio.CancelledError, GeneratorExit))):
@@ -336,15 +417,10 @@ class Node(abc.ABC):
                     # Lets the executor mark its failure frame as a duplicate.
                     self._hook_reported_error = e
 
-                # Legacy debug tracking — only when observer is inactive
-                if observer is None:
-                    self._run_legacy_debug_tracking(self._end_debug_tracking, error=error_msg)
-
                 # Re-raise so executor can mark node ERROR and propagate
                 # error cascade bypass to downstream nodes (Phase 4).
                 raise
         finally:
-            # End legacy debug tracking if not already done (normal execution path)
             if completed and error_msg is None:
                 _node_end_time = datetime.now(UTC)
                 _duration_ms = (_node_end_time - _node_start_time).total_seconds() * 1000
@@ -361,10 +437,7 @@ class Node(abc.ABC):
                         start_time=_node_start_time_iso,
                     )
 
-                # Legacy debug tracking — only when observer is inactive
-                if observer is None:
-                    self._run_legacy_debug_tracking(self._end_debug_tracking, error=None)
-                # === HOOK: on_node_end (AFTER debug tracking in success path, Phase 4) ===
+                # === HOOK: on_node_end (AFTER the observer in the success path, Phase 4) ===
                 if _hook_ctx is not None:
                     _hook_end = datetime.now(UTC)
                     _hook_ctx.timestamp = _hook_end
@@ -409,97 +482,6 @@ class Node(abc.ABC):
         Check if debug mode is enabled for this node.
         """
         return self.debug
-    
-    def _init_debug_info(self):
-        """Initialize debug information structure."""
-        self._debug_info = NodeDebugInfo(
-            node_id=self.node_id or "unknown",
-            node_type=self.node_type or "unknown",
-            node_class=self.__class__.__name__
-        )
-    
-    def _run_legacy_debug_tracking(self, track, **kwargs) -> None:
-        """Run a legacy debug tracking step; bookkeeping must never fail the node."""
-        try:
-            track(**kwargs)
-        except Exception:
-            logger.warning(
-                "Node (%s): legacy debug tracking failed; continuing execution",
-                self.node_id, exc_info=True,
-            )
-
-    def _start_debug_tracking(self) -> Optional[NodeDebugInfo]:
-        """
-        Start tracking debug information for this node execution.
-        
-        Returns partial NodeDebugInfo with is_running=True for NODE_START event.
-        Called from __call__() before process() executes.
-        
-        Phase 1: Minimal Viable Observability - yields NODE_START event with running state.
-        """
-        if not self.debug:
-            return None
-        
-        if self._debug_info is None:
-            self._init_debug_info()
-        
-        self._execution_start = datetime.now(UTC)
-        self._debug_info.start_time = self._execution_start.isoformat()
-        self._debug_info.inputs = self._safe_copy_dict(self.inputs)
-        
-        # Mark as running (Phase 1: NODE_START event)
-        self._debug_info.is_running = True
-        self._debug_info.was_executed = False
-        self._debug_info.was_bypassed = False
-        
-        if self.debug:
-            logger.debug(f"Node ({self.node_id}): Started execution tracking (is_running=True)")
-        
-        # Return partial debug info for NODE_START event
-        return NodeDebugInfo(
-            node_id=self.node_id or "unknown",
-            node_type=self.node_type or "unknown",
-            node_class=self.__class__.__name__,
-            start_time=self._execution_start.isoformat(),
-            inputs=self._safe_copy_dict(self.inputs),
-            is_running=True,
-            was_executed=False,
-            was_bypassed=False
-        )
-    
-    def _end_debug_tracking(self, error: Optional[str] = None):
-        """
-        End tracking debug information and capture final state.
-        
-        Sets is_running=False for NODE_END event (Phase 1: Minimal Viable Observability).
-        """
-        if not self.debug or self._debug_info is None:
-            return
-        
-        self._execution_end = datetime.now(UTC)
-        self._debug_info.end_time = self._execution_end.isoformat()
-        
-        # Calculate execution duration
-        if self._execution_start:
-            duration = (self._execution_end - self._execution_start).total_seconds() * 1000
-            self._debug_info.execution_duration_ms = duration
-        
-        # Capture outputs
-        self._debug_info.outputs = self._safe_copy_dict(self.outputs)
-        
-        # Capture internal state
-        self._debug_info.internal_variables = self._capture_internal_state()
-        
-        # Mark execution status and clear running state
-        self._debug_info.was_executed = True
-        self._debug_info.is_running = False  # Phase 1: NODE_END event
-        self._debug_info.error = error
-        
-        if self.debug:
-            logger.debug(
-                f"Node ({self.node_id}): Ended execution tracking "
-                f"(duration: {self._debug_info.execution_duration_ms:.2f}ms, is_running=False)"
-            )
     
     def _capture_internal_state(self) -> Dict[str, Any]:
         """
@@ -562,32 +544,3 @@ class Node(abc.ABC):
             return str(value)
         except:
             return f"<{type(value).__name__}>"
-    
-    def get_debug_info(self) -> Optional[NodeDebugInfo]:
-        """Get the debug information for this node."""
-        return self._debug_info
-    
-    def mark_bypassed(self):
-        """
-        Mark this node as bypassed (e.g., in conditional flow).
-        
-        Phase 1: Sets is_running=False since bypassed nodes never execute.
-        """
-        if not self.debug:
-            return
-            
-        # Initialize debug info if not already done
-        if self._debug_info is None:
-            self._init_debug_info()
-        
-        # Capture current state before marking as bypassed
-        self._debug_info.inputs = self._safe_copy_dict(self.inputs)
-        self._debug_info.outputs = self._safe_copy_dict(self.outputs)
-        self._debug_info.internal_variables = self._capture_internal_state()
-        
-        # Mark as bypassed (not running, not executed)
-        self._debug_info.was_bypassed = True
-        self._debug_info.was_executed = False
-        self._debug_info.is_running = False  # Phase 1: Bypassed nodes never run
-        
-        logger.debug(f"Node ({self.node_id}): Marked as bypassed (is_running=False)")

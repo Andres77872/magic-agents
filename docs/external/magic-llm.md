@@ -98,13 +98,9 @@ depends on the flush. When the loop runs in a worker thread (the sync
 schedule on.
 
 **Effect on magic-agents:** `magic_agents/hooks/hook_relay.py` schedules async
-`FlowHooks` with `asyncio.create_task()` and flushes them on exit. In
-`NodeLLM`'s legacy sync fallbacks (used only when the client has no
-`run_agent_async()`/`run_agent_stream_async()`), async hooks called from the
-worker thread are dropped with a warning. The streaming fallback therefore
-iterates the sync stream on the event-loop thread, which blocks the loop. The
-pinned `magic_llm` provides the async APIs, so these fallbacks are not used in
-practice.
+`FlowHooks` with `asyncio.create_task()` and flushes them on exit. `NodeLLM`
+only uses `run_agent_async()`/`run_agent_stream_async()`, so its relay always
+has a running event loop.
 
 **Suggested fix:** add an async hook protocol (`async def on_*`) that
 `AsyncAgentLoop` awaits, or accept a loop/executor to which sync callbacks are

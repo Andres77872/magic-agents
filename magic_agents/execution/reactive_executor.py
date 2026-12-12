@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 from anyio import CancelScope
 from contextlib import aclosing
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import logging
 import os
 import time
@@ -18,9 +20,6 @@ import uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
 from datetime import datetime, UTC
 from magic_agents.util.aio import wait_for
-
-# Loop execution constants
-DEFAULT_MAX_ITERATIONS = 100
 
 
 class InputWaitTimeout(asyncio.TimeoutError):
@@ -35,15 +34,18 @@ DEFAULT_TOTAL_TIMEOUT_MS = 300000
 
 from magic_llm.model.ModelChatStream import ChatCompletionModel
 
-from magic_agents.execution.recorder import recorded_graph, current_scope, CoreLoopCursor
+from magic_agents.execution.recorder import (recorded_graph, current_scope, CoreLoopCursor, loop_cursor_key, set_execution_phase,
+                                             reset_execution_phase)
 from magic_agents.execution.event_dispatcher import GraphEventDispatcher, NodeState
+from magic_agents.execution.interrupts import InterruptError, InterruptPending
 from magic_agents.execution.conditional_routing import ConditionalRouting
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
 from magic_agents.models.model_agent_run_log import ModelAgentRunLog
 from magic_agents.models.factory.Nodes.ConditionalNodeModel import ConditionalSignalTypes
-from magic_agents.util.const import SYSTEM_EVENT_STREAMING, SYSTEM_EVENT_DEBUG, SYSTEM_EVENT_DEBUG_SUMMARY, SYSTEM_EVENT_TYPES
+from magic_agents.util.const import SYSTEM_EVENT_STREAMING, SYSTEM_EVENT_DEBUG, SYSTEM_EVENT_DEBUG_SUMMARY, SYSTEM_EVENT_TYPES, SYSTEM_EVENT_REASONING
 from magic_agents.hooks.hook_registry import HookRegistry
 from magic_agents.hooks.runtime_config import RuntimeConfig
+from magic_agents.hooks.invocation_control import PolicySkipped
 from magic_agents.debug.registry import ObserverRegistry
 from magic_agents.debug.observer import DebugObserver
 from magic_agents.util.coordination_capabilities import require_runtime_coordination
@@ -64,11 +66,73 @@ def _error_context(error: BaseException) -> Dict[str, Any]:
     """Sanitized diagnostic context carried by typed node failures (Fetch).
 
     Also for a Hook-controlled Fetch, whose failure is an ``OperationFailure``
-    with the context in its outcome details.
+    with the context in its outcome details. A reply that breaks its schema
+    names where; a provider refusal names the provider and feature.
     """
     from magic_agents.node_system.fetch_request import error_context
+    from magic_llm.exception.ChatException import StructuredOutputValidationError, UnsupportedFeatureError
     context = error_context(error)
+    if isinstance(error, StructuredOutputValidationError):
+        # Never ``detail``: the validator's message may quote the reply.
+        context = {key: value for key in ('json_path', 'schema_path', 'validator')
+                   if (value := getattr(error, key, None)) is not None}
+    elif isinstance(error, UnsupportedFeatureError):
+        context = {'provider': error.provider, 'feature': error.feature}
     return {"context": context} if context else {}
+
+
+def _reasoning_event(node_id: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    """The run event of a reasoning chunk (an llm's ``reasoning_stream`` output).
+
+    Marked for visible-output resume under its own response identity, so the
+    offsets of a node's content events never count reasoning.
+    """
+    chunk = item["content"]["content"]
+    core = current_scope()
+    if core is not None:
+        chunk = core.mark_output(node_id, chunk, stream=SYSTEM_EVENT_REASONING)
+    return {
+        "type": SYSTEM_EVENT_REASONING,
+        "content": chunk,
+        "source_node": node_id,
+        "source_node_path": item.get("source_node_path", [node_id]),
+    }
+
+
+def _stream_chunk_text(chunk: Any, reasoning: bool) -> str:
+    """The text a stream chunk carries (its reasoning text for a reasoning chunk)."""
+    choices = getattr(chunk, 'choices', None)
+    delta = getattr(choices[0], 'delta', None) if choices else None
+    if delta is None:
+        return ''
+    if reasoning:
+        return getattr(delta, 'reasoning_content', None) or getattr(delta, 'reasoning', None) or ''
+    return getattr(delta, 'content', None) or ''
+
+
+class _WiredStreams:
+    """The text of a node's stream outputs that edges consume.
+
+    A stream output's chunks go to the run, not over edges; an edge from it
+    receives the whole text once the node completes.
+    """
+
+    def __init__(self, node: Any, edges: Any):
+        handles = {edge.sourceHandle for edge in edges}
+        self.content = getattr(node, 'OUTPUT_HANDLE_CONTENT', None)
+        self.reasoning = getattr(node, 'OUTPUT_HANDLE_REASONING_STREAM', None)
+        self.parts: Dict[str, List[str]] = {handle: [] for handle in (self.content, self.reasoning)
+                                            if handle and handle in handles}
+
+    def add(self, item_type: str, item: Dict[str, Any]) -> None:
+        if item_type in self.parts:
+            content = item.get('content')
+            chunk = content.get('content') if isinstance(content, dict) else content
+            self.parts[item_type].append(_stream_chunk_text(chunk, item_type == self.reasoning))
+
+    def deliver(self, node: Any) -> None:
+        for handle, parts in self.parts.items():
+            node.outputs[handle] = ''.join(parts)
 
 
 def _error_code(error: BaseException) -> Dict[str, Any]:
@@ -98,6 +162,11 @@ def _failure_record(error: BaseException) -> Dict[str, Any]:
     if (record["error_code"] == "INNER_FLOW_FAILED" and isinstance(details, dict)
             and isinstance(details.get("cause_path"), list)):
         record["cause_path"] = [str(part) for part in details["cause_path"]]
+    declared = getattr(error, "declared", None)
+    if isinstance(declared, dict):
+        # A failure the graph declared (an error end, or an inner node failing
+        # with one): an enclosing inner node or tool fails with it.
+        record["declared"] = declared
     return record
 
 
@@ -123,139 +192,226 @@ def _fill_result(
     })
 
 
+def _interrupting_nodes(nodes: Dict[str, Any]) -> List[str]:
+    """Nodes that may stop the run for an answer: interrupt nodes, tools that declare
+    approval, and inner flows holding either. One inside a tool call is refused."""
+    found = []
+    for node_id, node in nodes.items():
+        if getattr(node, 'can_interrupt', False):
+            found.append(node_id)
+            continue
+        inner = getattr(node, 'inner_graph', None)
+        if inner is not None and _interrupting_nodes(inner.nodes):
+            if getattr(node, 'tool_mode', False):
+                raise InterruptError('interrupt_inside_tool_unsupported',
+                                     f"Inner node '{node_id}' is a tool and its flow can interrupt; "
+                                     f"declare approval on the tool instead")
+            found.append(node_id)
+    return found
+
+
 def find_iteration_subgraph(
     loop_id: str,
     nodes: Dict[str, Any],
     edges: List[Any]
 ) -> Set[str]:
-    """
-    Find all nodes in the iteration subgraph.
-    
-    Uses BFS starting from nodes connected to handle_item,
-    following edges until reaching handle_loop or the loop node.
-    
-    Args:
-        loop_id: The ID of the loop node
-        nodes: Dictionary of all nodes in the graph
-        edges: List of all edges in the graph
-        
-    Returns:
-        Set of node IDs that are part of the iteration subgraph
-    """
+    """The body of one loop: nodes reachable from its item output, not across its feedback input."""
+    from magic_agents.util.loop_topology import loop_bodies
     loop_node = nodes[loop_id]
-    item_handle = loop_node.OUTPUT_HANDLE_ITEM
-    loop_handle = loop_node.INPUT_HANDLE_LOOP
-    end_handle = loop_node.OUTPUT_HANDLE_END
-    
-    # Find starting nodes (receive handle_item)
-    start_nodes = set()
-    for edge in edges:
-        if edge.source == loop_id and edge.sourceHandle == item_handle:
-            start_nodes.add(edge.target)
-    
-    # BFS to find all reachable nodes
-    iteration_nodes = set()
-    visited = set()
-    queue = list(start_nodes)
-    
-    while queue:
-        node_id = queue.pop(0)
-        
-        if node_id in visited:
-            continue
-        visited.add(node_id)
-        
-        # Don't include the loop node itself
-        if node_id == loop_id:
-            continue
-            
-        iteration_nodes.add(node_id)
-        
-        # Find downstream nodes
-        for edge in edges:
-            if edge.source == node_id:
-                # Stop traversal at loop feedback edge
-                if edge.target == loop_id and edge.targetHandle == loop_handle:
-                    continue
-                # Don't traverse to end-graph nodes via handle_end
-                if edge.source == loop_id and edge.sourceHandle == end_handle:
-                    continue
-                if edge.target not in visited:
-                    queue.append(edge.target)
-    
-    return iteration_nodes
+    bodies = loop_bodies({loop_id: (loop_node.OUTPUT_HANDLE_ITEM, loop_node.INPUT_HANDLE_LOOP)},
+                         [(edge.source, edge.sourceHandle, edge.target, edge.targetHandle) for edge in edges])
+    return set(bodies[loop_id])
 
 
-def topological_sort_iteration(
-    iteration_nodes: Set[str],
-    item_edges: List[Any],
-    loop_back_edges: List[Any],
-    all_edges: List[Any] = None,
-) -> List[str]:
-    """
-    Sort iteration nodes in execution order using Kahn's algorithm.
-    
-    Args:
-        iteration_nodes: Set of node IDs in the iteration subgraph
-        item_edges: Edges from loop handle_item to downstream nodes
-        loop_back_edges: Edges that feed back to loop handle_loop
-        all_edges: All graph edges (optional) — used to discover internal
-            edges between iteration nodes (e.g. conditional branches).
-        
-    Returns:
-        List of node IDs in topological execution order
-    """
-    # Build adjacency graph for iteration subgraph only
-    in_degree = {n: 0 for n in iteration_nodes}
-    adjacency = {n: [] for n in iteration_nodes}
-    
-    relevant_edges = item_edges + loop_back_edges
-    for edge in relevant_edges:
-        if edge.source in iteration_nodes and edge.target in iteration_nodes:
-            adjacency[edge.source].append(edge.target)
-            in_degree[edge.target] += 1
-    
-    # Also include edges between iteration nodes from the full edge list
-    # (e.g. conditional → branch edges that aren't item_edges or loop_back_edges)
-    if all_edges is not None:
-        for edge in all_edges:
-            if (edge.source in iteration_nodes and edge.target in iteration_nodes
-                    and edge not in relevant_edges):
-                adjacency[edge.source].append(edge.target)
-                in_degree[edge.target] += 1
-    
-    # Also consider edges where source is NOT in iteration_nodes but target is
-    # (these are the entry points from handle_item)
-    for edge in item_edges:
-        if edge.source not in iteration_nodes and edge.target in iteration_nodes:
-            # Target has no in-degree from other iteration nodes
-            pass  # in_degree is already 0 from initialization
-    
-    # Kahn's algorithm
-    queue = [n for n in iteration_nodes if in_degree[n] == 0]
-    result = []
-    
-    while queue:
-        node = queue.pop(0)
-        result.append(node)
-        
-        for neighbor in adjacency[node]:
-            in_degree[neighbor] -= 1
-            if in_degree[neighbor] == 0:
-                queue.append(neighbor)
-    
-    # If result doesn't contain all nodes, there's a cycle (shouldn't happen)
-    if len(result) != len(iteration_nodes):
-        logger.warning(
-            "Topological sort incomplete: got %d of %d nodes",
-            len(result), len(iteration_nodes)
+# The loop iterations enclosing the node task running in this context:
+# ((loop id, item index), ...), outermost first; () outside any loop body.
+_loop_frames: ContextVar[tuple] = ContextVar('magic_agents_loop_frames', default=())
+
+
+def _hook_dependency_edges(nodes: Dict[str, Any], edges: List[Any]) -> List[Any]:
+    """Virtual source-to-Hook edges of attached edge Hooks (scheduling only, never payload)."""
+    from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
+    return [
+        EdgeNodeModel(
+            id=GraphEventDispatcher._hook_trigger_edge_id(edge.id, edge.hooks.hook_node_id),
+            source=edge.source, sourceHandle=edge.sourceHandle, target=edge.hooks.hook_node_id,
+            targetHandle=nodes[edge.hooks.hook_node_id].INPUT_HANDLE_HOOK_CONTEXT,
         )
-        # Add missing nodes at the end
-        for n in iteration_nodes:
-            if n not in result:
-                result.append(n)
-    
-    return result
+        for edge in edges
+        if edge.hooks and edge.hooks.enabled and edge.hooks.hook_node_id in nodes
+        and hasattr(nodes[edge.hooks.hook_node_id], "INPUT_HANDLE_HOOK_CONTEXT")
+    ]
+
+
+@dataclass
+class _LoopPlan:
+    """Which nodes run once per item of which loop (magic_agents.util.loop_topology).
+
+    A loop node is scheduled like any node. When it runs, it runs the nodes it
+    owns (its body, minus the bodies of loops nested in it) once per item, as
+    ordinary node tasks; a nested loop does the same for its own body.
+    """
+
+    loops: Dict[str, Any] = field(default_factory=dict)
+    bodies: Dict[str, frozenset] = field(default_factory=dict)
+    owner: Dict[str, str] = field(default_factory=dict)  # body node -> innermost loop
+    owned: Dict[str, List[str]] = field(default_factory=dict)  # loop -> nodes it schedules per item
+    feedback: Dict[str, str] = field(default_factory=dict)  # feedback edge id -> loop
+    iteration_edges: Dict[str, List[Any]] = field(default_factory=dict)  # loop -> edges forgotten per item
+    trigger_edges: Dict[str, Set[str]] = field(default_factory=dict)  # body node -> edges that make it run
+    post_nodes: Set[str] = field(default_factory=set)  # top-level nodes after a loop's end
+    downstream: Dict[str, Set[str]] = field(default_factory=dict)  # loop -> nodes its end reaches (not its body)
+
+    @classmethod
+    def of(cls, nodes: Dict[str, Any], edges: List[Any]) -> '_LoopPlan':
+        """Raises LoopTopologyError when two loop bodies overlap without nesting."""
+        from magic_agents.node_system import NodeLoop
+        from magic_agents.util.loop_topology import loop_bodies, loop_owners
+        loops = {node_id: node for node_id, node in nodes.items() if isinstance(node, NodeLoop)}
+        plan = cls(loops=loops)
+        if not loops:
+            return plan
+        wires = list(edges) + _hook_dependency_edges(nodes, edges)
+        plan.bodies = loop_bodies(
+            {loop_id: (loop.OUTPUT_HANDLE_ITEM, loop.INPUT_HANDLE_LOOP) for loop_id, loop in loops.items()},
+            [(edge.source, edge.sourceHandle, edge.target, edge.targetHandle) for edge in wires])
+        plan.owner = loop_owners(plan.bodies)
+        plan.owned = {loop_id: [node_id for node_id in nodes if plan.owner.get(node_id) == loop_id]
+                      for loop_id in loops}
+        for edge in edges:
+            loop = loops.get(edge.target)
+            if (loop is not None and edge.targetHandle == loop.INPUT_HANDLE_LOOP
+                    and edge.source in plan.bodies[edge.target]):
+                plan.feedback[edge.id] = edge.target
+        for loop_id in loops:
+            body = plan.bodies[loop_id]
+            plan.iteration_edges[loop_id] = [edge for edge in wires if edge.target in body
+                                             and (edge.source in body or edge.source == loop_id)]
+        for node_id, loop_id in plan.owner.items():
+            triggers = {edge.id for edge in plan.iteration_edges[loop_id] if edge.target == node_id}
+            if triggers:
+                plan.trigger_edges[node_id] = triggers
+        pending = [edge.target for edge in wires if edge.source in loops and edge.source not in plan.owner
+                   and edge.sourceHandle == loops[edge.source].OUTPUT_HANDLE_END]
+        while pending:
+            node_id = pending.pop()
+            if node_id in plan.post_nodes or node_id in plan.owner:
+                continue
+            plan.post_nodes.add(node_id)
+            pending.extend(edge.target for edge in wires if edge.source == node_id)
+        for loop_id, loop in loops.items():
+            reached: Set[str] = set()
+            pending = [edge.target for edge in wires
+                       if edge.source == loop_id and edge.sourceHandle == loop.OUTPUT_HANDLE_END]
+            while pending:
+                node_id = pending.pop()
+                if node_id in reached or node_id == loop_id or node_id in plan.bodies[loop_id]:
+                    continue
+                reached.add(node_id)
+                pending.extend(edge.target for edge in wires if edge.source == node_id)
+            plan.downstream[loop_id] = reached
+        return plan
+
+
+class _LoopLifecycle:
+    """Lifecycle delivery of one loop run, as ``Node.__call__`` delivers it for other nodes.
+
+    A loop is not invoked through ``Node.__call__`` (the executor runs its
+    iterations), so hooks, observers and the durable cursor get its start,
+    end and error here.
+    """
+
+    def __init__(self, loop_id: str, node: Any, *, hooks: Optional[HookRegistry], observer: Any,
+                 cursor: Optional[CoreLoopCursor], execution_id: str, run_id: Optional[str],
+                 parent_run_id: Optional[str]):
+        self.loop_id, self.node, self.hooks, self.observer, self.cursor = loop_id, node, hooks, observer, cursor
+        self.execution_id, self.run_id, self.parent_run_id = execution_id, run_id, parent_run_id
+        self.hook_context = None
+        self.started_at: Optional[datetime] = None
+        self.finished = False
+
+    @property
+    def node_type(self) -> str:
+        return getattr(self.node, 'node_type', 'unknown') or 'unknown'
+
+    async def start(self) -> None:
+        if self.started_at is not None:
+            return
+        cursor = self.cursor
+        retained_start = cursor.value['started_at'] if cursor is not None else None
+        self.started_at = datetime.fromisoformat(retained_start) if retained_start else datetime.now(UTC)
+        if cursor is not None:
+            await cursor.start()
+            if retained_start is None:
+                await cursor.save(started_at=self.started_at.isoformat())
+        safe_inputs = self.node._safe_copy_dict(self.node.inputs)
+        if self.hooks is not None and not self.hooks.is_empty():
+            from magic_agents.hooks.context_factory import HookContextFactory
+            self.hook_context = HookContextFactory.build_node_context(
+                execution_id=self.execution_id, run_id=self.run_id or '', node_id=self.loop_id,
+                node_type=self.node_type, node_class=type(self.node).__name__, inputs=safe_inputs,
+                start_time=self.started_at, parent_run_id=self.parent_run_id)
+            if cursor is None or cursor.value['lifecycle'] == 'new':
+                if cursor is not None:
+                    await cursor.before_lifecycle('start')
+                await self.hooks.invoke("on_node_start", self.hook_context)
+        if cursor is not None and cursor.value['lifecycle'] != 'new':
+            return
+        if self.observer is not None:
+            await self.observer.on_node_start(node_id=self.loop_id, node_type=self.node_type,
+                                              node_class=type(self.node).__name__, inputs=safe_inputs)
+        if cursor is not None:
+            await cursor.after_lifecycle('start')
+
+    async def end(self) -> None:
+        cursor = self.cursor
+        if self.finished or (cursor is not None and cursor.value['lifecycle'] == 'ended'):
+            return
+        await self.start()
+        if cursor is not None:
+            await cursor.before_lifecycle('end')
+        ended_at = datetime.now(UTC)
+        duration_ms = (ended_at - self.started_at).total_seconds() * 1000
+        safe_outputs = self.node._safe_copy_dict(self.node.outputs)
+        if self.observer is not None:
+            await self.observer.on_node_end(
+                node_id=self.loop_id, node_type=self.node_type, node_class=type(self.node).__name__,
+                outputs=safe_outputs, internal_state=self.node._capture_internal_state(),
+                duration_ms=duration_ms, start_time=self.started_at.isoformat())
+        if self.hook_context is not None:
+            self.hook_context.timestamp = ended_at
+            self.hook_context.end_time = ended_at
+            self.hook_context.duration_ms = duration_ms
+            self.hook_context.outputs = safe_outputs
+            await self.hooks.invoke("on_node_end", self.hook_context)
+        self.finished = True
+        if cursor is not None:
+            await cursor.after_lifecycle('end')
+
+    async def error(self, error: BaseException) -> None:
+        if self.finished:
+            return
+        await self.start()
+        ended_at = datetime.now(UTC)
+        duration_ms = (ended_at - self.started_at).total_seconds() * 1000
+        if self.observer is not None:
+            await self.observer.on_node_error(
+                node_id=self.loop_id, node_type=self.node_type, node_class=type(self.node).__name__,
+                error=str(error), error_type=type(error).__name__,
+                inputs=self.node._safe_copy_dict(self.node.inputs),
+                outputs=self.node._safe_copy_dict(self.node.outputs),
+                duration_ms=duration_ms, start_time=self.started_at.isoformat())
+        if self.hook_context is not None:
+            self.hook_context.timestamp = ended_at
+            self.hook_context.end_time = ended_at
+            self.hook_context.duration_ms = duration_ms
+            self.hook_context.error = error
+            self.hook_context.error_type = type(error).__name__
+            self.hook_context.error_message = str(error)
+            await self.hooks.invoke("on_node_error", self.hook_context, error=error)
+            # The failure frame says hooks already reported it (lifecycle_reported).
+            self.node._hook_reported_error = error
+        self.finished = True
 
 
 def prepare_item_output(item: Any, index: int) -> Dict[str, Any]:
@@ -319,29 +475,6 @@ def emit_loop_progress(
             "estimated_remaining_ms": estimate_remaining(current_index, total_items, elapsed_ms)
         }
     }
-
-
-def reset_iteration_nodes(nodes: Dict[str, Any], iteration_nodes: Set[str]) -> None:
-    """
-    Reset all nodes in the iteration subgraph for a new iteration.
-    
-    Args:
-        nodes: Dictionary of all nodes
-        iteration_nodes: Set of node IDs to reset
-    """
-    for nid in iteration_nodes:
-        node = nodes.get(nid)
-        if node:
-            node._response = None
-            node.outputs.clear()
-            if hasattr(node, 'selected_handle'):
-                node.selected_handle = None
-            # Clear input from previous iteration loop feedback
-            if hasattr(node, 'inputs'):
-                # Preserve non-loop inputs but allow them to be overwritten
-                pass
-            if hasattr(node, 'generated'):
-                node.generated = ''
 
 
 def _wire_hooks_to_registry(
@@ -409,6 +542,7 @@ async def execute_graph_reactive(
     runtime_config: Optional[RuntimeConfig] = None,  # Phase 4: runtime config for persistence/SSE auto-wiring
     debug_callback = None,  # Phase 1: optional async callback for debug events
     result: Optional[Dict[str, Any]] = None,  # Optional sink: has_errors, failed_nodes, summary
+    lifecycle_events: bool = False,  # also yield node.* events (magic_agents.events)
 ) -> AsyncGenerator[ChatCompletionModel, None]:
     """
     Execute graph using reactive event-based model.
@@ -464,6 +598,19 @@ async def execute_graph_reactive(
             _fill_result(result, has_errors=True, summary=None)
             return
 
+    # Loops: which nodes run once per item of which loop. build() rejects
+    # overlapping loop bodies (LOOP_BODY_OVERLAP); a graph assembled without
+    # build() is refused here, before anything runs.
+    from magic_agents.util.loop_topology import LoopTopologyError
+    try:
+        loop_plan = _LoopPlan.of(graph.nodes, list(graph.edges))
+    except LoopTopologyError as error:
+        yield {"type": SYSTEM_EVENT_DEBUG, "content": {
+            "error_type": "GraphValidationError", "code": error.code, "error_message": str(error),
+            "node_ids": list(error.loop_ids), "timestamp": datetime.now(UTC).isoformat()}}
+        _fill_result(result, has_errors=True, summary=None)
+        return
+
     # Enter the coordination scope only once the graph can run: a blocking
     # validation error must not leave an admitted scope open.
     coordination_scope = None
@@ -475,9 +622,35 @@ async def execute_graph_reactive(
             coordination_scope = coordination_parent.runtime.enter_graph(
                 graph, parent=coordination_parent, path=coordination_parent.path)
 
+    retrying = sorted(node_id for node_id, node in graph.nodes.items()
+                      if getattr(getattr(node, 'policy', None), 'retry', None) is not None)
+    if coordination_scope is not None and retrying:
+        from magic_agents.coordination.service import CoordinationError
+        raise CoordinationError('unsupported_coordination_capability',
+                                f"Node '{retrying[0]}' has a retry policy; a coordinated run repeats work only "
+                                f"through its attempt control")
+    # A node that can stop the run for an answer needs the run recorded, so a
+    # continuation can replay it; coordinated runs cannot pause.
+    interrupting = _interrupting_nodes(graph.nodes)
+    if interrupting and coordination_scope is not None:
+        from magic_agents.coordination.service import CoordinationError
+        raise CoordinationError('unsupported_coordination_capability',
+                                f"Node '{interrupting[0]}' can interrupt the run; a coordinated run cannot pause "
+                                f"for an answer")
+    if interrupting and current_scope() is None:
+        raise InterruptError('interrupt_requires_execution_store',
+                             f"Node '{interrupting[0]}' can interrupt the run; pass an execution store "
+                             f"(RuntimeConfig execution_store and execution_snapshot) so the run can be continued")
+    if coordination_scope is not None:
+        participant = next((node_id for node_id in sorted(getattr(coordination_scope, 'roles', {}) or {})
+                            if node_id in loop_plan.owner), None)
+        if participant is not None:
+            from magic_agents.coordination.service import CoordinationError
+            raise CoordinationError('unsupported_coordination_topology',
+                                    f"Participant '{participant}' is inside the body of loop node "
+                                    f"'{loop_plan.owner[participant]}'")
+
     # Phase 4: Wire persistence and debug hooks into existing HookRegistry.
-    # Must happen BEFORE the loop detection (which may early-return to loop executor)
-    # so that loop graphs also receive auto-wired hooks on the shared registry.
     if hooks is not None and runtime_config is not None:
         _wire_hooks_to_registry(
             registry=hooks,
@@ -488,25 +661,13 @@ async def execute_graph_reactive(
             id_user=str(id_user) if id_user is not None else '',
         )
 
-    # Detect loop nodes - delegate to loop handler
-    from magic_agents.node_system import NodeLoop
-    loop_nodes = [nid for nid, node in graph.nodes.items() if isinstance(node, NodeLoop)]
-    if loop_nodes:
-        if coordination_scope is not None:
-            from magic_agents.coordination.service import CoordinationError
-            raise CoordinationError('unsupported_coordination_topology', 'Loop scheduling cannot discard an inherited coordination authority')
-        logger.info("Detected loop nodes: %s. Delegating to loop executor.", loop_nodes)
-        async with aclosing(execute_graph_loop_reactive(
-            graph, id_chat=id_chat, id_thread=id_thread, id_user=id_user,
-            extras=extras, flow_state=flow_state,
-            run_id=run_id, parent_run_id=parent_run_id,
-            hooks=hooks, debug_callback=debug_callback,
-            result=result,
-        )) as _relayed:
-            async for msg in _relayed:
-                yield msg
-        return
-    
+    if lifecycle_events:
+        # node.* events come from the node lifecycle hooks, onto this run's stream.
+        from magic_agents.execution.lifecycle_events import NodeLifecycleEvents
+        if hooks is None:
+            hooks = HookRegistry()
+        hooks.register_global(NodeLifecycleEvents(lambda event: output_queue.put(event)))
+
     nodes = graph.nodes
     chat_log = ModelAgentRunLog(
         coordination=coordination_scope,
@@ -533,7 +694,7 @@ async def execute_graph_reactive(
         len(nodes), len(graph.edges)
     )
     
-    # Phase 0: emit GRAPH_START event for persistence callback
+    # GRAPH_START debug frame on the event stream.
     _graph_start_event = {
         "type": SYSTEM_EVENT_DEBUG,
         "content": {
@@ -547,8 +708,6 @@ async def execute_graph_reactive(
         }
     }
     yield _graph_start_event
-    from magic_agents.agt_flow import CallbackEmitter
-    CallbackEmitter.emit(_graph_start_event, chat_log)
     
     # Generate execution ID for traceability (used by hooks and debug feedback)
     _execution_id = current_scope().execution_id if current_scope() is not None else uuid.uuid4().hex
@@ -620,6 +779,25 @@ async def execute_graph_reactive(
     # Output queue for collecting results from parallel tasks
     output_queue: asyncio.Queue = asyncio.Queue()
     bound_hook_ids = dispatcher.get_bound_hook_ids()
+
+    # Loops: a loop waits for its list (never for its own feedback); a body
+    # node runs once per item and only on what arrived for that item.
+    feedback_values: Dict[str, Dict[str, Any]] = {}  # running loop -> {feedback edge id: value}
+    running_loops: Dict[str, asyncio.Event] = {}  # loop iterating now -> set when its run ends
+
+    async def collect_feedback(edge, content) -> None:
+        loop_id = loop_plan.feedback[edge.id]
+        bucket = feedback_values.get(loop_id)
+        if bucket is not None:
+            bucket[edge.id] = content
+            # Also on the loop's input, like any delivery (hooks and observers read inputs).
+            nodes[loop_id].inputs[edge.targetHandle] = content
+
+    dispatcher.configure_loops(loop_plan.feedback, loop_plan.trigger_edges)
+    dispatcher.feedback_sink = collect_feedback
+    # Durable recording keeps a cursor per loop run (CoreLoopCursor, keyed by
+    # loop_cursor_key: one per loop, one per enclosing iteration when nested),
+    # and the attempts of a retried node (invocation_control._DurableAttempts).
     running_edge_hooks: Set[str] = set()
     edge_hooks_idle = asyncio.Event()
     edge_hooks_idle.set()
@@ -680,7 +858,25 @@ async def execute_graph_reactive(
                             idle_task.cancel()
                         await asyncio.gather(idle_task, return_exceptions=True)
                 elif dispatcher.timeout is not None and elapsed >= dispatcher.timeout:
-                    raise InputWaitTimeout()
+                    iterating = [ended for loop_id, ended in running_loops.items()
+                                 if tracker.node_id in loop_plan.downstream.get(loop_id, ())]
+                    if not iterating:
+                        raise InputWaitTimeout()
+                    # A loop this node depends on is still iterating. Its run is
+                    # bounded by its list or its max_iterations, not by this wait:
+                    # the wait budget starts again when the loop ends.
+                    watchers = [asyncio.create_task(ended.wait()) for ended in iterating]
+                    try:
+                        done, _pending = await asyncio.wait({ready_task, *watchers},
+                                                            return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for watcher in watchers:
+                            watcher.cancel()
+                        await asyncio.gather(*watchers, return_exceptions=True)
+                    if ready_task in done:
+                        return ready_task.result()
+                    started_at = time.monotonic()
+                    initial_hook_wait = hook_wait_duration()
         finally:
             if not ready_task.done():
                 ready_task.cancel()
@@ -728,12 +924,33 @@ async def execute_graph_reactive(
                     node_type=node_type,
                     node_class=node_class,
                     reason="condition",
-                    metadata={"bypass_path": "conditional", "phase": "static"},
+                    metadata={"bypass_path": "conditional", **(phase_metadata(bypassed_id) or {"phase": "static"})},
                 )
                 await hooks.invoke(
                     "on_node_bypass", bypass_context, reason="condition"
                 )
     
+    async def suspend_descendants(node_id: str) -> None:
+        """Everything that depends on an interrupted node waits for the continuation.
+
+        Its descendants are marked INTERRUPTED and released: each one returns
+        without running (and without being recorded), so a continuation runs it
+        with all its inputs. Loop feedback edges are not followed: the loop
+        learns of an interrupted iteration from its body.
+        """
+        pending, seen = [node_id], {node_id}
+        while pending:
+            current = pending.pop()
+            for edge in dispatcher._outgoing.get(current, []):
+                if edge.id in loop_plan.feedback or edge.target in seen:
+                    continue
+                if dispatcher.get_state(edge.target) in (NodeState.COMPLETED, NodeState.ERROR, NodeState.BYPASSED):
+                    continue
+                seen.add(edge.target)
+                dispatcher.set_state(edge.target, NodeState.INTERRUPTED)
+                pending.append(edge.target)
+        await dispatcher.bypass_outgoing_edges(node_id)
+
     async def execute_single_node(node_id: str, *, wait_for_inputs: bool = True):
         """Execute a single node when ready."""
         nonlocal _graph_has_errors
@@ -743,6 +960,7 @@ async def execute_graph_reactive(
         if not tracker:
             logger.error("No tracker for node %s", node_id)
             return
+        loop_lifecycle: Optional[_LoopLifecycle] = None
         
         try:
             # Wait for all inputs
@@ -750,6 +968,12 @@ async def execute_graph_reactive(
                 await wait_for_node_inputs(tracker)
                 if wait_for_inputs else True
             )
+
+            if dispatcher.get_state(node_id) == NodeState.INTERRUPTED:
+                # It depends on a node waiting for an answer: it runs in the
+                # continuation. Release its own consumers, which wait too.
+                await dispatcher.bypass_outgoing_edges(node_id)
+                return
             
             if not should_execute:
                 if coordination_scope is not None:
@@ -759,11 +983,12 @@ async def execute_graph_reactive(
                 # is already BYPASSED and the hook was already fired with
                 # reason="upstream_error". Skip redundant not_ready hook.
                 if dispatcher.get_state(node_id) == NodeState.BYPASSED:
+                    if node_id in loop_plan.loops:
+                        await skip_body(node_id, "loop_bypassed", "not_ready", phase_metadata(node_id))
                     return
                 
                 # Node is bypassed
                 dispatcher.set_state(node_id, NodeState.BYPASSED)
-                node.mark_bypassed()
                 logger.debug("Node %s bypassed", node_id)
                 # It will never emit: release consumers waiting on its edges.
                 await dispatcher.bypass_outgoing_edges(node_id)
@@ -788,14 +1013,34 @@ async def execute_graph_reactive(
                         node_type=getattr(node, 'node_type', 'unknown') or 'unknown',
                         node_class=type(node).__name__,
                         reason="not_ready",
-                        metadata={"bypass_path": "single_node", "phase": "static"},
+                        metadata={"bypass_path": "single_node", **(phase_metadata(node_id) or {"phase": "static"})},
                     )
                     await hooks.invoke("on_node_bypass", _bypass_ctx, reason="not_ready")
+                if node_id in loop_plan.loops:
+                    await skip_body(node_id, "inputs_not_ready", "not_ready", phase_metadata(node_id))
                 return
             
             # Execute the node
             dispatcher.set_state(node_id, NodeState.EXECUTING)
             logger.debug("Executing node %s (%s)", node_id, node.__class__.__name__)
+
+            if node_id in loop_plan.loops:
+                durable_loop_cursor = (CoreLoopCursor(current_scope(), node, loop_cursor_key(node_id, _loop_frames.get()))
+                                       if current_scope() is not None else None)
+                loop_lifecycle = _LoopLifecycle(
+                    node_id, node, hooks=hooks,
+                    observer=observer_registry.observer_for(node_id, node) if observer_registry.is_active else None,
+                    cursor=durable_loop_cursor, execution_id=_execution_id, run_id=run_id,
+                    parent_run_id=parent_run_id)
+                await run_loop(node_id, loop_lifecycle)
+                dispatcher.set_state(node_id, NodeState.COMPLETED)
+                await dispatcher.propagate_outputs(node_id, node.outputs)
+                for delivery_event in dispatcher._delivery_events:
+                    await output_queue.put(delivery_event)
+                dispatcher._delivery_events.clear()
+                if coordination_scope is not None:
+                    coordination_scope.record_completed(node)
+                return
             
             conditional_selected_handle: Optional[str] = None
             bypass_all_signaled = False
@@ -805,9 +1050,11 @@ async def execute_graph_reactive(
 
             source = (coordination_scope.run_node(node, chat_log, hooks=hooks, observer=_node_observer)
                       if coordination_scope is not None else node(chat_log, hooks=hooks, observer=_node_observer))
+            wired_streams = _WiredStreams(node, dispatcher._outgoing.get(node_id, []))
             async with aclosing(source) as source:
                 async for item in source:
                     item_type = item.get("type", "")
+                    wired_streams.add(item_type, item)
                 
                     # Check if this is a streaming content event (for immediate output)
                     # Nodes can use any handle name for streaming - check the output handle configuration
@@ -829,6 +1076,8 @@ async def execute_graph_reactive(
                             "source_node": node_id,
                             "source_node_path": item.get("source_node_path", [node_id]),
                         })
+                    elif item_type and item_type == getattr(node, 'OUTPUT_HANDLE_REASONING_STREAM', None):
+                        await output_queue.put(_reasoning_event(node_id, item))
                     elif item_type in (SYSTEM_EVENT_DEBUG, SYSTEM_EVENT_DEBUG_SUMMARY, "loop_progress"):
                         # Queue debug info (legacy path — Node may still yield debug events
                         # for backward compatibility; these are forwarded through the queue)
@@ -846,6 +1095,8 @@ async def execute_graph_reactive(
                             if item_type not in (SYSTEM_EVENT_DEBUG, SYSTEM_EVENT_DEBUG_SUMMARY):
                                 conditional_selected_handle = item_type
             
+            if not bypass_all_signaled:
+                wired_streams.deliver(node)
             # Mark completed
             dispatcher.set_state(node_id, NodeState.ERROR if bypass_all_signaled else NodeState.COMPLETED)
             if bypass_all_signaled:
@@ -912,9 +1163,51 @@ async def execute_graph_reactive(
                         await dispatcher.propagate_conditional_bypass(node_id, selected_handle)
                         await _notify_conditional_bypasses(previously_bypassed)
 
+            if dispatcher.get_state(node_id) == NodeState.COMPLETED:
+                # An output the node completed without never arrives (a route not
+                # taken, the error output of a node that routes its errors and
+                # succeeded, tool_calls of an llm with no tools...): its edges are
+                # bypassed, so their consumers run with what did arrive, or are
+                # skipped, instead of waiting for the graph timeout
+                # (docs/wiki/EXECUTION_MODEL.md).
+                await dispatcher.bypass_outgoing_edges(node_id, emitted=node.outputs)
             if coordination_scope is not None and dispatcher.get_state(node_id) == NodeState.COMPLETED:
                 coordination_scope.record_completed(node)
         
+        except InterruptPending as pending:
+            # The node waits for an answer (an interrupt node, a tool call that
+            # needs approval, or such a node in its inner flow or loop body).
+            dispatcher.set_state(node_id, NodeState.INTERRUPTED)
+            interrupted_nodes.add(node_id)
+            own_path = [*(current_scope().path if current_scope() is not None else ()), node_id]
+            for request in pending.requests:
+                interrupts.append(request)
+                if request.get('node_path') == own_path:
+                    await output_queue.put({"type": SYSTEM_EVENT_DEBUG, "content": {
+                        "event_type": "INTERRUPTED", "node_id": node_id, "data": request,
+                        "timestamp": datetime.now(UTC).isoformat()}})
+            await suspend_descendants(node_id)
+
+        except PolicySkipped as e:
+            # The node failed and its policy skips it: it ends bypassed, its consumers
+            # are released like a bypassed node's, and the run goes on.
+            if coordination_scope is not None:
+                await coordination_scope.terminate(node_id, state="bypassed", reason="on_error_skip")
+            dispatcher.set_state(node_id, NodeState.BYPASSED)
+            await output_queue.put({
+                "type": SYSTEM_EVENT_DEBUG,
+                "content": {
+                    "node_id": node_id,
+                    "error_type": type(e).__name__,
+                    "error_message": str(e),
+                    "on_error": "skip",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    **_error_code(e),
+                    **_hook_reported(node, e),
+                }
+            })
+            await dispatcher.bypass_outgoing_edges(node_id)
+
         except InputWaitTimeout as e:
             if coordination_scope is not None:
                 await coordination_scope.terminate(node_id, state="timed_out", reason="input_deadline_exceeded")
@@ -933,6 +1226,9 @@ async def execute_graph_reactive(
                 }
             })
             await _propagate_error_bypass(node_id)
+            if node_id in loop_plan.loops:
+                await skip_body(node_id, "upstream_error", "upstream_error",
+                                {"upstream_error_node": node_id, **phase_metadata(node_id)})
         
         except Exception as e:
             if coordination_scope is not None:
@@ -941,6 +1237,8 @@ async def execute_graph_reactive(
             _graph_has_errors = True
             _node_failures[node_id] = _failure_record(e)
             logger.error("Node %s failed: %s", node_id, str(e))
+            if loop_lifecycle is not None:
+                await loop_lifecycle.error(e)
             await output_queue.put({
                 "type": SYSTEM_EVENT_DEBUG,
                 "content": {
@@ -954,6 +1252,9 @@ async def execute_graph_reactive(
                 }
             })
             await _propagate_error_bypass(node_id)
+            if node_id in loop_plan.loops:
+                await skip_body(node_id, "upstream_error", "upstream_error",
+                                {"upstream_error_node": node_id, **phase_metadata(node_id)})
     
     async def _propagate_error_bypass(failed_node_id: str):
         """Always bypass downstream nodes; notify lifecycle hooks when present.
@@ -982,7 +1283,7 @@ async def execute_graph_reactive(
                 node_type=bnode.node_type if bnode else None,
                 node_class=bnode.__class__.__name__ if bnode else None,
                 reason="upstream_error",
-                metadata={"upstream_error_node": failed_node_id},
+                metadata={"upstream_error_node": failed_node_id, **phase_metadata(failed_node_id)},
             )
             await hooks.invoke("on_node_bypass", bypass_ctx, reason="upstream_error")
 
@@ -1012,16 +1313,244 @@ async def execute_graph_reactive(
 
     dispatcher.edge_hook_runner = execute_edge_hook
 
-    # Ordinary node tasks wait for their inputs; attached Hooks are edge-owned.
+    # ── loops ────────────────────────────────────────────────────────────
+    def phase_label(node_id: str, frames: tuple) -> str:
+        """The durable phase of a node invocation (recorded node state is matched on it)."""
+        if frames:
+            return 'loop:iteration:' + '/'.join(str(index) for _, index in frames)
+        return 'loop:post' if node_id in loop_plan.post_nodes else 'loop:static'
+
+    def phase_metadata(node_id: str) -> Dict[str, Any]:
+        """Bypass hook metadata naming the loop phase (nothing in a graph without loops)."""
+        if not loop_plan.loops:
+            return {}
+        frames = _loop_frames.get()
+        if frames:
+            metadata: Dict[str, Any] = {"phase": "iteration", "iteration": frames[-1][1]}
+            if len(frames) > 1:
+                metadata["iterations"] = [index for _, index in frames]
+            return metadata
+        return {"phase": "post_loop" if node_id in loop_plan.post_nodes else "static"}
+
+    interruption: List[BaseException] = []
+    # Requests waiting for an answer, and the nodes that raised them (or ran them).
+    interrupts: List[Dict[str, Any]] = []
+    interrupted_nodes: Set[str] = set()
+
+    def interrupt(error: BaseException) -> None:
+        """A node's own work was cancelled (the execution was stopped or interrupted): stop the run."""
+        if interruption:
+            return
+        interruption.append(error)
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+
+    def spawn(node_id: str, frames: tuple) -> asyncio.Task:
+        """One node task; ``frames`` names the loop iterations it runs in."""
+        async def run() -> None:
+            _loop_frames.set(frames)
+            # Set even without loops: an inner flow's nodes never take the phase of the node running them.
+            set_execution_phase(phase_label(node_id, frames) if loop_plan.loops else None)
+            try:
+                await execute_single_node(node_id)
+            except asyncio.CancelledError as error:
+                if asyncio.current_task().cancelling() == 0:
+                    # Raised by the node's work, not sent by this executor.
+                    interrupt(error)
+                raise
+        return asyncio.create_task(run(), name=f"node_{node_id}")
+
+    async def skip_body(loop_id: str, observer_reason: str, hook_reason: str, metadata: Dict[str, Any]) -> None:
+        """A loop that does not iterate: its body nodes not yet settled are bypassed and reported."""
+        for body_id in [node_id for node_id in nodes if node_id in loop_plan.bodies[loop_id]]:
+            if dispatcher.get_state(body_id) in (NodeState.BYPASSED, NodeState.COMPLETED, NodeState.ERROR):
+                continue
+            dispatcher.set_state(body_id, NodeState.BYPASSED)
+            body_node = nodes[body_id]
+            node_type = getattr(body_node, 'node_type', 'unknown') or 'unknown'
+            if observer_registry.is_active:
+                await observer_registry.observer_for(body_id, body_node).on_node_bypass(
+                    node_id=body_id, node_type=node_type, node_class=type(body_node).__name__,
+                    reason=observer_reason)
+            if hooks is not None and not hooks.is_empty():
+                from magic_agents.hooks.context_factory import HookContextFactory
+                context = HookContextFactory.build_bypass_context(
+                    execution_id=_execution_id, run_id=run_id or '', node_id=body_id, node_type=node_type,
+                    node_class=type(body_node).__name__, reason=hook_reason, metadata=dict(metadata))
+                await hooks.invoke("on_node_bypass", context, reason=hook_reason)
+
+    def reset_iteration(loop_id: str) -> None:
+        """Before an item: the body forgets the previous item; inputs from before the loop stay."""
+        edges = loop_plan.iteration_edges[loop_id]
+        by_target: Dict[str, Set[str]] = {}
+        for edge in edges:
+            by_target.setdefault(edge.target, set()).add(edge.id)
+        dispatcher.reset_iteration(loop_plan.bodies[loop_id], by_target)
+        for body_id in loop_plan.bodies[loop_id]:
+            body_node = nodes[body_id]
+            body_node._response = None
+            body_node.outputs.clear()
+            if hasattr(body_node, 'selected_handle'):
+                body_node.selected_handle = None
+            if hasattr(body_node, 'generated'):
+                body_node.generated = ''
+        connections = dispatcher.invocation_control.connections
+        for edge in edges:
+            if edge.id in connections:
+                continue
+            target = nodes[edge.target]
+            target.inputs.pop(edge.targetHandle, None)
+            callers = getattr(target, "_control_callers", None)
+            if callers:
+                callers.pop(edge.id, None)
+
+    def feedback_value(loop_id: str, values: Dict[str, Any]) -> Any:
+        """The iteration's feedback: the value its feedback edge delivered, or None.
+
+        With several feedback edges, the last one in graph order that delivered.
+        """
+        delivered = [values[edge.id] for edge in graph.edges if edge.id in values]
+        value = delivered[-1] if delivered else None
+        if isinstance(value, dict) and 'content' in value:
+            value = value['content']
+        return value
+
+    async def run_iteration(loop_id: str, index: int, item: Any, total: int, start_time: float,
+                            frames: tuple) -> Any:
+        """Run the loop's body once on ``item``; return what was fed back (None when nothing was)."""
+        loop_node = nodes[loop_id]
+        await output_queue.put(emit_loop_progress(loop_id, index, total, item,
+                                                  (time.time() - start_time) * 1000))
+        iteration_start = time.time()
+        await output_queue.put({"type": SYSTEM_EVENT_DEBUG, "content": {
+            "event_type": "ITERATION_START", "loop_node_id": loop_id, "iteration": index,
+            "total_items": total,
+            "current_item_preview": str(item)[:100] if item is not None else None,
+            "timestamp": datetime.now(UTC).isoformat()}})
+        reset_iteration(loop_id)
+        feedback_values[loop_id] = {}
+        loop_node.inputs.pop(loop_node.INPUT_HANDLE_LOOP, None)
+        loop_node._response = None
+        loop_node.outputs.clear()
+        loop_node.outputs[loop_node.OUTPUT_HANDLE_ITEM] = prepare_item_output(item, index)
+        item_frames = frames + ((loop_id, index),)
+        body_tasks = [spawn(node_id, item_frames) for node_id in loop_plan.owned[loop_id]
+                      if node_id not in bound_hook_ids]
+        try:
+            frame_token = _loop_frames.set(item_frames)
+            phase_token = set_execution_phase(phase_label(loop_id, item_frames))
+            try:
+                # Hooks attached to the item edges run in the iteration.
+                await dispatcher.propagate_outputs(loop_id, loop_node.outputs)
+            finally:
+                reset_execution_phase(phase_token)
+                _loop_frames.reset(frame_token)
+            for delivery_event in dispatcher._delivery_events:
+                await output_queue.put(delivery_event)
+            dispatcher._delivery_events.clear()
+            await asyncio.gather(*body_tasks)
+        finally:
+            for task in body_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*body_tasks, return_exceptions=True)
+        if interrupted_nodes & loop_plan.bodies[loop_id]:
+            # The iteration waits for an answer: it is not complete, so a
+            # continuation enters it again (the loop cursor stays on it).
+            feedback_values.pop(loop_id, None)
+            raise InterruptPending(())
+        value = feedback_value(loop_id, feedback_values.pop(loop_id))
+        await output_queue.put({"type": SYSTEM_EVENT_DEBUG, "content": {
+            "event_type": "ITERATION_END", "loop_node_id": loop_id, "iteration": index,
+            "duration_ms": round((time.time() - iteration_start) * 1000, 2),
+            "timestamp": datetime.now(UTC).isoformat()}})
+        return value
+
+    async def run_loop(loop_id: str, lifecycle: _LoopLifecycle) -> None:
+        """Run the loop's body once per item (or until its condition holds), then set its ``end`` output."""
+        loop_node = nodes[loop_id]
+        frames = _loop_frames.get()
+        bound, delay = loop_node.run_settings()
+        until = loop_node.until is not None
+        if until:
+            start = loop_node.start_value(bound)
+        else:
+            items = loop_node.items_to_iterate(bound)
+        await lifecycle.start()
+        cursor = lifecycle.cursor
+        aggregate: List[Any] = []
+        start_time = time.time()
+        next_index = 0
+        if cursor is not None:
+            aggregate, start_time, next_index = await (
+                cursor.prepare_until(start, bound, loop_node.until) if until else cursor.prepare(items, bound))
+        iterated = next_index > 0
+        running_loops[loop_id] = asyncio.Event()
+        try:
+            if until:
+                logger.info("Loop %s repeating until its condition holds (at most %d iterations)", loop_id, bound)
+                index = next_index
+                item = aggregate[-1] if aggregate else start
+                previous = (aggregate[-2] if len(aggregate) > 1 else start) if aggregate else None
+                # A continuation keeps the decision the cursor recorded for the last
+                # iteration (its condition may read the clock: now()).
+                recorded = cursor.until_done() if cursor is not None and aggregate else None
+                done = bool(aggregate) and (recorded if recorded is not None
+                                            else loop_node.until_met(aggregate[-1], previous, index - 1))
+                while not done:
+                    if index >= bound:
+                        dispatcher.settle(loop_plan.bodies[loop_id])
+                        raise loop_node.unmet(index)
+                    if index > 0 and delay:
+                        # Cancelling the run cancels this task, which ends the wait.
+                        await asyncio.sleep(delay)
+                    if cursor is not None:
+                        await cursor.iteration(index)
+                    iterated = True
+                    value = await run_iteration(loop_id, index, item, bound, start_time, frames)
+                    aggregate.append(value)
+                    try:
+                        done = loop_node.until_met(value, item, index)
+                    except Exception:
+                        dispatcher.settle(loop_plan.bodies[loop_id])
+                        raise
+                    if cursor is not None:
+                        await cursor.completed_iteration(index, aggregate, until_done=done)
+                    item = value
+                    index += 1
+            else:
+                logger.info("Loop %s iterating over %d items", loop_id, len(items))
+                for index, item in enumerate(items):
+                    if index < next_index:
+                        continue
+                    if index > 0 and delay:
+                        await asyncio.sleep(delay)
+                    if cursor is not None:
+                        await cursor.iteration(index)
+                    iterated = True
+                    aggregate.append(await run_iteration(loop_id, index, item, len(items), start_time, frames))
+                    if cursor is not None:
+                        await cursor.completed_iteration(index, aggregate)
+        finally:
+            running_loops.pop(loop_id).set()
+        if not iterated:
+            await skip_body(loop_id, "loop_no_iterations", "not_ready", {"phase": "loop_no_iterations"})
+        dispatcher.settle(loop_plan.bodies[loop_id])
+        loop_node._response = None
+        loop_node.outputs.clear()
+        loop_node.outputs[loop_node.OUTPUT_HANDLE_END] = loop_node.prep(aggregate)
+        await lifecycle.end()
+        if cursor is not None:
+            await cursor.post()
+
+    # Ordinary node tasks wait for their inputs; attached Hooks are edge-owned;
+    # loop body nodes are scheduled by their loop, once per item.
     tasks: Dict[str, asyncio.Task] = {}
     for node_id in nodes.keys():
-        if node_id in bound_hook_ids:
+        if node_id in bound_hook_ids or node_id in loop_plan.owner:
             continue
-        task = asyncio.create_task(
-            execute_single_node(node_id),
-            name=f"node_{node_id}"
-        )
-        tasks[node_id] = task
+        tasks[node_id] = spawn(node_id, ())
     
     # Signal when all tasks complete
     all_done = asyncio.Event()
@@ -1079,6 +1608,8 @@ async def execute_graph_reactive(
 
         # Wait for waiter task
         await waiter
+        if interruption:
+            raise interruption[0]
 
     except (asyncio.CancelledError, GeneratorExit) as error:
         cancellation_error = error
@@ -1119,7 +1650,8 @@ async def execute_graph_reactive(
             )
             _graph_hook_context.metadata["failed_nodes"] = _summary["states"].get("error", [])
             await hooks.invoke("on_graph_error", _graph_hook_context, error=RuntimeError(f"Graph execution failed: {_summary['errors']} node error(s)"))
-        else:
+        elif not interrupts:
+            # A run waiting for answers has not ended: its continuation ends it.
             await hooks.invoke("on_graph_end", _graph_hook_context)
     
     # Finalize observer — emit graph_end event and summary
@@ -1137,25 +1669,12 @@ async def execute_graph_reactive(
             bypassed_count=_summary.get("bypassed", 0),
             failed_count=_summary.get("errors", 0),
         )
-        
-        # Phase 0: emit GRAPH_END to persistence callback (separate from observer)
-        from magic_agents.agt_flow import CallbackEmitter
-        _graph_end_event = {
-            "type": SYSTEM_EVENT_DEBUG,
-            "content": {
-                "event_type": "GRAPH_END",
-                "run_id": run_id,
-                "execution_id": _execution_id,
-                "total_duration_ms": _total_duration,
-                "status": "completed" if not _graph_has_errors else "errors",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        }
-        CallbackEmitter.emit(_graph_end_event, chat_log)
 
     if coordination_scope is not None:
         coordination_scope.finish_graph(succeeded=not _graph_has_errors)
     _fill_result(result, has_errors=_graph_has_errors, summary=_summary, node_errors=_node_failures)
+    if result is not None and interrupts:
+        result["interrupts"] = [dict(request) for request in interrupts]
 
     logger.info(
         "Execution complete: %d completed, %d bypassed, %d errors",
@@ -1165,1611 +1684,7 @@ async def execute_graph_reactive(
     )
     
     logger.info("Finished reactive execution")
-
-
-@recorded_graph
-async def execute_graph_loop_reactive(
-    graph: AgentFlowModel,
-    id_chat: Optional[Union[int, str]] = None,
-    id_thread: Optional[Union[int, str]] = None,
-    id_user: Optional[Union[int, str]] = None,
-    extras: Optional[dict[str, Any]] = None,
-    flow_state: Optional[dict[str, Any]] = None,
-    run_id: Optional[str] = None,         # Phase 0: execution tree identity
-    parent_run_id: Optional[str] = None,   # Phase 0: parent run identity
-    hooks: Optional[HookRegistry] = None,  # Phase 4: hook registry for graph/node hooks
-    runtime_config: Optional[RuntimeConfig] = None,  # Direct-loop persistence/SSE auto-wiring
-    debug_callback=None,                   # Phase 1: optional async callback for debug events
-    result: Optional[Dict[str, Any]] = None,  # Optional sink, see execute_graph_reactive
-) -> AsyncGenerator[ChatCompletionModel, None]:
-    """
-    Execute an agent flow graph containing a Loop node using reactive model.
-    
-    This handles the special iteration semantics of loop nodes while still
-    enabling parallel execution within each iteration.
-    
-    Args:
-        graph: The agent flow graph to execute
-        id_chat: Optional chat ID
-        id_thread: Optional thread ID
-        id_user: Optional user ID
-        extras: Optional client-provided contextual data
-        flow_state: Optional per-flow volatile state (runtime-only)
-        hooks: Optional HookRegistry for graph/node lifecycle hooks (Phase 4)
-        
-    Yields:
-        Streaming content and final outputs from nodes
-    """
-    import json
-    from magic_agents.node_system import NodeLoop
-    
-    require_runtime_coordination(graph)
-
-    # Check for validation errors — fail fast on blocking errors before starting execution
-    if hasattr(graph, '_validation_errors') and graph._validation_errors:
-        # Only block on structural graph errors that make execution impossible.
-        # Conditional routing errors (MissingConditionalEdge, etc.) are handled
-        # at runtime via bypass propagation and should NOT block execution.
-        blocking_types = {'GraphValidationError', 'HookValidationError', 'FetchTemplateValidationError'}
-        blocking_errors = [
-            e for e in graph._validation_errors
-            if e.get('error_type') in blocking_types
-            or e.get('type') in blocking_types
-        ]
-        for error in graph._validation_errors:
-            yield {
-                "type": SYSTEM_EVENT_DEBUG,
-                "content": {
-                    **error,
-                    "timestamp": datetime.now(UTC).isoformat()
-                }
-            }
-        if blocking_errors:
-            logger.error("Aborting loop execution: %d blocking validation error(s)", len(blocking_errors))
-            _fill_result(result, has_errors=True, summary=None)
-            return
-    
-    nodes = graph.nodes
-    chat_log = ModelAgentRunLog(
-        id_chat=id_chat, id_thread=id_thread, id_user=id_user,
-        id_app=getattr(graph, 'app_id', None) or getattr(graph, 'id_app', None),
-        flow_state=flow_state or {},  # Initialize per-flow volatile state (isolated per flow)
-        run_id=run_id,                  # Phase 0: execution tree identity
-        parent_run_id=parent_run_id,    # Phase 0: parent run identity
-    )
-    
-    # Generate execution ID for hooks traceability
-    _execution_id = current_scope().execution_id if current_scope() is not None else uuid.uuid4().hex
-
-    # ``execute_graph_reactive`` wires before delegating and intentionally does
-    # not pass runtime_config here.  The public direct-loop wrapper does pass it,
-    # so this branch provides identical auto-wiring without duplicate hooks.
-    if hooks is not None and runtime_config is not None:
-        _wire_hooks_to_registry(
-            registry=hooks,
-            runtime_config=runtime_config,
-            graph=graph,
-            id_chat=str(id_chat) if id_chat is not None else '',
-            id_thread=str(id_thread) if id_thread is not None else '',
-            id_user=str(id_user) if id_user is not None else '',
-        )
-
-    if hooks is not None:
-        hooks.execution_id = _execution_id
-        hooks.run_id = run_id or ''
-
-    logger.info(
-        "Starting reactive loop execution: nodes=%d edges=%d",
-        len(nodes), len(graph.edges)
-    )
-    
-    # Phase 0: emit GRAPH_START event for persistence callback
-    _graph_start_event = {
-        "type": SYSTEM_EVENT_DEBUG,
-        "content": {
-            "event_type": "GRAPH_START",
-            "run_id": run_id,
-            "parent_run_id": parent_run_id,
-            "graph_type": graph.type,
-            "node_count": len(nodes),
-            "edge_count": len(graph.edges),
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
-    }
-    yield _graph_start_event
-    from magic_agents.agt_flow import CallbackEmitter
-    CallbackEmitter.emit(_graph_start_event, chat_log)
-    
-    # === HOOK: on_graph_start (Phase 4) ===
-    _graph_hook_context = None
-    if hooks is not None and not hooks.is_empty():
-        from magic_agents.hooks.context_factory import HookContextFactory
-        _graph_hook_context = HookContextFactory.build_graph_context(
-            execution_id=_execution_id,
-            run_id=run_id or '',
-            metadata={
-                "graph_id": getattr(graph, 'id', '') or '',
-                "graph_type": graph.type,
-                "node_count": len(nodes),
-                "edge_count": len(graph.edges),
-            },
-        )
-        await hooks.invoke("on_graph_start", _graph_hook_context)
-
-    # Initialize observer registry (replaces inline GraphDebugFeedback for loop executor)
-    _debug_enabled_global = os.environ.get('DEBUG_ENABLED', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
-    _resolved_debug_config = getattr(graph, 'resolved_debug_config', None)
-    observer_registry = ObserverRegistry.create(
-        debug_enabled_global=_debug_enabled_global,
-        graph_debug=graph.debug,
-        graph_debug_config=_resolved_debug_config,
-        execution_id=_execution_id,
-        graph_type=graph.type,
-        total_nodes=len(nodes),
-        total_edges=len(graph.edges),
-        callback=debug_callback,
-    )
-    _exec_start_time = datetime.now(UTC)
-    
-    if observer_registry.is_active:
-        await observer_registry.graph_observer.on_graph_start(
-            graph_type=graph.type,
-            execution_id=_execution_id,
-            node_count=len(nodes),
-            edge_count=len(graph.edges),
-        )
-    
-    # Find the loop node
-    loop_id = next(nid for nid, node in nodes.items() if isinstance(node, NodeLoop))
-    loop_node = nodes[loop_id]
-    
-    # Virtual Hook dependencies place their output consumers in the same loop
-    # phase as the triggering edge. They are used only for scheduling.
-    dispatcher = GraphEventDispatcher(
-        nodes, graph.edges,
-        timeout=graph.timeout,
-        execution_id=_execution_id,
-        run_id=run_id or '',
-    )
-    bound_hook_ids = dispatcher.get_bound_hook_ids()
-    running_edge_hooks: Set[str] = set()
-
-    # Classify edges by their role in the loop
-    all_edges = list(graph.edges)
-    scheduling_edges = all_edges + dispatcher.get_hook_dependency_edges()
-    item_edges = [e for e in all_edges if e.source == loop_id and e.sourceHandle == loop_node.OUTPUT_HANDLE_ITEM]
-    loop_back_edges = [e for e in all_edges if e.target == loop_id and e.targetHandle == loop_node.INPUT_HANDLE_LOOP]
-    end_edges = [e for e in all_edges if e.source == loop_id and e.sourceHandle == loop_node.OUTPUT_HANDLE_END]
-    static_edges = [e for e in all_edges if e not in item_edges + loop_back_edges + end_edges]
-    scheduling_static_edges = [
-        edge for edge in scheduling_edges
-        if edge not in item_edges + loop_back_edges + end_edges
-    ]
-    scheduling_end_edges = [
-        edge for edge in scheduling_edges
-        if edge.source == loop_id and edge.sourceHandle == loop_node.OUTPUT_HANDLE_END
-    ]
-    iteration_subgraph = find_iteration_subgraph(loop_id, nodes, scheduling_edges)
-    
-    logger.debug(
-        "Loop edges: static=%d item=%d loop_back=%d end=%d",
-        len(static_edges), len(item_edges), len(loop_back_edges), len(end_edges)
-    )
-    logger.debug("Iteration subgraph nodes: %s", iteration_subgraph)
-    
-    failed_node_ids: Set[str] = set()
-    # Graph failure history is sticky; routing is based on this invocation only.
-    current_failed_node_ids: Set[str] = set()
-    node_failures: Dict[str, Dict[str, Any]] = {}  # node_id -> _failure_record (result sink)
-
-    def mark_completed(node_id: str) -> None:
-        """Record a unique graph node as successfully executed."""
-        if node_id not in failed_node_ids:
-            dispatcher.set_state(node_id, NodeState.COMPLETED)
-
-    def mark_bypassed(node_id: str) -> None:
-        """Record a bypass unless the node executed or failed in another iteration."""
-        if (
-            node_id not in failed_node_ids
-            and dispatcher.get_state(node_id) != NodeState.COMPLETED
-        ):
-            dispatcher.set_state(node_id, NodeState.BYPASSED)
-
-    def mark_failed(node_id: str) -> None:
-        failed_node_ids.add(node_id)
-        current_failed_node_ids.add(node_id)
-        dispatcher.set_state(node_id, NodeState.ERROR)
-
-    # ``NodeLoop`` is an executor-owned orchestration node: invoking its
-    # ``process`` method would iterate independently of the graph phases below.
-    # Mirror ``Node.__call__`` lifecycle delivery around that orchestration so
-    # hooks, persistence, and observers still see the loop as one graph node.
-    _loop_hook_context = None
-    _loop_observer = (
-        observer_registry.observer_for(loop_id, loop_node)
-        if observer_registry.is_active
-        else None
-    )
-    _core_loop = CoreLoopCursor(current_scope(), loop_node) if current_scope() is not None else None
-    _loop_started_at: Optional[datetime] = None
-    _loop_lifecycle_finished = False
-
-    async def start_loop_lifecycle() -> None:
-        nonlocal _loop_hook_context, _loop_started_at
-        if _loop_started_at is not None:
-            return
-
-        retained_start = _core_loop.value['started_at'] if _core_loop is not None else None
-        _loop_started_at = datetime.fromisoformat(retained_start) if retained_start else datetime.now(UTC)
-        if _core_loop is not None:
-            await _core_loop.start()
-            if retained_start is None:
-                await _core_loop.save(started_at=_loop_started_at.isoformat())
-        safe_inputs = loop_node._safe_copy_dict(loop_node.inputs)
-
-        if hooks is not None and not hooks.is_empty():
-            from magic_agents.hooks.context_factory import HookContextFactory
-            _loop_hook_context = HookContextFactory.build_node_context(
-                execution_id=_execution_id,
-                run_id=run_id or '',
-                node_id=loop_id,
-                node_type=getattr(loop_node, 'node_type', 'unknown') or 'unknown',
-                node_class=type(loop_node).__name__,
-                inputs=safe_inputs,
-                start_time=_loop_started_at,
-                parent_run_id=parent_run_id,
-            )
-            if _core_loop is None or _core_loop.value['lifecycle'] == 'new':
-                if _core_loop is not None:
-                    await _core_loop.before_lifecycle('start')
-                await hooks.invoke("on_node_start", _loop_hook_context)
-
-        if _core_loop is not None and _core_loop.value['lifecycle'] != 'new':
-            return
-
-        if _loop_observer is not None:
-            await _loop_observer.on_node_start(
-                node_id=loop_id,
-                node_type=getattr(loop_node, 'node_type', 'unknown') or 'unknown',
-                node_class=type(loop_node).__name__,
-                inputs=safe_inputs,
-            )
-        if _core_loop is not None:
-            await _core_loop.after_lifecycle('start')
-
-    async def end_loop_lifecycle() -> None:
-        nonlocal _loop_lifecycle_finished
-        if _loop_lifecycle_finished or (_core_loop is not None and _core_loop.value['lifecycle'] == 'ended'):
-            return
-        await start_loop_lifecycle()
-        if _core_loop is not None:
-            await _core_loop.before_lifecycle('end')
-
-        ended_at = datetime.now(UTC)
-        duration_ms = (ended_at - _loop_started_at).total_seconds() * 1000
-        safe_outputs = loop_node._safe_copy_dict(loop_node.outputs)
-
-        if _loop_observer is not None:
-            await _loop_observer.on_node_end(
-                node_id=loop_id,
-                node_type=getattr(loop_node, 'node_type', 'unknown') or 'unknown',
-                node_class=type(loop_node).__name__,
-                outputs=safe_outputs,
-                internal_state=loop_node._capture_internal_state(),
-                duration_ms=duration_ms,
-                start_time=_loop_started_at.isoformat(),
-            )
-
-        if _loop_hook_context is not None:
-            _loop_hook_context.timestamp = ended_at
-            _loop_hook_context.end_time = ended_at
-            _loop_hook_context.duration_ms = duration_ms
-            _loop_hook_context.outputs = safe_outputs
-            await hooks.invoke("on_node_end", _loop_hook_context)
-
-        _loop_lifecycle_finished = True
-        if _core_loop is not None:
-            await _core_loop.after_lifecycle('end')
-
-    async def error_loop_lifecycle(error: Exception) -> None:
-        nonlocal _loop_lifecycle_finished
-        if _loop_lifecycle_finished:
-            return
-        await start_loop_lifecycle()
-
-        ended_at = datetime.now(UTC)
-        duration_ms = (ended_at - _loop_started_at).total_seconds() * 1000
-        safe_inputs = loop_node._safe_copy_dict(loop_node.inputs)
-        safe_outputs = loop_node._safe_copy_dict(loop_node.outputs)
-
-        if _loop_observer is not None:
-            await _loop_observer.on_node_error(
-                node_id=loop_id,
-                node_type=getattr(loop_node, 'node_type', 'unknown') or 'unknown',
-                node_class=type(loop_node).__name__,
-                error=str(error),
-                error_type=type(error).__name__,
-                inputs=safe_inputs,
-                outputs=safe_outputs,
-                duration_ms=duration_ms,
-                start_time=_loop_started_at.isoformat(),
-            )
-
-        if _loop_hook_context is not None:
-            _loop_hook_context.timestamp = ended_at
-            _loop_hook_context.end_time = ended_at
-            _loop_hook_context.duration_ms = duration_ms
-            _loop_hook_context.error = error
-            _loop_hook_context.error_type = type(error).__name__
-            _loop_hook_context.error_message = str(error)
-            await hooks.invoke("on_node_error", _loop_hook_context, error=error)
-
-        _loop_lifecycle_finished = True
-
-    phase_deliveries = {}
-
-    def apply_phase_input(edge, source_node, target_node):
-        if edge.id in dispatcher.invocation_control.connections:
-            return
-        output = source_node.outputs.get(edge.sourceHandle)
-        if output is None:
-            return
-        prepared = phase_deliveries.get(edge.id)
-        if prepared is not None and prepared[0] is output:
-            if not prepared[3] and prepared[1]:
-                if getattr(target_node, 'INPUT_HANDLER_SKILLS', None) is not None and edge.targetHandle == target_node.INPUT_HANDLER_SKILLS:
-                    target_node._receive_skills_delivery(prepared[2])
-                else:
-                    target_node.inputs[edge.targetHandle] = prepared[2]
-                callers = getattr(target_node, "_control_callers", {})
-                callers[edge.id] = {"node_id": edge.source, "edge_id": edge.id}
-                target_node._control_callers = callers
-                prepared[3] = True
-            return
-        target_node.add_parent(source_node.outputs, edge.sourceHandle, edge.targetHandle)
-        callers = getattr(target_node, "_control_callers", {})
-        callers[edge.id] = {"node_id": edge.source, "edge_id": edge.id}
-        target_node._control_callers = callers
-
-    async def execute_traversed_edge_hooks(
-        source_node_id: str,
-        outputs: Dict[str, Any],
-        candidate_edges: List,
-        ignored_edge_ids: Optional[Set[str]] = None,
-    ):
-        """Execute NodeHook once for each active edge traversal.
-
-        Loop graphs are scheduled phase-by-phase instead of through tracker
-        tasks.  Edge hooks therefore run inline immediately after their source
-        output becomes available.  Resetting the hook node supports repeated
-        traversals of the same edge across loop iterations.
-        """
-
-        ignored_edge_ids = set() if ignored_edge_ids is None else ignored_edge_ids
-        for edge in candidate_edges:
-            if (
-                edge.id in ignored_edge_ids
-                or edge.source != source_node_id
-                or edge.sourceHandle not in outputs
-            ):
-                continue
-
-            output = outputs[edge.sourceHandle]
-            content = (
-                output["content"]
-                if isinstance(output, dict) and "content" in output
-                else output
-            )
-            assign, effective, record = await dispatcher.invocation_control.prepare_delivery(edge, content)
-            if record is not None:
-                phase_deliveries[edge.id] = [output, assign, effective, False]
-                if not assign:
-                    is_static = ignored_edge_ids is bypassed_edge_ids
-                    _propagate_edge_bypass(
-                        edge,
-                        phase_edges=static_bypass_edges if is_static else all_edges,
-                        phase_bypassed_edges=ignored_edge_ids,
-                        phase_bypassed_nodes=bypassed_nodes if is_static else iteration_bypassed,
-                        pending=_pending_static_bypasses if is_static else _pending_iteration_bypasses,
-                        allowed_nodes=None if is_static else iteration_subgraph,
-                    )
-                yield {"type": "debug", "content": {"event_type": "HOOK_RESULT", "node_id": edge.target,
-                                                   "data": {"execution": record}}}
-            hook_node_id = await dispatcher.dispatch_edge_hook(
-                edge,
-                source_node_id,
-                content,
-                notify_tracker=False,
-            )
-            if hook_node_id is None:
-                continue
-
-            if hook_node_id in running_edge_hooks:
-                logger.warning("Skipping recursive edge Hook %s", hook_node_id)
-                continue
-            running_edge_hooks.add(hook_node_id)
-            hook_node = nodes[hook_node_id]
-            hook_node._response = None
-            hook_node.outputs.clear()
-            try:
-                async with aclosing(execute_node_inline(
-                    hook_node_id,
-                    edges_to_process=[],
-                )) as _relayed:
-                    async for hook_output in _relayed:
-                        yield hook_output
-                # Hook outputs may have their own attached Hooks. Those events
-                # follow the same ordering even though input resolution above
-                # was intentionally skipped for this edge-owned invocation.
-                async with aclosing(execute_traversed_edge_hooks(
-                    hook_node_id,
-                    hook_node.outputs,
-                    all_edges,
-                    ignored_edge_ids,
-                )) as _relayed:
-                    async for hook_output in _relayed:
-                        yield hook_output
-            finally:
-                running_edge_hooks.remove(hook_node_id)
-
-    # Helper to execute a single node inline
-    async def execute_node_inline(
-        node_id: str,
-        edges_to_process: List = None,
-        ignored_edge_ids: Optional[Set[str]] = None,
-    ):
-        """Execute a node and propagate outputs.
-        
-        Args:
-            node_id: ID of the node to execute
-            edges_to_process: List of edges to check for inputs. If None, uses all_edges.
-        """
-        node = nodes[node_id]
-        current_failed_node_ids.discard(node_id)
-        
-        # Use all edges for input resolution to handle cross-phase dependencies
-        # (e.g., client nodes executed in static phase feeding LLM nodes executed post-loop)
-        edges_for_inputs = edges_to_process if edges_to_process is not None else all_edges
-        
-        # First apply inputs from edges
-        ignored_edge_ids = bypassed_edge_ids if ignored_edge_ids is None else ignored_edge_ids
-        for edge in edges_for_inputs:
-            if edge.id in ignored_edge_ids:
-                continue
-            if edge.target == node_id:
-                source_node = nodes.get(edge.source)
-                if source_node and source_node.outputs:
-                    apply_phase_input(edge, source_node, node)
-        
-        # Execute if not already done
-        if node._response is None:
-            logger.debug("Executing loop node %s", node_id)
-            _node_obs = observer_registry.observer_for(node_id, node) if observer_registry.is_active else None
-            if node_id not in failed_node_ids:
-                dispatcher.set_state(node_id, NodeState.EXECUTING)
-            bypass_all_signaled = False
-            try:
-                async with aclosing(node(chat_log, hooks=hooks, observer=_node_obs)) as node_source:
-                    async for item in node_source:
-                        item_type = item.get("type", "")
-
-                        # Check if this is streaming content
-                        is_streaming = False
-                        if hasattr(node, 'OUTPUT_HANDLE_CONTENT'):
-                            is_streaming = item_type == node.OUTPUT_HANDLE_CONTENT
-                        elif item_type == SYSTEM_EVENT_STREAMING:
-                            is_streaming = True
-
-                        if is_streaming:
-                            chunk = item["content"]["content"]
-                            core = current_scope()
-                            if core is not None:
-                                chunk = core.mark_output(node_id, chunk)
-                            yield {
-                                "type": SYSTEM_EVENT_STREAMING,
-                                "content": chunk,
-                                "source_node": node_id,
-                                "source_node_path": item.get("source_node_path", [node_id]),
-                            }
-                        elif item_type in (SYSTEM_EVENT_DEBUG, SYSTEM_EVENT_DEBUG_SUMMARY, "loop_progress"):
-                            yield item
-                        elif ConditionalSignalTypes.is_system_signal(item_type):
-                            if item_type == ConditionalSignalTypes.BYPASS_ALL:
-                                bypass_all_signaled = True
-                            logger.debug("Loop node %s emitted system signal: %s", node_id, item_type)
-                        else:
-                            # All other outputs stored using their handle name
-                            node.outputs[item_type] = item["content"]
-            except Exception as exc:
-                mark_failed(node_id)
-                node_failures[node_id] = _failure_record(exc)
-                # Whatever the node yielded before raising is not a result.
-                node.outputs.clear()
-                logger.error("Loop node %s failed: %s", node_id, exc)
-                yield {
-                    "type": SYSTEM_EVENT_DEBUG,
-                    "content": {
-                        "node_id": node_id,
-                        "node_type": getattr(node, "node_type", "unknown") or "unknown",
-                        "error_type": type(exc).__name__,
-                        "error_message": str(exc),
-                        "timestamp": datetime.now(UTC).isoformat(),
-                        **_error_code(exc),
-                        **_error_context(exc),
-                        **_hook_reported(node, exc),
-                    },
-                }
-            else:
-                selected = getattr(node, 'selected_handle', None)
-                if selected and isinstance(node, ConditionalRouting) and not any(
-                    edge.source == node_id and edge.sourceHandle == selected for edge in all_edges
-                ):
-                    bypass_all_signaled = True
-                    yield node.yield_debug_error(
-                        error_type='GraphRoutingError',
-                        error_message=f"Conditional selected handle '{selected}', but no outgoing edge matches.",
-                    )
-                if bypass_all_signaled:
-                    node.outputs.clear()
-                    mark_failed(node_id)
-                    node_failures.setdefault(node_id, {"error_type": "BypassAll", "error_code": None, "retryable": None})
-                    return
-                mark_completed(node_id)
-
-                async with aclosing(execute_traversed_edge_hooks(
-                    node_id,
-                    node.outputs,
-                    edges_for_inputs,
-                    ignored_edge_ids,
-                )) as _relayed:
-                    async for hook_output in _relayed:
-                        yield hook_output
-
-    # Track bypassed nodes during static phase
-    bypassed_nodes: Set[str] = set()
-    bypassed_edge_ids: Set[str] = set()
-    
-    # Pending observer bypass notifications for static phase
-    # Collected during sync propagate_bypass_static, flushed asynchronously
-    _pending_static_bypasses: List[Tuple[str, str, str, str, str]] = []
-    
-    # Feedback edges do not participate in deciding whether the loop received
-    # its initial list. All other phase boundaries are included so convergence
-    # with an active static/item/end path is preserved.
-    static_bypass_edges = [e for e in all_edges if e not in loop_back_edges]
-
-    def _record_phase_bypass(
-        node_id: str,
-        phase_bypassed_nodes: Set[str],
-        pending: List[Tuple[str, str, str, str, str]],
-    ) -> bool:
-        """Record one phase-local node bypass and its lifecycle notification."""
-        if node_id in phase_bypassed_nodes:
-            return False
-        phase_bypassed_nodes.add(node_id)
-        mark_bypassed(node_id)
-        node = nodes.get(node_id)
-        if node and hasattr(node, 'mark_bypassed'):
-            node.mark_bypassed()
-            pending.append((
-                node_id,
-                getattr(node, 'node_type', 'unknown') or 'unknown',
-                type(node).__name__,
-                _execution_id,
-                run_id or '',
-            ))
-        return True
-
-    def _propagate_edge_bypass(
-        edge,
-        *,
-        phase_edges: List,
-        phase_bypassed_edges: Set[str],
-        phase_bypassed_nodes: Set[str],
-        pending: List[Tuple[str, str, str, str, str]],
-        allowed_nodes: Optional[Set[str]] = None,
-    ) -> None:
-        """Account for one inactive edge and bypass only fully inactive targets."""
-        if edge.id in phase_bypassed_edges:
-            return
-        phase_bypassed_edges.add(edge.id)
-
-        if edge.hooks and edge.hooks.enabled and edge.hooks.hook_node_id:
-            hook_node_id = edge.hooks.hook_node_id
-            if hook_node_id in nodes and _record_phase_bypass(
-                    hook_node_id,
-                    phase_bypassed_nodes,
-                    pending,
-                ):
-                for hook_edge in phase_edges:
-                    if hook_edge.source == hook_node_id:
-                        _propagate_edge_bypass(
-                            hook_edge,
-                            phase_edges=phase_edges,
-                            phase_bypassed_edges=phase_bypassed_edges,
-                            phase_bypassed_nodes=phase_bypassed_nodes,
-                            pending=pending,
-                            allowed_nodes=allowed_nodes,
-                        )
-
-        target_id = edge.target
-        if target_id not in nodes:
-            return
-        if allowed_nodes is not None and target_id not in allowed_nodes:
-            return
-
-        incoming = [candidate for candidate in phase_edges if candidate.target == target_id]
-        if incoming and any(candidate.id not in phase_bypassed_edges for candidate in incoming):
-            logger.debug(
-                "Preserving converged node %s: at least one incoming edge remains active",
-                target_id,
-            )
-            return
-
-        if not _record_phase_bypass(target_id, phase_bypassed_nodes, pending):
-            return
-
-        logger.debug("Bypassing node %s after all incoming edges were bypassed", target_id)
-        for outgoing in phase_edges:
-            if outgoing.source == target_id:
-                _propagate_edge_bypass(
-                    outgoing,
-                    phase_edges=phase_edges,
-                    phase_bypassed_edges=phase_bypassed_edges,
-                    phase_bypassed_nodes=phase_bypassed_nodes,
-                    pending=pending,
-                    allowed_nodes=allowed_nodes,
-                )
-
-    def propagate_bypass_static(node_id: str) -> None:
-        """Force a phase root to bypass, then account for downstream edges."""
-        if not _record_phase_bypass(node_id, bypassed_nodes, _pending_static_bypasses):
-            return
-        for edge in static_bypass_edges:
-            if edge.source == node_id:
-                _propagate_edge_bypass(
-                    edge,
-                    phase_edges=static_bypass_edges,
-                    phase_bypassed_edges=bypassed_edge_ids,
-                    phase_bypassed_nodes=bypassed_nodes,
-                    pending=_pending_static_bypasses,
-                )
-    
-    def handle_conditional_bypass_static(cond_node_id: str, selected_handle: str):
-        """Handle conditional bypass in static phase."""
-        outgoing = [e for e in static_bypass_edges if e.source == cond_node_id]
-        for edge in outgoing:
-            if edge.sourceHandle != selected_handle:
-                _propagate_edge_bypass(
-                    edge,
-                    phase_edges=static_bypass_edges,
-                    phase_bypassed_edges=bypassed_edge_ids,
-                    phase_bypassed_nodes=bypassed_nodes,
-                    pending=_pending_static_bypasses,
-                )
-                logger.debug(
-                    "Static conditional bypass: %s.%s -> %s (not selected)",
-                    cond_node_id, edge.sourceHandle, edge.target
-                )
-
-    async def flush_static_bypass_notifications(
-        observer_reason: str,
-        phase: str,
-        hook_reason: str = "condition",
-    ) -> None:
-        """Deliver and clear bypass notifications accumulated by sync traversal."""
-        if not _pending_static_bypasses:
-            return
-
-        if hooks is not None and not hooks.is_empty():
-            from magic_agents.hooks.context_factory import HookContextFactory
-            for _nid, _ntype, _nclass, _eid, _rid in _pending_static_bypasses:
-                _bypass_ctx = HookContextFactory.build_bypass_context(
-                    execution_id=_eid,
-                    run_id=_rid,
-                    node_id=_nid,
-                    node_type=_ntype,
-                    node_class=_nclass,
-                    reason=hook_reason,
-                    metadata={"phase": phase},
-                )
-                await hooks.invoke(
-                    "on_node_bypass",
-                    _bypass_ctx,
-                    reason=hook_reason,
-                )
-
-        if observer_registry.is_active:
-            _bypass_observer = observer_registry.graph_observer
-            for _nid, _ntype, _nclass, _eid, _rid in _pending_static_bypasses:
-                await _bypass_observer.on_node_bypass(
-                    node_id=_nid,
-                    node_type=_ntype,
-                    node_class=_nclass,
-                    reason=observer_reason,
-                )
-
-        _pending_static_bypasses.clear()
-
-    # Bypasses caused by a failed node, reported like the reactive executor
-    # (reason "upstream_error"), never as conditional bypasses.
-    _pending_error_bypasses: List[Tuple[str, str, str, str, str]] = []
-
-    def propagate_failure_bypass(
-        failed_node_id: str,
-        *,
-        phase_edges: List,
-        phase_bypassed_edges: Set[str],
-        phase_bypassed_nodes: Set[str],
-        allowed_nodes: Optional[Set[str]] = None,
-    ) -> None:
-        """Bypass a failed node's outgoing edges (edge-scoped cascade)."""
-        for edge in phase_edges:
-            if edge.source == failed_node_id:
-                _propagate_edge_bypass(
-                    edge,
-                    phase_edges=phase_edges,
-                    phase_bypassed_edges=phase_bypassed_edges,
-                    phase_bypassed_nodes=phase_bypassed_nodes,
-                    pending=_pending_error_bypasses,
-                    allowed_nodes=allowed_nodes,
-                )
-
-    async def flush_error_bypass_notifications(
-        failed_node_id: str,
-        phase: str,
-        iteration: Optional[int] = None,
-    ) -> None:
-        """Deliver and clear the bypass notifications caused by one failed node."""
-        if not _pending_error_bypasses:
-            return
-        metadata: Dict[str, Any] = {"phase": phase, "upstream_error_node": failed_node_id}
-        if iteration is not None:
-            metadata["iteration"] = iteration
-        if hooks is not None and not hooks.is_empty():
-            from magic_agents.hooks.context_factory import HookContextFactory
-            for _nid, _ntype, _nclass, _eid, _rid in _pending_error_bypasses:
-                _bypass_ctx = HookContextFactory.build_bypass_context(
-                    execution_id=_eid,
-                    run_id=_rid,
-                    node_id=_nid,
-                    node_type=_ntype,
-                    node_class=_nclass,
-                    reason="upstream_error",
-                    metadata=dict(metadata),
-                )
-                await hooks.invoke("on_node_bypass", _bypass_ctx, reason="upstream_error")
-        if observer_registry.is_active:
-            for _nid, _ntype, _nclass, _eid, _rid in _pending_error_bypasses:
-                await observer_registry.graph_observer.on_node_bypass(
-                    node_id=_nid,
-                    node_type=_ntype,
-                    node_class=_nclass,
-                    reason="upstream_error",
-                )
-        _pending_error_bypasses.clear()
-    
-    # Build topological order for static nodes
-    def topological_sort_static() -> List[str]:
-        """Sort static nodes in execution order."""
-        # First, find ALL nodes reachable from loop's handle_end (post-loop nodes)
-        # These should NOT be executed in static phase - they need loop output
-        post_loop_nodes = set()
-        queue = [e.target for e in scheduling_end_edges]
-        while queue:
-            node_id = queue.pop(0)
-            if node_id in post_loop_nodes or node_id == loop_id:
-                continue
-            post_loop_nodes.add(node_id)
-            # Find all downstream nodes via static edges
-            for edge in scheduling_static_edges:
-                if edge.source == node_id and edge.target not in post_loop_nodes:
-                    queue.append(edge.target)
-        
-        logger.debug("Post-loop nodes excluded from static phase: %s", post_loop_nodes)
-        
-        # Collect all nodes involved in static edges EXCEPT post-loop nodes
-        static_nodes = set()
-        for edge in scheduling_static_edges:
-            static_nodes.add(edge.source)
-            static_nodes.add(edge.target)
-        # Remove loop node from static processing
-        static_nodes.discard(loop_id)
-        # Remove post-loop nodes - they will be executed after the loop
-        static_nodes -= post_loop_nodes
-        # Branches reached from handle_item belong exclusively to iteration.
-        # Internal conditional edges are otherwise classified as static edges,
-        # which used to execute both branches once before the loop started.
-        static_nodes -= iteration_subgraph
-        
-        # Build in-degree map
-        in_degree = {n: 0 for n in static_nodes}
-        adjacency = {n: [] for n in static_nodes}
-        
-        for edge in scheduling_static_edges:
-            if edge.source in static_nodes and edge.target in static_nodes:
-                adjacency[edge.source].append(edge.target)
-                in_degree[edge.target] += 1
-        
-        # Kahn's algorithm
-        result = []
-        queue = [n for n in static_nodes if in_degree.get(n, 0) == 0]
-        
-        while queue:
-            node_id = queue.pop(0)
-            result.append(node_id)
-            for neighbor in adjacency.get(node_id, []):
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-        
-        # Add any remaining (handles cycles)
-        for n in static_nodes:
-            if n not in result:
-                result.append(n)
-        
-        return result
-    
-    # Process static phase in topological order with conditional support
-    static_order = topological_sort_static()
-    logger.debug("Static execution order: %s", static_order)
-    
-    for node_id in static_order:
-        if node_id in bound_hook_ids:
-            continue
-        # Skip if already bypassed
-        if node_id in bypassed_nodes:
-            logger.debug("Skipping bypassed node %s", node_id)
-            continue
-
-        # Apply inputs from completed static nodes
-        for edge in static_edges:
-            if edge.id in bypassed_edge_ids:
-                continue
-            if edge.target == node_id:
-                source_node = nodes.get(edge.source)
-                target_node = nodes.get(node_id)
-                if source_node and target_node and source_node.outputs:
-                    if edge.sourceHandle in source_node.outputs:
-                        apply_phase_input(edge, source_node, target_node)
-
-        # Skip conditional nodes that have no inputs — their inputs come from
-        # the loop's iteration output (handle_item) which isn't available yet.
-        # They will be executed during the iteration phase instead.
-        # Use hasattr for pre-execution detection (selected_handle not set yet).
-        node_obj = nodes.get(node_id)
-        if hasattr(node_obj, 'condition_template'):
-            cond_node = node_obj
-            has_inputs = cond_node.has_state_inputs() if hasattr(cond_node, 'has_state_inputs') else any(
-                cond_node.inputs.get(h) is not None
-                for h in cond_node.inputs.keys()
-            )
-            if not has_inputs:
-                logger.debug(
-                    "Skipping conditional %s in static phase — no inputs yet "
-                    "(depends on loop iteration output)",
-                    node_id,
-                )
-                continue
-
-        # Execute the node
-        async with aclosing(execute_node_inline(
-            node_id,
-            static_edges,
-            ignored_edge_ids=bypassed_edge_ids,
-        )) as _relayed:
-            async for out in _relayed:
-                yield out
-
-        if node_id in current_failed_node_ids:
-            propagate_failure_bypass(
-                node_id,
-                phase_edges=static_bypass_edges,
-                phase_bypassed_edges=bypassed_edge_ids,
-                phase_bypassed_nodes=bypassed_nodes,
-            )
-            await flush_error_bypass_notifications(node_id, "static")
-            continue
-        
-        # Handle conditional bypass propagation
-        node = nodes.get(node_id)
-        if isinstance(node, ConditionalRouting):
-            selected_handle = getattr(node, 'selected_handle', None)
-            if selected_handle:
-                handle_conditional_bypass_static(node_id, selected_handle)
-                logger.debug("Conditional %s selected handle: %s", node_id, selected_handle)
-    
-    # Deliver static-phase bypass notifications before loop input resolution.
-    await flush_static_bypass_notifications("static_conditional_bypass", "static")
-    
-    # Transfer final outputs to loop node
-    for edge in static_edges:
-        if edge.id in bypassed_edge_ids:
-            continue
-        if edge.target == loop_id:
-            source_node = nodes.get(edge.source)
-            if source_node and source_node.outputs and edge.sourceHandle in source_node.outputs:
-                apply_phase_input(edge, source_node, loop_node)
-
-    # Get the list to iterate
-    raw = loop_node.inputs.get(loop_node.INPUT_HANDLE_LIST)
-    if isinstance(raw, str):
-        try:
-            items = json.loads(raw)
-        except json.JSONDecodeError:
-            items = raw
-    else:
-        items = raw
-    
-    # Track if loop is bypassed
-    loop_bypassed = False
-    
-    # Handle case where loop input was bypassed
-    if raw is None:
-        list_input_edges = [
-            edge for edge in static_edges
-            if edge.target == loop_id
-            and edge.targetHandle == loop_node.INPUT_HANDLE_LIST
-        ]
-        list_path_bypassed = bool(list_input_edges) and all(
-            edge.id in bypassed_edge_ids for edge in list_input_edges
-        )
-
-        if loop_id in bypassed_nodes or list_path_bypassed:
-            logger.info("Loop input source was bypassed - skipping loop execution")
-            loop_bypassed = True
-            propagate_bypass_static(loop_id)
-            # These bypasses are discovered after the initial static-phase
-            # flush, so they need their own delivery before graph finalization.
-            await flush_static_bypass_notifications("loop_input_bypassed", "loop_bypass")
-        else:
-            # No input and not bypassed - this is an error
-            error_msg = f"Loop node '{loop_id}' did not receive input on handle '{loop_node.INPUT_HANDLE_LIST}'"
-            logger.error(error_msg)
-            loop_error = ValueError(error_msg)
-            await start_loop_lifecycle()
-            yield {
-                "type": SYSTEM_EVENT_DEBUG,
-                "content": {
-                    "node_id": loop_id,
-                    "node_type": "LOOP",
-                    "error_type": "InputError",
-                    "error_message": error_msg,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    # error_loop_lifecycle() reports this failure to hooks next.
-                    **({"lifecycle_reported": True} if _loop_hook_context is not None else {}),
-                }
-            }
-            mark_failed(loop_id)
-            await error_loop_lifecycle(loop_error)
-            loop_bypassed = True
-            for edge in item_edges + end_edges:
-                _propagate_edge_bypass(
-                    edge,
-                    phase_edges=static_bypass_edges,
-                    phase_bypassed_edges=bypassed_edge_ids,
-                    phase_bypassed_nodes=bypassed_nodes,
-                    pending=_pending_static_bypasses,
-                )
-            await flush_static_bypass_notifications("loop_input_error", "loop_error")
-    elif not isinstance(items, list):
-        error_msg = f"Loop node '{loop_id}' expects a list, got {type(items)}"
-        logger.error(error_msg)
-        loop_error = ValueError(error_msg)
-        await start_loop_lifecycle()
-        yield {
-            "type": SYSTEM_EVENT_DEBUG,
-            "content": {
-                "node_id": loop_id,
-                "node_type": "LOOP",
-                "error_type": "ValidationError",
-                "error_message": error_msg,
-                "timestamp": datetime.now(UTC).isoformat(),
-                # error_loop_lifecycle() reports this failure to hooks next.
-                **({"lifecycle_reported": True} if _loop_hook_context is not None else {}),
-            }
-        }
-        mark_failed(loop_id)
-        await error_loop_lifecycle(loop_error)
-        loop_bypassed = True
-        for edge in item_edges + end_edges:
-            _propagate_edge_bypass(
-                edge,
-                phase_edges=static_bypass_edges,
-                phase_bypassed_edges=bypassed_edge_ids,
-                phase_bypassed_nodes=bypassed_nodes,
-                pending=_pending_static_bypasses,
-            )
-        await flush_static_bypass_notifications("loop_input_error", "loop_error")
-    
-    # Only execute loop iterations if not bypassed
-    if not loop_bypassed:
-        logger.info("Loop iterating over %d items", len(items))
-        await start_loop_lifecycle()
-        dispatcher.set_state(loop_id, NodeState.EXECUTING)
-        
-        # Get topological order for iteration execution
-        execution_order = topological_sort_iteration(iteration_subgraph, item_edges, loop_back_edges, scheduling_edges)
-        logger.debug("Iteration execution order: %s", execution_order)
-        
-        # Find the feedback-producing node (the one that feeds back to handle_loop)
-        feedback_node_id = None
-        for edge in loop_back_edges:
-            if edge.target == loop_id and edge.targetHandle == loop_node.INPUT_HANDLE_LOOP:
-                feedback_node_id = edge.source
-                break
-        
-        logger.debug("Feedback node: %s", feedback_node_id)
-        
-        # Get loop configuration (with defaults)
-        max_iterations = getattr(loop_node, 'max_iterations', None) or DEFAULT_MAX_ITERATIONS
-        
-        loop_agg = []
-        start_time = time.time()
-        next_iteration = 0
-        if _core_loop is not None:
-            loop_agg, start_time, next_iteration = await _core_loop.prepare(items, max_iterations)
-        total_items = len(items)
-        item_edges_traversed = next_iteration > 0
-
-        # Data edges whose value is produced during an iteration (by the loop
-        # item or by another iteration node). Their values never carry over to
-        # the next iteration; pre-loop (static) inputs are kept.
-        iteration_input_edges = [
-            edge for edge in all_edges
-            if edge.target in iteration_subgraph
-            and (edge.source in iteration_subgraph or edge.source == loop_id)
-            and edge.id not in dispatcher.invocation_control.connections
-        ]
-
-        def clear_iteration_inputs() -> None:
-            """Drop last iteration's values so a silent or failed producer is never replayed."""
-            for edge in iteration_input_edges:
-                target = nodes.get(edge.target)
-                if target is None:
-                    continue
-                target.inputs.pop(edge.targetHandle, None)
-                callers = getattr(target, "_control_callers", None)
-                if callers:
-                    callers.pop(edge.id, None)
-
-        def iteration_inputs_arrived(node_id: str, bypassed_edges: Set[str], bypassed: Set[str]) -> bool:
-            """Per-item readiness for one iteration node: did a value for THIS item arrive?
-
-            Only in-iteration edges count (from the loop item or from another
-            iteration node that ran and emitted in this iteration). Pre-loop
-            inputs (a Client, a fixed Text, tool definitions) are the same for
-            every item, so on their own they never make a node run: an LLM
-            whose message producer failed is skipped, not run without a
-            message. Failed, bypassed and silent producers deliver nothing.
-            A node with no in-iteration edge at all keeps running.
-            """
-            incoming = [edge for edge in iteration_input_edges if edge.target == node_id]
-            if not incoming:
-                return True
-            for edge in incoming:
-                if edge.id in bypassed_edges or edge.source in bypassed:
-                    continue
-                source = loop_node if edge.source == loop_id else nodes.get(edge.source)
-                if source is not None and source.outputs.get(edge.sourceHandle) is not None:
-                    return True
-            return False
-
-        for idx, item in enumerate(items):
-            if idx < next_iteration:
-                continue
-            # Check iteration limit
-            if idx >= max_iterations:
-                logger.warning("Loop reached max iterations limit: %d", max_iterations)
-                yield {
-                    "type": SYSTEM_EVENT_DEBUG,
-                    "content": {
-                        "node_id": loop_id,
-                        "node_type": "LOOP",
-                        "error_type": "MaxIterationsExceeded",
-                        "error_message": f"Loop exceeded max iterations ({max_iterations})",
-                        "iterations_completed": idx,
-                        "timestamp": datetime.now(UTC).isoformat()
-                    }
-                }
-                break
-            
-            if _core_loop is not None:
-                await _core_loop.iteration(idx)
-            # Emit progress event
-            elapsed_ms = (time.time() - start_time) * 1000
-            yield emit_loop_progress(loop_id, idx, total_items, item, elapsed_ms)
-            
-            # Phase 0: emit ITERATION_START debug event for execution tree persistence
-            iteration_start = time.time()
-            yield {
-                "type": SYSTEM_EVENT_DEBUG,
-                "content": {
-                    "event_type": "ITERATION_START",
-                    "loop_node_id": loop_id,
-                    "iteration": idx,
-                    "total_items": total_items,
-                    "current_item_preview": str(item)[:100] if item is not None else None,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                }
-            }
-            
-            # Reset loop state for this iteration
-            loop_node._response = None
-            loop_node.outputs.clear()
-            # Clear the feedback input from previous iteration
-            if loop_node.INPUT_HANDLE_LOOP in loop_node.inputs:
-                del loop_node.inputs[loop_node.INPUT_HANDLE_LOOP]
-            
-            # Reset ALL nodes in the iteration subgraph (not just immediate downstream)
-            reset_iteration_nodes(nodes, iteration_subgraph)
-            clear_iteration_inputs()
-
-            # Track bypassed nodes WITHIN this iteration (reset each iteration).
-            # When a conditional selects one branch, all other branches and their
-            # downstream nodes must be skipped.
-            iteration_bypassed: Set[str] = {
-                node_id for node_id in bypassed_nodes if node_id in iteration_subgraph
-            }
-            iteration_bypassed_edges: Set[str] = set(bypassed_edge_ids)
-            # Nodes that failed in this iteration, or were skipped because of
-            # such a failure, mapped to the failed node (bypass reason).
-            iteration_failed_roots: Dict[str, str] = {}
-            
-            # Pending observer bypass notifications for this iteration.
-            # Collected during sync propagate_bypass_iteration, flushed
-            # asynchronously at the end of the iteration's node execution phase.
-            _pending_iteration_bypasses: List[Tuple[str, str, str, str, str]] = []
-            # Nodes skipped because no input arrived in this iteration.
-            _pending_iteration_input_bypasses: List[Tuple[str, str, str, str, str]] = []
-
-            def bypass_non_selected_conditional_branches(cond_node_id: str, selected_handle: str):
-                """After a conditional executes, bypass all non-selected branches."""
-                for edge in all_edges:
-                    if edge.source == cond_node_id and edge.sourceHandle != selected_handle:
-                        logger.debug(
-                            "Iteration %d: conditional %s selected '%s', bypassing '%s' -> %s",
-                            idx, cond_node_id, selected_handle, edge.sourceHandle, edge.target
-                        )
-                        _propagate_edge_bypass(
-                            edge,
-                            phase_edges=all_edges,
-                            phase_bypassed_edges=iteration_bypassed_edges,
-                            phase_bypassed_nodes=iteration_bypassed,
-                            pending=_pending_iteration_bypasses,
-                            allowed_nodes=iteration_subgraph,
-                        )
-            
-            # Set current item as loop output - PRESERVING TYPE (Issue #4 fix)
-            loop_node.outputs[loop_node.OUTPUT_HANDLE_ITEM] = prepare_item_output(item, idx)
-            item_edges_traversed = True
-            
-            async with aclosing(execute_traversed_edge_hooks(
-                loop_id,
-                loop_node.outputs,
-                item_edges,
-                iteration_bypassed_edges,
-            )) as _relayed:
-                async for hook_output in _relayed:
-                    yield hook_output
-
-            # Deliver the original item only after attached Hooks have finished.
-            for edge in item_edges:
-                if edge.id in iteration_bypassed_edges:
-                    continue
-                target_node = nodes.get(edge.target)
-                if target_node:
-                    apply_phase_input(edge, loop_node, target_node)
-            
-            # Execute iteration subgraph in TOPOLOGICAL ORDER (Issue #2 fix)
-            # This ensures each node completes before its dependents start
-            for node_id in execution_order:
-                if node_id in bound_hook_ids:
-                    continue
-                node = nodes.get(node_id)
-                if not node:
-                    continue
-                
-                # Skip nodes bypassed by conditional branch selection in this iteration
-                if node_id in iteration_bypassed or node_id in bypassed_nodes:
-                    logger.debug("Skipping bypassed iteration node %s", node_id)
-                    continue
-
-                # Like the reactive executor, a node runs with whatever arrived
-                # for this item, and is skipped when no in-iteration value did
-                # (its producers failed, were bypassed or stayed silent);
-                # pre-loop inputs alone never make it run.
-                if not iteration_inputs_arrived(node_id, iteration_bypassed_edges, iteration_bypassed):
-                    logger.debug("Iteration %d: no input arrived for %s, skipping it", idx, node_id)
-                    # Skipped because a producer failed in this item: reported as
-                    # upstream_error; a silent or bypassed producer: not_ready.
-                    failed_root = next((
-                        iteration_failed_roots[edge.source] for edge in iteration_input_edges
-                        if edge.target == node_id and edge.source in iteration_failed_roots
-                    ), None)
-                    pending = (_pending_error_bypasses if failed_root is not None
-                               else _pending_iteration_input_bypasses)
-                    if _record_phase_bypass(node_id, iteration_bypassed, pending):
-                        for edge in all_edges:
-                            if edge.source == node_id:
-                                _propagate_edge_bypass(
-                                    edge,
-                                    phase_edges=all_edges,
-                                    phase_bypassed_edges=iteration_bypassed_edges,
-                                    phase_bypassed_nodes=iteration_bypassed,
-                                    pending=pending,
-                                    allowed_nodes=iteration_subgraph,
-                                )
-                    if failed_root is not None:
-                        for bypassed_entry in _pending_error_bypasses:
-                            iteration_failed_roots.setdefault(bypassed_entry[0], failed_root)
-                        iteration_failed_roots.setdefault(node_id, failed_root)
-                        await flush_error_bypass_notifications(failed_root, "iteration", idx)
-                    continue
-
-                # Apply inputs from any edges where source has completed
-                # Use all_edges to capture conditional branch edges too
-                for edge in all_edges:
-                    if edge.id in iteration_bypassed_edges:
-                        continue
-                    if edge.target == node_id:
-                        source_node = nodes.get(edge.source)
-                        # Source could be loop node or another iteration node
-                        # Don't apply inputs from bypassed sources
-                        if edge.source in iteration_bypassed:
-                            continue
-                        if edge.source == loop_id:
-                            apply_phase_input(edge, loop_node, node)
-                        elif source_node and source_node.outputs:
-                            apply_phase_input(edge, source_node, node)
-                
-                # Execute the node and WAIT for completion
-                async with aclosing(execute_node_inline(
-                    node_id,
-                    all_edges,
-                    ignored_edge_ids=iteration_bypassed_edges,
-                )) as _relayed:
-                    async for out in _relayed:
-                        yield out
-
-                if node_id in current_failed_node_ids:
-                    propagate_failure_bypass(
-                        node_id,
-                        phase_edges=all_edges,
-                        phase_bypassed_edges=iteration_bypassed_edges,
-                        phase_bypassed_nodes=iteration_bypassed,
-                        allowed_nodes=iteration_subgraph,
-                    )
-                    iteration_failed_roots[node_id] = node_id
-                    for bypassed_entry in _pending_error_bypasses:
-                        iteration_failed_roots.setdefault(bypassed_entry[0], node_id)
-                    await flush_error_bypass_notifications(node_id, "iteration", idx)
-                    continue
-                
-                # After execution, handle conditional bypass propagation
-                if isinstance(node, ConditionalRouting):
-                    selected_handle = getattr(node, 'selected_handle', None)
-                    if selected_handle:
-                        bypass_non_selected_conditional_branches(node_id, selected_handle)
-                        logger.debug(
-                            "Iteration %d: conditional %s selected '%s', bypassed: %s",
-                            idx, node_id, selected_handle, iteration_bypassed
-                        )
-                
-                # After execution, propagate outputs to downstream nodes in subgraph
-                # Use all_edges to capture conditional branch edges too.
-                # Also propagate to loop node via loop-back edges (loop is NOT in iteration_subgraph
-                # but needs to receive feedback).
-                for edge in all_edges:
-                    if edge.id in iteration_bypassed_edges:
-                        continue
-                    if edge.source == node_id:
-                        # Only propagate to nodes in the iteration subgraph or the loop node itself
-                        if edge.target not in iteration_subgraph and edge.target != loop_id:
-                            continue
-                        target = nodes.get(edge.target)
-                        if target and node.outputs and edge.target not in iteration_bypassed:
-                            apply_phase_input(edge, node, target)
-            
-            # HOOK: on_node_bypass for iteration phase conditional bypasses (Phase 4) — reason="condition"
-            if hooks is not None and not hooks.is_empty() and _pending_iteration_bypasses:
-                from magic_agents.hooks.context_factory import HookContextFactory
-                for _nid, _ntype, _nclass, _eid, _rid in _pending_iteration_bypasses:
-                    _bypass_ctx = HookContextFactory.build_bypass_context(
-                        execution_id=_eid,
-                        run_id=_rid,
-                        node_id=_nid,
-                        node_type=_ntype,
-                        node_class=_nclass,
-                        reason="condition",
-                        metadata={"phase": "iteration"},
-                    )
-                    await hooks.invoke("on_node_bypass", _bypass_ctx, reason="condition")
-            
-            # Flush pending iteration bypass observer notifications
-            if observer_registry.is_active and _pending_iteration_bypasses:
-                _bypass_observer = observer_registry.graph_observer
-                for _nid, _ntype, _nclass, _eid, _rid in _pending_iteration_bypasses:
-                    await _bypass_observer.on_node_bypass(
-                        node_id=_nid,
-                        node_type=_ntype,
-                        node_class=_nclass,
-                        reason="iteration_conditional_bypass",
-                    )
-                _pending_iteration_bypasses.clear()
-
-            # Nodes skipped for missing inputs (failed/silent producers).
-            if hooks is not None and not hooks.is_empty() and _pending_iteration_input_bypasses:
-                from magic_agents.hooks.context_factory import HookContextFactory
-                for _nid, _ntype, _nclass, _eid, _rid in _pending_iteration_input_bypasses:
-                    _bypass_ctx = HookContextFactory.build_bypass_context(
-                        execution_id=_eid,
-                        run_id=_rid,
-                        node_id=_nid,
-                        node_type=_ntype,
-                        node_class=_nclass,
-                        reason="not_ready",
-                        metadata={"phase": "iteration", "iteration": idx},
-                    )
-                    await hooks.invoke("on_node_bypass", _bypass_ctx, reason="not_ready")
-            if observer_registry.is_active and _pending_iteration_input_bypasses:
-                for _nid, _ntype, _nclass, _eid, _rid in _pending_iteration_input_bypasses:
-                    await observer_registry.graph_observer.on_node_bypass(
-                        node_id=_nid,
-                        node_type=_ntype,
-                        node_class=_nclass,
-                        reason="iteration_inputs_missing",
-                    )
-            _pending_iteration_input_bypasses.clear()
-
-            # NOW collect the feedback AFTER all processing is complete (Issue #1 fix)
-            # The feedback-producing node should have written to loop_node.inputs
-            fb = loop_node.inputs.get(loop_node.INPUT_HANDLE_LOOP)
-            
-            # Extract actual content if wrapped in standard output format
-            if isinstance(fb, dict) and 'content' in fb:
-                fb = fb['content']
-            
-            logger.debug("Iteration %d feedback: %s", idx, str(fb)[:100] if fb else "None")
-            loop_agg.append(fb)
-            if _core_loop is not None:
-                await _core_loop.completed_iteration(idx, loop_agg)
-            
-            # Phase 0: emit ITERATION_END debug event for execution tree persistence
-            iteration_duration_ms = (time.time() - iteration_start) * 1000
-            yield {
-                "type": SYSTEM_EVENT_DEBUG,
-                "content": {
-                    "event_type": "ITERATION_END",
-                    "loop_node_id": loop_id,
-                    "iteration": idx,
-                    "duration_ms": round(iteration_duration_ms, 2),
-                    "timestamp": datetime.now(UTC).isoformat(),
-                }
-            }
-
-        if not item_edges_traversed:
-            for edge in item_edges:
-                _propagate_edge_bypass(
-                    edge,
-                    phase_edges=all_edges,
-                    phase_bypassed_edges=bypassed_edge_ids,
-                    phase_bypassed_nodes=bypassed_nodes,
-                    pending=_pending_static_bypasses,
-                    allowed_nodes=iteration_subgraph,
-                )
-            await flush_static_bypass_notifications(
-                "loop_no_iterations",
-                "loop_no_iterations",
-                hook_reason="not_ready",
-            )
-        
-        # Finish loop - set aggregated result
-        loop_node._response = None
-        loop_node.outputs.clear()
-        loop_node.outputs[loop_node.OUTPUT_HANDLE_END] = loop_node.prep(loop_agg)
-        mark_completed(loop_id)
-        await end_loop_lifecycle()
-        if _core_loop is not None:
-            await _core_loop.post()
-
-        async with aclosing(execute_traversed_edge_hooks(
-            loop_id,
-            loop_node.outputs,
-            end_edges,
-            bypassed_edge_ids,
-        )) as _relayed:
-            async for hook_output in _relayed:
-                yield hook_output
-        
-        # Clear response for end nodes so they execute
-        for edge in end_edges:
-            target_node = nodes.get(edge.target)
-            if target_node:
-                target_node._response = None
-                target_node.outputs.clear()
-
-    if _core_loop is not None:
-        await _core_loop.post()
-
-    # Process end edges and ALL downstream nodes using topological order
-    # Find all nodes reachable from the loop's handle_end output
-    def find_post_loop_nodes() -> List[str]:
-        """Find all nodes downstream of loop's handle_end in topological order."""
-        # Start with direct targets of end_edges
-        post_loop_nodes = set()
-        queue = [e.target for e in scheduling_end_edges]
-        
-        while queue:
-            node_id = queue.pop(0)
-            if node_id in post_loop_nodes:
-                continue
-            if node_id in iteration_subgraph:
-                continue  # Don't include nodes already in iteration subgraph
-            if node_id == loop_id:
-                continue  # Don't include the loop node itself
-
-            post_loop_nodes.add(node_id)
-            
-            # Find downstream nodes
-            for edge in scheduling_edges:
-                if edge.source == node_id and edge.target not in post_loop_nodes:
-                    queue.append(edge.target)
-        
-        # Topological sort of post-loop nodes
-        in_degree = {n: 0 for n in post_loop_nodes}
-        adjacency = {n: [] for n in post_loop_nodes}
-        
-        # Get all static nodes that were executed (not bypassed)
-        executed_static_nodes = set(static_order) - bypassed_nodes
-        
-        for edge in scheduling_edges:
-            # Only consider edges within post_loop_nodes OR from static sources
-            if edge.target in post_loop_nodes:
-                if edge.source in post_loop_nodes:
-                    adjacency[edge.source].append(edge.target)
-                    in_degree[edge.target] += 1
-                elif edge.source == loop_id:
-                    # Edge from loop node - these are entry points (in_degree stays 0)
-                    pass
-                elif edge.source in executed_static_nodes:
-                    # Edge from executed static node - these are also ready
-                    pass
-                else:
-                    # Edge from another source that might not be in post_loop
-                    # Check if source has been executed
-                    source_node = nodes.get(edge.source)
-                    if source_node and source_node._response is None:
-                        # Source not yet executed, count it
-                        in_degree[edge.target] += 1
-        
-        # Kahn's algorithm
-        result = []
-        queue = [n for n in post_loop_nodes if in_degree.get(n, 0) == 0]
-        
-        while queue:
-            node_id = queue.pop(0)
-            result.append(node_id)
-            
-            for neighbor in adjacency.get(node_id, []):
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-        
-        # Add any remaining nodes (handles cycles or complex dependencies)
-        for n in post_loop_nodes:
-            if n not in result:
-                result.append(n)
-        
-        return result
-    
-    # Get the execution order for post-loop nodes
-    post_loop_order = find_post_loop_nodes()
-    post_loop_node_ids = set(post_loop_order)
-    logger.debug("Post-loop execution order: %s", post_loop_order)
-    
-    # First, transfer loop outputs to direct targets (only if loop wasn't bypassed)
-    if not loop_bypassed:
-        for edge in end_edges:
-            if edge.id in bypassed_edge_ids:
-                continue
-            target_node = nodes.get(edge.target)
-            if target_node:
-                apply_phase_input(edge, loop_node, target_node)
-    
-    # Execute all post-loop nodes in topological order, respecting bypasses
-    for node_id in post_loop_order:
-        if node_id in bound_hook_ids:
-            continue
-        # Skip bypassed nodes
-        if node_id in bypassed_nodes:
-            logger.debug("Skipping bypassed post-loop node %s", node_id)
-            continue
-        
-        node = nodes.get(node_id)
-        if not node:
-            continue
-        
-        # Reset node for execution
-        node._response = None
-        node.outputs.clear()
-        
-        # Execute the node - execute_node_inline will apply inputs from all_edges
-        async with aclosing(execute_node_inline(
-            node_id,
-            ignored_edge_ids=bypassed_edge_ids,
-        )) as _relayed:
-            async for out in _relayed:
-                yield out
-
-        if node_id in current_failed_node_ids:
-            propagate_failure_bypass(
-                node_id,
-                phase_edges=all_edges,
-                phase_bypassed_edges=bypassed_edge_ids,
-                phase_bypassed_nodes=bypassed_nodes,
-                allowed_nodes=post_loop_node_ids,
-            )
-            await flush_error_bypass_notifications(node_id, "post_loop")
-            continue
-
-        if isinstance(node, ConditionalRouting):
-            selected_handle = getattr(node, 'selected_handle', None)
-            if selected_handle:
-                for edge in all_edges:
-                    if edge.source == node_id and edge.sourceHandle != selected_handle:
-                        _propagate_edge_bypass(
-                            edge,
-                            phase_edges=all_edges,
-                            phase_bypassed_edges=bypassed_edge_ids,
-                            phase_bypassed_nodes=bypassed_nodes,
-                            pending=_pending_static_bypasses,
-                            allowed_nodes=post_loop_node_ids,
-                        )
-        
-        # Propagate outputs to downstream nodes within post_loop
-        for edge in all_edges:
-            if edge.id in bypassed_edge_ids:
-                continue
-            if edge.source == node_id:
-                target = nodes.get(edge.target)
-                if target and node.outputs:
-                    apply_phase_input(edge, node, target)
-
-    await flush_static_bypass_notifications("post_loop_conditional_bypass", "post_loop")
-    
-    # === HOOK: on_graph_end / on_graph_error (Phase 4) ===
-    # Spec requirement: on_graph_end fires for successful execution only.
-    # on_graph_error fires when any node errored; on_graph_end is NOT invoked for failures.
-    _summary = dispatcher.get_execution_summary()
-    if _graph_hook_context is not None:
-        _graph_hook_context.timestamp = datetime.now(UTC)
-        _graph_hook_context.duration_ms = (_graph_hook_context.timestamp - _exec_start_time).total_seconds() * 1000
-        _graph_hook_context.metadata["execution_summary"] = _summary
-        if _summary["errors"] > 0:
-            _graph_hook_context.error_message = (
-                f"Graph execution completed with {_summary['errors']} node error(s)"
-            )
-            _graph_hook_context.metadata["failed_nodes"] = _summary["states"].get("error", [])
-            await hooks.invoke("on_graph_error", _graph_hook_context, error=RuntimeError(f"Loop execution failed: {_summary['errors']} node error(s)"))
-        else:
-            await hooks.invoke("on_graph_end", _graph_hook_context)
-
-    # Finalize observer — emit graph_end event and summary
-    _exec_end_time = datetime.now(UTC)
-    _total_duration = (_exec_end_time - _exec_start_time).total_seconds() * 1000
-    
-    if observer_registry.is_active:
-        await observer_registry.graph_observer.on_graph_end(
-            graph_type=graph.type,
-            execution_id=_execution_id,
-            total_duration_ms=_total_duration,
-            node_count=len(nodes),
-            executed_count=_summary.get("completed", 0),
-            bypassed_count=_summary.get("bypassed", 0),
-            failed_count=_summary.get("errors", 0),
-        )
-
-    _fill_result(result, has_errors=_summary["errors"] > 0, summary=_summary, node_errors=node_failures)
-
-    logger.info("Finished reactive loop execution")
+    if interrupts and not _graph_has_errors:
+        # Raised to the graph's owner: the top run ends blocked (recorder), an
+        # inner flow stops the node that runs it.
+        raise InterruptPending(interrupts)

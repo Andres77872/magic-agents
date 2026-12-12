@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "web_search",
+    "title": "Web search",
+    "description": "Search the web through a search endpoint and return its results. The endpoint is any HTTP API that takes the query as its q parameter (GET) and answers with JSON or text."
+  },
+  "nodes": [
+    {"id": "query", "type": "user_input", "data": {
+      "input": "query", "port": "TEXT",
+      "description": "What to search for."}},
+    {"id": "endpoint", "type": "user_input", "data": {
+      "input": "endpoint", "port": "TEXT",
+      "description": "The search endpoint URL; the query is added as its q parameter."}},
+    {"id": "headers", "type": "user_input", "data": {
+      "input": "headers", "port": "JSON", "default": {},
+      "description": "HTTP headers for the endpoint (for example its API key header). Optional."}},
+    {"id": "address", "type": "parser", "data": {
+      "text": "{{ endpoint }}{{ '&' if '?' in endpoint else '?' }}q={{ query | urlencode }}"}},
+    {"id": "search", "type": "fetch", "data": {"method": "GET"}},
+    {"id": "results", "type": "end", "data": {"output": "results"}}
+  ],
+  "edges": [
+    {"id": "fill-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "address", "targetHandle": "endpoint"},
+    {"id": "fill-query", "source": "query", "sourceHandle": "value", "target": "address", "targetHandle": "query"},
+    {"id": "url", "source": "address", "sourceHandle": "text", "target": "search", "targetHandle": "url"},
+    {"id": "auth", "source": "headers", "sourceHandle": "value", "target": "search", "targetHandle": "headers"},
+    {"id": "found", "source": "search", "sourceHandle": "response", "target": "results", "targetHandle": "input"}
+  ]
+}

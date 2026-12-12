@@ -1,13 +1,16 @@
-"""Closing a run closes the nested executor generators it relays, in-task.
+"""Closing a run stops the node tasks it owns, in-task, loop iterations included.
 
-``async for`` never closes its iterator on early exit; without ``aclosing`` the
-inner generator is finalized later by the GC hook in another task, after the
-outer run has already ended.
+``async for`` never closes its iterator on early exit; the run must close its
+own tasks (the loop's body tasks too) before ``aclose()`` returns, not leave
+them to be finalized later in another task.
 """
+import asyncio
+
 import pytest
 
 from magic_agents.agt_flow import build
 from magic_agents.execution import reactive_executor
+from magic_agents.node_system.NodeParser import NodeParser
 
 
 def loop_graph():
@@ -27,20 +30,22 @@ def loop_graph():
 
 
 @pytest.mark.asyncio
-async def test_closing_a_loop_graph_run_closes_the_loop_executor_first(monkeypatch):
+async def test_closing_a_loop_graph_run_stops_the_running_iteration_first(monkeypatch):
     closed = []
 
-    async def loop_executor(graph, **kwargs):
+    async def process(self, chat_log):
         try:
-            yield {'type': 'content', 'content': 'first'}
-            yield {'type': 'content', 'content': 'second'}
+            await asyncio.Event().wait()
+            yield  # pragma: no cover - generator marker
         finally:
-            closed.append('loop executor')
+            closed.append(self.node_id)
 
-    monkeypatch.setattr(reactive_executor, 'execute_graph_loop_reactive', loop_executor)
+    monkeypatch.setattr(NodeParser, 'process', process)
     run = reactive_executor.execute_graph_reactive(build(loop_graph(), message='["a", "b"]'))
     async for event in run:
-        if event.get('content') == 'first':
+        content = event.get('content')
+        if isinstance(content, dict) and content.get('event_type') == 'ITERATION_START':
+            await asyncio.sleep(0.01)  # the body task is now waiting inside the parser
             break
     await run.aclose()
-    assert closed == ['loop executor']
+    assert closed == ['target']

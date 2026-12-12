@@ -151,13 +151,13 @@ Call at the end of a NodeLLM iteration to await all pending async tasks. Uses `a
 
 ## Tool Data Collection
 
-`HookRelay` accumulates tool calls and results during LLM iterations:
+`HookRelay` records tool calls and results during LLM iterations:
 
 ```python
 hook_relay.get_collected_tool_data_for_yield(clear=True)
 ```
 
-Returns yieldable events (`tool_call`, `tool_result`). `clear=True` (default) empties internal lists after read to prevent double-accumulation.
+Returns the yieldable events not yet drained, in the order they happened: `tool_call` (at `on_tool_start`), then `event` entries (ready debug events the tools reported while they ran, taken through `collect_tool_side_events` when the results arrive: `TOOL_USAGE`, `HOOK_RESULT`), then `tool_result` (at `on_tool_complete`); then the next turn's. `clear=True` (default) drops the returned events, so each is returned once. `collected_tool_calls` keeps every executed call of the loop (the llm's `tool_calls` output). `NodeLLM` drains it at every streamed chunk, so a turn's tool events come before the next turn's text ([llm.md](../nodes/llm.md#what-the-loop-delivers-and-in-what-order)).
 
 Each collected entry now carries correlation metadata:
 

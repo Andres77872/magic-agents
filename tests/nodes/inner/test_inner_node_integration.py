@@ -24,7 +24,6 @@ from magic_agents.node_system import NodeInner
 from magic_agents.node_system.Node import Node
 from magic_agents.models.model_agent_run_log import ModelAgentRunLog
 from magic_agents.models.factory.Nodes.InnerNodeModel import InnerNodeModel
-from magic_agents.node_system.NodeInner import _get_nested_value
 from magic_llm.model.ModelChatStream import ChatCompletionModel, ChoiceModel, DeltaModel
 
 
@@ -621,79 +620,6 @@ class TestInnerNodeFlowIntegration:
             for event in events
         )
 
-    # ========== Tests 5.8-5.11: Parent State Exposure ==========
-
-    def test_parent_state_default_full_exposure_unit(self):
-        """5.8: Child receives parent_state in extras when no mapping configured (unit test)."""
-        model = InnerNodeModel(magic_flow={"nodes": [], "edges": []})
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        client_extras = {"user_id": "abc"}
-        parent_state = {"stage": "greeting", "mood": "happy"}
-        
-        child_extras = node._prepare_child_extras(client_extras, parent_state)
-        
-        # Verify default full exposure
-        assert child_extras["user_id"] == "abc"  # Client extras preserved
-        assert child_extras["parent_state"] == parent_state  # Full parent state exposed
-
-    def test_parent_state_mapping_selective_unit(self):
-        """5.9: Only mapped fields passed to child extras (unit test)."""
-        model = InnerNodeModel(
-            magic_flow={"nodes": [], "edges": []},
-            parent_state_mapping={"child_stage": "stage", "child_mood": "mood"}
-        )
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        client_extras = {"user_id": "abc"}
-        parent_state = {"stage": "greeting", "mood": "happy", "secret": "hidden"}
-        
-        child_extras = node._prepare_child_extras(client_extras, parent_state)
-        
-        # Verify selective mapping
-        assert child_extras["user_id"] == "abc"  # Client extras preserved
-        assert child_extras["child_stage"] == "greeting"  # Mapped field
-        assert child_extras["child_mood"] == "happy"  # Mapped field
-        assert "secret" not in child_extras  # Unmapped field NOT exposed
-        assert "parent_state" not in child_extras  # Default overridden
-
-    def test_parent_state_mapping_nested_path_unit(self):
-        """5.10: Dot-notation traverses nested dicts correctly (unit test)."""
-        model = InnerNodeModel(
-            magic_flow={"nodes": [], "edges": []},
-            parent_state_mapping={
-                "child_city": "location.city",
-                "child_country": "location.country"
-            }
-        )
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        parent_state = {
-            "stage": "greeting",
-            "location": {"city": "Paris", "country": "France"}
-        }
-        
-        child_extras = node._prepare_child_extras({}, parent_state)
-        
-        # Verify nested path traversal
-        assert child_extras["child_city"] == "Paris"
-        assert child_extras["child_country"] == "France"
-
-    def test_parent_state_mapping_missing_path_unit(self):
-        """5.11: Missing path returns None (no error) (unit test)."""
-        model = InnerNodeModel(
-            magic_flow={"nodes": [], "edges": []},
-            parent_state_mapping={"child_missing": "nonexistent.path"}
-        )
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        parent_state = {"stage": "greeting"}
-        
-        child_extras = node._prepare_child_extras({}, parent_state)
-        
-        # Verify missing path returns None (graceful handling)
-        assert child_extras["child_missing"] is None
-
     # ========== Tests 5.12-5.14: Child Completion ==========
 
     @pytest.mark.asyncio
@@ -753,86 +679,37 @@ class TestInnerNodeFlowIntegration:
         assert graph.nodes["parser"].outputs["handle_parser_output"]["content"] == "RECEIVED: CHILD_VALUE_123"
         assert graph.nodes["send"].inputs == {"handle_send_extra": "RECEIVED: CHILD_VALUE_123"}
 
-    # ========== Tests 5.15-5.16: Extras Merge and Edge Cases ==========
+def extras_graph(**inner_data):
+    """Parent chat input -> inner (embedded child: its chat input's extras -> named output ``seen``)."""
+    child = {"schema_version": 2, "nodes": [
+        {"id": "chat", "type": "user_input"},
+        {"id": "seen", "type": "end", "data": {"output": "seen"}},
+    ], "edges": [{"id": "c1", "source": "chat", "sourceHandle": "extras", "target": "seen", "targetHandle": "input"}]}
+    return {"schema_version": 2, "nodes": [
+        {"id": "in", "type": "user_input"},
+        {"id": "sub", "type": "inner", "data": {"flow": child, **inner_data}},
+        {"id": "out", "type": "end", "data": {"output": "seen"}},
+    ], "edges": [
+        {"id": "e1", "source": "in", "sourceHandle": "message", "target": "sub", "targetHandle": "input"},
+        {"id": "e2", "source": "in", "sourceHandle": "extras", "target": "sub", "targetHandle": "extras"},
+        {"id": "e3", "source": "sub", "sourceHandle": "seen", "target": "out", "targetHandle": "input"},
+    ]}
 
-    def test_inner_node_extras_merge_unit(self):
-        """5.15: Client extras + parent state merged correctly in child extras (unit test)."""
-        model = InnerNodeModel(
-            magic_flow={"nodes": [], "edges": []},
-            parent_state_mapping={"child_stage": "stage"}
-        )
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        client_extras = {"user_id": "abc123", "request_id": "req_1"}
-        parent_state = {"stage": "processing", "internal": "value"}
-        
-        child_extras = node._prepare_child_extras(client_extras, parent_state)
-        
-        # Verify merge
-        assert child_extras["user_id"] == "abc123"  # Client extras preserved
-        assert child_extras["request_id"] == "req_1"  # Client extras preserved
-        assert child_extras["child_stage"] == "processing"  # Mapped from parent
 
-    def test_extras_empty_dict_unit(self):
-        """5.16: Empty extras dict handled gracefully (not same as None) (unit test)."""
-        model = InnerNodeModel(magic_flow={"nodes": [], "edges": []})
-        node = NodeInner(data=model, load_chat=lambda: None)
-        
-        # Empty dict {} is different from None
-        client_extras = {}  # Empty dict
-        parent_state = {"stage": "greeting"}
-        
-        child_extras = node._prepare_child_extras(client_extras, parent_state)
-        
-        # Empty dict {} is handled, parent_state still exposed
-        assert child_extras["parent_state"] == parent_state
-        assert len(child_extras) == 1  # Only parent_state, no client extras keys
+class TestSubgraphExtras:
+    """A subgraph's chat input carries the extras its inner node received, nothing added."""
 
-    # ========== Test 5.17: Regression Check ==========
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("extras", [{"user_id": "abc", "request_id": "req_1"}, {}])
+    async def test_the_child_extras_are_the_extras_the_inner_node_received(self, extras):
+        graph = build(extras_graph(), message="hi", extras=extras)
+        [event async for event in run_agent(graph)]
+        assert graph.nodes["out"].inputs["handle_flow_input"] == extras
 
-class TestGetNestedValueHelper:
-    """Unit tests for _get_nested_value helper function."""
-
-    def test_get_nested_value_simple(self):
-        """Get value from single-level path."""
-        data = {"name": "Alice"}
-        result = _get_nested_value(data, "name")
-        assert result == "Alice"
-
-    def test_get_nested_value_nested(self):
-        """Get value from nested path."""
-        data = {"user": {"profile": {"age": 30}}}
-        result = _get_nested_value(data, "user.profile.age")
-        assert result == 30
-
-    def test_get_nested_value_missing_key(self):
-        """Return None for missing key."""
-        data = {"name": "Alice"}
-        result = _get_nested_value(data, "email")
-        assert result is None
-
-    def test_get_nested_value_missing_nested_path(self):
-        """Return None for missing nested path."""
-        data = {"user": {"name": "Alice"}}
-        result = _get_nested_value(data, "user.email")
-        assert result is None
-
-    def test_get_nested_value_empty_path(self):
-        """Return None for empty path."""
-        data = {"name": "Alice"}
-        result = _get_nested_value(data, "")
-        assert result is None
-
-    def test_get_nested_value_none_data(self):
-        """Return None for None data."""
-        result = _get_nested_value(None, "path")
-        assert result is None
-
-    def test_get_nested_value_deep_nesting(self):
-        """Get value from deeply nested path."""
-        data = {"a": {"b": {"c": {"d": {"e": "deep"}}}}}
-        result = _get_nested_value(data, "a.b.c.d.e")
-        assert result == "deep"
+    def test_parent_state_mapping_is_not_a_field(self):
+        from magic_agents.spec import validate_spec
+        (error,) = validate_spec(extras_graph(parent_state_mapping={"stage": "stage"}))
+        assert error["code"] == "UNKNOWN_DATA_FIELD" and "parent_state_mapping" in error["message"]
 
 
 class TestRunAgentExtrasInjection:
@@ -1030,7 +907,7 @@ class TestMalformedMagicFlowHandling:
 
     @pytest.mark.asyncio
     async def test_magic_flow_not_dict_produces_validation_error(self):
-        """magic_flow that is not a dict yields Pydantic ValidationError at build time."""
+        """magic_flow that is not a dict is a build error (GraphValidationError)."""
         agt = {
             "type": "graph",
             "debug": True,
@@ -1050,12 +927,12 @@ class TestMalformedMagicFlowHandling:
             ],
         }
         
-        # Pydantic validates magic_flow type at build time - should raise ValidationError
-        from pydantic import ValidationError
-        with pytest.raises(ValidationError) as exc_info:
+        # build() validates the flow's type before construction: one error naming
+        # the inner node and its (version 2) field, ``flow``.
+        from magic_agents.spec import GraphValidationError
+        with pytest.raises(GraphValidationError) as exc_info:
             build(agt, message="test")
-        
-        # Verify the error is about magic_flow dict type
+
+        assert [(e["code"], e["node_id"]) for e in exc_info.value.errors] == [("INVALID_DATA", "inner")]
         error_str = str(exc_info.value)
-        assert "magic_flow" in error_str
-        assert "dict" in error_str.lower() or "dictionary" in error_str.lower()
+        assert "flow: Input should be a valid dictionary" in error_str

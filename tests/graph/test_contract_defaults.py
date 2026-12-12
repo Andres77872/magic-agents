@@ -195,9 +195,10 @@ class TestHandleResolution:
 class TestRollbackMode:
     """Tests for rollback path: mode="off" disables validation."""
 
-    def test_mode_off_contract_config_applied(self):
+    def test_version_1_contract_config_is_dropped(self):
         """
-        contract_config.mode="off" must be applied to built graph.
+        Graph JSON version 2 has no contract_config (validation always blocks);
+        the migration drops a version 1 graph's mode, so the default applies.
         """
         graph_json = {
             'nodes': [
@@ -212,8 +213,8 @@ class TestRollbackMode:
 
         graph = build(graph_json, message="test")
 
-        assert graph.contract_config.mode == "off"
-        assert graph.contract_config.is_off
+        assert graph.contract_config.mode == "warn"
+        assert not graph.contract_config.is_off
 
 class TestContractConfigModes:
     """Tests for ContractConfig mode behavior."""

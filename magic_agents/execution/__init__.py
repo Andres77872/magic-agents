@@ -17,14 +17,17 @@ The key insight is transforming from "edge-driven" to "node-driven" execution.
 
 from magic_agents.execution.input_tracker import NodeInputTracker
 from magic_agents.execution.event_dispatcher import GraphEventDispatcher
-from magic_agents.execution.reactive_executor import (
-    execute_graph_reactive,
-    execute_graph_loop_reactive,
-)
+from magic_agents.execution.reactive_executor import execute_graph_reactive
+from magic_agents.execution.interrupts import InterruptError, InterruptPending, pending_interrupts
+from magic_agents.execution.memory_store import MemoryExecutionStore, execution_snapshot
 
 __all__ = [
     "NodeInputTracker",
     "GraphEventDispatcher",
     "execute_graph_reactive",
-    "execute_graph_loop_reactive",
+    "InterruptError",
+    "InterruptPending",
+    "pending_interrupts",
+    "MemoryExecutionStore",
+    "execution_snapshot",
 ]

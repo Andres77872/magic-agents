@@ -14,7 +14,7 @@ import asyncio
 
 import pytest
 
-from magic_agents.agt_flow import build, execute_graph_loop
+from magic_agents.agt_flow import build, run_agent
 from magic_agents.hooks.runtime_config import RuntimeConfig
 from magic_agents.hooks.flow_hooks import HookContext
 
@@ -157,8 +157,8 @@ class TestIsEmptyScoping:
         assert config.has_configured_hooks() is True
 
     @pytest.mark.asyncio
-    async def test_direct_loop_wrapper_auto_wires_debug_sse_exactly_once(self):
-        """The public loop wrapper must not omit or duplicate auto-wired hooks."""
+    async def test_loop_graph_auto_wires_debug_sse_exactly_once(self):
+        """A loop graph run must not omit or duplicate auto-wired hooks."""
         graph = build({
             "type": "graph",
             "nodes": [
@@ -187,7 +187,7 @@ class TestIsEmptyScoping:
         config.enable_debug_sse(sink)
         config.enable_persistence(persistence_sink)
 
-        async for _item in execute_graph_loop(
+        async for _item in run_agent(
             graph,
             id_chat="chat",
             id_thread="thread",

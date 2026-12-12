@@ -25,7 +25,7 @@ from magic_agents.node_system.NodeParser import NodeParser
 from magic_llm import MagicLLM
 from magic_llm.model.ModelChatResponse import Choice, FunctionCall, Message, ModelChatResponse, ToolCall
 from magic_agents.util.aio import wait_for
-from tests.support import load_fixture_graph
+from tests.support import load_v1_fixture_graph
 
 
 pytestmark = pytest.mark.asyncio
@@ -633,14 +633,15 @@ async def test_declared_hook_child_edge_delivery_precedes_child_start_and_real_h
 def local_studio_browsing_catalog():
     """The Studio's "browsing provider fallback" catalog graph and Hook code.
 
-    A copy is tracked in tests/fixtures/graphs; set MAGIC_UI_REPO to a magic-ui
-    checkout to run against the live catalog instead.
+    A version 1 copy is tracked in tests/fixtures/graphs/v1 (the Studio
+    catalog is version 1, so this runs through the build() bridge); set
+    MAGIC_UI_REPO to a magic-ui checkout to run against the live catalog instead.
     """
     configured = os.environ.get("MAGIC_UI_REPO")
     if configured:
         source = Path(configured) / "src/App/Docs/catalog/examples/browsing-provider-fallback.json"
         return json.loads(source.read_text())["graph"]
-    return load_fixture_graph("browsing_provider_fallback.json")
+    return load_v1_fixture_graph("browsing_provider_fallback.json")
 
 
 def catalog_fallback_chain(data):

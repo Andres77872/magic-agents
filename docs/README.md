@@ -10,10 +10,11 @@ Use this page as the navigation hub. The wiki explains concepts and execution be
 | --- | --- |
 | Understand what the project is | [wiki/PROJECT_OVERVIEW.md](wiki/PROJECT_OVERVIEW.md) |
 | Understand build/runtime internals | [wiki/ARCHITECTURE.md](wiki/ARCHITECTURE.md) and [wiki/EXECUTION_MODEL.md](wiki/EXECUTION_MODEL.md) |
-| Author graph JSON correctly | [wiki/GRAPH_FORMAT.md](wiki/GRAPH_FORMAT.md) |
+| Author graph JSON correctly | [wiki/GRAPH_FORMAT_V2.md](wiki/GRAPH_FORMAT_V2.md) (version 1: [wiki/GRAPH_FORMAT.md](wiki/GRAPH_FORMAT.md)) |
 | Add embedded prompt Skills | [nodes/skills.md](nodes/skills.md) |
 | Integrate MCP tools | [wiki/MCP_INTEGRATION.md](wiki/MCP_INTEGRATION.md) |
 | Learn routing and handles | [wiki/HANDLES_AND_ROUTING.md](wiki/HANDLES_AND_ROUTING.md) |
+| Add a node type, port types, the node catalog | [wiki/NODE_REGISTRY.md](wiki/NODE_REGISTRY.md) |
 | Debug or validate flows | [wiki/DEBUG_SYSTEM.md](wiki/DEBUG_SYSTEM.md) and [wiki/VALIDATION.md](wiki/VALIDATION.md) |
 | Look up a specific node | [nodes/README.md](nodes/README.md) or [wiki/NODE_REFERENCE.md](wiki/NODE_REFERENCE.md) |
 | Work with lifecycle hooks | [hooks/README.md](hooks/README.md) |
@@ -36,7 +37,7 @@ Use this page as the navigation hub. The wiki explains concepts and execution be
 ## Recommended reading order
 
 1. [wiki/PROJECT_OVERVIEW.md](wiki/PROJECT_OVERVIEW.md) — start with the mental model and repository scope.
-2. [wiki/GRAPH_FORMAT.md](wiki/GRAPH_FORMAT.md) — learn the graph JSON structure.
+2. [wiki/GRAPH_FORMAT_V2.md](wiki/GRAPH_FORMAT_V2.md) — learn the graph JSON structure (version 2).
 3. [JSON_CONTRACT.md](JSON_CONTRACT.md) — use this when you need a stricter serialized contract reference.
 4. [wiki/HANDLES_AND_ROUTING.md](wiki/HANDLES_AND_ROUTING.md) — understand how edges connect outputs to inputs.
 5. [nodes/README.md](nodes/README.md) — look up the node types used by a graph.

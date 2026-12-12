@@ -1,0 +1,200 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Scrape pages once, read them in any turn",
+    "description": "web_scrape and page_read as llm tools: scrape downloads a page (Serper, then the Jina reader) into the conversation's store (a store node, so the host's store backend: the pages last for the conversation, 24 hours), and read returns a part of it, the snippets matching a query, or the list of saved pages, in this turn or a later one, without downloading it again. Model role: assistant."
+  },
+  "nodes": [
+    {
+      "id": "in",
+      "type": "user_input"
+    },
+    {
+      "id": "serper",
+      "type": "user_input",
+      "data": {
+        "input": "serper_endpoint",
+        "port": "TEXT",
+        "default": "https://scrape.serper.dev",
+        "description": "Serper's scrape endpoint (the key: SERPER_API_KEY, by env reference in web_scrape's own headers)."
+      }
+    },
+    {
+      "id": "jina",
+      "type": "user_input",
+      "data": {
+        "input": "jina_endpoint",
+        "port": "TEXT",
+        "default": "https://r.jina.ai/",
+        "description": "The fallback reader (Jina Reader)."
+      }
+    },
+    {
+      "id": "max_chars",
+      "type": "user_input",
+      "data": {
+        "input": "max_chars",
+        "port": "JSON",
+        "default": 12000,
+        "description": "The most characters one read returns (it says where the rest starts)."
+      }
+    },
+    {
+      "id": "scrape",
+      "type": "inner",
+      "data": {
+        "ref": "web_scrape",
+        "tool_mode": true,
+        "tool_name": "scrape",
+        "tool_description": "Download a web page into this conversation. Returns whether it is ready to read.",
+        "tool_parameters": {
+          "type": "object",
+          "required": [
+            "url"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "The page (http or https)."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Why the page is relevant."
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "read",
+      "type": "inner",
+      "data": {
+        "ref": "page_read",
+        "tool_mode": true,
+        "tool_name": "read",
+        "tool_description": "Read a page scraped in this conversation: a part of it (offset, limit), the snippets that match a query, or without a URL the list of scraped pages.",
+        "tool_parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "A page scraped in this conversation."
+            },
+            "limit": {
+              "type": "integer",
+              "description": "How many characters."
+            },
+            "offset": {
+              "type": "integer",
+              "description": "The first character; default 0."
+            },
+            "query": {
+              "type": "string",
+              "description": "Words to find in the saved pages."
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "model",
+      "type": "client",
+      "data": {
+        "ref": "assistant"
+      }
+    },
+    {
+      "id": "instructions",
+      "type": "text",
+      "data": {
+        "text": "Answer from the pages the person names. Download a page with scrape once, then read it (by query, or by offset and limit); a page scraped earlier in this conversation is read without downloading it again."
+      }
+    },
+    {
+      "id": "assistant",
+      "type": "llm",
+      "data": {
+        "stream": true
+      }
+    },
+    {
+      "id": "reply",
+      "type": "end",
+      "data": {
+        "output": "reply"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "use-model",
+      "source": "model",
+      "sourceHandle": "client",
+      "target": "assistant",
+      "targetHandle": "client"
+    },
+    {
+      "id": "instruct",
+      "source": "instructions",
+      "sourceHandle": "text",
+      "target": "assistant",
+      "targetHandle": "system"
+    },
+    {
+      "id": "ask",
+      "source": "in",
+      "sourceHandle": "message",
+      "target": "assistant",
+      "targetHandle": "message"
+    },
+    {
+      "id": "converse",
+      "source": "in",
+      "sourceHandle": "history",
+      "target": "assistant",
+      "targetHandle": "chat"
+    },
+    {
+      "id": "answer",
+      "source": "assistant",
+      "sourceHandle": "content",
+      "target": "reply",
+      "targetHandle": "input"
+    },
+    {
+      "id": "fix-serper",
+      "source": "serper",
+      "sourceHandle": "value",
+      "target": "scrape",
+      "targetHandle": "serper_endpoint"
+    },
+    {
+      "id": "fix-jina",
+      "source": "jina",
+      "sourceHandle": "value",
+      "target": "scrape",
+      "targetHandle": "jina_endpoint"
+    },
+    {
+      "id": "fix-max-chars",
+      "source": "max_chars",
+      "sourceHandle": "value",
+      "target": "read",
+      "targetHandle": "max_chars"
+    },
+    {
+      "id": "tool-scrape",
+      "source": "scrape",
+      "sourceHandle": "tool",
+      "target": "assistant",
+      "targetHandle": "tools"
+    },
+    {
+      "id": "tool-read",
+      "source": "read",
+      "sourceHandle": "tool",
+      "target": "assistant",
+      "targetHandle": "tools"
+    }
+  ]
+}

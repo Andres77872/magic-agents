@@ -2,6 +2,7 @@
 from __future__ import annotations
 import copy
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from magic_agents.models.factory.Nodes.SkillsNodeModel import SkillsNodeModel, props_json_bytes
@@ -315,9 +316,47 @@ def validate_skills_topology(nodes, edges):
     return {consumer: tuple(sources) for consumer, sources in connected.items()}
 
 
+_MEDIA_PAYLOAD = re.compile(r'^(data:[^,]{0,128},)?[A-Za-z0-9+/=_-]{256,}$')
+
+
+def _wire_tokens(payload) -> int:
+    """magic-llm's estimate of a provider request's input tokens.
+
+    Text through magic-llm's tokenizer; a base64 media payload (a data URI or
+    a provider's inline data) as magic-llm counts an image payload in a chat
+    (``ModelChat``: one token per four characters), not as text.
+    """
+    from magic_llm.util.tokenizer import from_openai
+    media = 0
+
+    def strip(value):
+        nonlocal media
+        if isinstance(value, str) and _MEDIA_PAYLOAD.match(value):
+            media += len(value.rsplit(',', 1)[-1]) // 4
+            return ''
+        if isinstance(value, dict):
+            return {key: strip(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [strip(item) for item in value]
+        return value
+
+    text = json.dumps(strip(payload), ensure_ascii=False, default=str)
+    return len(from_openai(text)) + media
+
+
 def create_request_guard(max_input_tokens=None, *, source_node_id=None, source_node_ids=(), resume_state=None):
-    """Conservative finite host bound, not a guarantee of a provider's capacity."""
-    cap = max_input_tokens if max_input_tokens is not None else 32768
+    """The request guard of an llm with skills: provenance, the observer view and the declared input budget.
+
+    ``max_input_tokens`` is the llm's own declared input budget (None: none
+    declared, no budget is checked). A loaded skill's text is never windowed
+    away (the guarded conversation is sent complete), so a request whose
+    estimated input tokens are over a declared budget is refused with
+    ``SKILLS_CONTEXT_LIMIT`` instead of being cut. Tokens are magic-llm's
+    estimate (``AgentRequestContext.estimated_input_tokens``: its tokenizer over
+    the messages, images by their payload, and the tool definitions), not a
+    provider's exact count.
+    """
+    cap = max_input_tokens
     initial_message_count = None
     loader_call_ids = set()
     if resume_state is not None:
@@ -370,6 +409,7 @@ def create_request_guard(max_input_tokens=None, *, source_node_id=None, source_n
             'loaded_call_count': len(loader_call_ids)}}
         return projected
     def response_reserve(options):
+        """The output tokens the request declares (max_tokens and its provider spellings), or None."""
         limits = []
         def collect(value):
             if not isinstance(value, dict):
@@ -388,29 +428,32 @@ def create_request_guard(max_input_tokens=None, *, source_node_id=None, source_n
         # a new loader result or remove an unrelated initial exchange.
         capture(context.chat.messages)
         context.chat.set_observer_projection(observer_projection)
-        from magic_agents.hooks.invocation_control import OperationFailure
-        from magic_llm.engine.tooling import normalize_openai_tools
-        options = context.generation_options or {}
-        reserve = response_reserve(options) or 1024
-        tools = normalize_openai_tools(context.tools or [])
-        payload = {'messages': context.chat.messages, 'tools': tools, 'tool_choice': context.tool_choice}
-        # Every UTF-8 byte is budgeted as a token, deliberately conservative.
-        # This also counts nested tool arguments/results and opaque replay data.
-        cost = len(json.dumps(payload, ensure_ascii=False, default=str).encode('utf-8'))
-        image_count = sum(1 for message in context.chat.messages for part in
-            (message.get('content') if isinstance(message.get('content'), list) else [])
-            if isinstance(part, dict) and part.get('type') in ('image', 'image_url'))
-        cost += image_count * 4096
-        if cost + reserve > cap:
-            raise OperationFailure('SKILLS_CONTEXT_LIMIT', 'Complete skill context exceeds the configured host input budget')
         context.chat.require_complete_context()
+        if cap is None:
+            return
+        from magic_agents.hooks.invocation_control import OperationFailure
+        # magic-llm's estimate of the request's input tokens (messages, nested
+        # tool calls and results, images by payload, tool definitions), plus the
+        # output tokens the request declares (none counted when it declares none).
+        reserve = response_reserve(context.generation_options or {}) or 0
+        cost = context.estimated_input_tokens()
+        if cost + reserve > cap:
+            raise OperationFailure('SKILLS_CONTEXT_LIMIT', (
+                f'The complete request with its loaded skills is about {cost} input tokens plus {reserve} declared '
+                f'output tokens, over the llm\'s declared max_input_tokens ({cap}); a loaded skill is never left '
+                f'out of the request'))
+
         def validate_wire_payload(actual_payload):
             # Provider mappings add schema/native envelopes and generation
-            # defaults. Check the exact final request before logging or I/O.
-            wire_cost = len(json.dumps(actual_payload, ensure_ascii=False, default=str).encode('utf-8'))
-            wire_reserve = max(reserve, response_reserve(actual_payload) or reserve)
-            if wire_cost + image_count * 4096 + wire_reserve > cap:
-                raise OperationFailure('SKILLS_CONTEXT_LIMIT', 'Complete skill request exceeds the configured host input budget')
+            # defaults. Check the exact final request, with magic-llm's
+            # tokenizer, before logging or I/O.
+            wire_cost = _wire_tokens(actual_payload)
+            wire_reserve = max(reserve, response_reserve(actual_payload) or 0)
+            if wire_cost + wire_reserve > cap:
+                raise OperationFailure('SKILLS_CONTEXT_LIMIT', (
+                    f'The provider request with its loaded skills is about {wire_cost} input tokens plus '
+                    f'{wire_reserve} declared output tokens, over the llm\'s declared max_input_tokens ({cap}); '
+                    f'a loaded skill is never left out of the request'))
         context.chat.set_provider_payload_guard(validate_wire_payload)
     guard.checkpoint_state = checkpoint_state
     return guard

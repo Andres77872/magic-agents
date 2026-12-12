@@ -26,6 +26,14 @@
 
 `props` defaults to `{}` and `enabled` to `true`. Props are inert JSON data; they do not execute scripts, resolve templates, select models or change tools. Write complete instructions in `prompt`, and describe when to use them in `description`. Keep confidential credentials out of prompts and props: graph editing/export intentionally includes complete authored definitions, and selected records are sent to the chosen model.
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| out | `skills` | SKILL |  |
+
 ## Wire the source
 
 ```json
@@ -117,7 +125,7 @@ Enabled Skills require the callable agent loop and current `magic-llm` complete-
 
 The implemented engine allowlist is `openai` (Chat Completions and Responses), `anthropic` and `google`. Other engines fail before generation. Offline adapter/loop tests cover native replay and continuation; exact deployed model support and credentials still require deployment validation.
 
-Every active request must preserve complete tool exchanges. NodeLLM uses configured `max_input_tokens`, or a finite 32768-token host cap when unset. It conservatively accounts for each serialized UTF-8 byte as a token, adds image headroom and reserves effective output tokens (including native mapped/default limits; 1024 when unspecified). It checks both assembled canonical messages/tools and the final mapped provider JSON before logging or I/O. Overflow is terminal before another provider call, with no paid retry, tool-error normalization or silent history trimming. This cap is not a guarantee of any model's context capacity; configure a smaller explicit limit where needed.
+Every active request must preserve complete tool exchanges. When the llm declares `max_input_tokens`, NodeLLM checks each request against it before the provider call: the input is counted with MagicLLM's token estimate (messages and tools; base64 media counted at a quarter of its characters), and the declared output tokens (`max_tokens` or the provider's mapped field, none when not declared) are reserved on top. It checks both the assembled messages/tools and the final mapped provider JSON before logging or I/O. Overflow is `SKILLS_CONTEXT_LIMIT`, terminal before another provider call, with no paid retry, tool-error normalization or silent history trimming. Without a declared `max_input_tokens` no input budget is checked: the provider's own context limit applies. The estimate is approximate; the provider's reported usage is the exact count.
 
 ## Observer privacy and stale history
 

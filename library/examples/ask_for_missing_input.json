@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Ask for missing input",
+    "description": "A custom node that asks a person: ask_when_missing returns the city when the caller gave one, and otherwise stops the run with an input interrupt asking for it. The continuation with the answer goes on from there; the forecast request is written with the city either way. The run must be recorded (an execution store)."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "city", "type": "user_input", "data": {
+      "input": "city", "port": "TEXT", "default": "",
+      "description": "The city of the forecast; leave it blank to be asked."}},
+    {"id": "question", "type": "text", "data": {"text": "Which city is the forecast for?"}},
+    {"id": "need-city", "type": "inner", "data": {"ref": "ask_when_missing"}},
+    {"id": "request", "type": "parser", "data": {"text": "Forecast for {{ city }}: {{ message }}"}},
+    {"id": "reply", "type": "end", "data": {"output": "request"}}
+  ],
+  "edges": [
+    {"id": "given-city", "source": "city", "sourceHandle": "value", "target": "need-city", "targetHandle": "value"},
+    {"id": "ask-text", "source": "question", "sourceHandle": "text", "target": "need-city", "targetHandle": "question"},
+    {"id": "use-city", "source": "need-city", "sourceHandle": "value", "target": "request", "targetHandle": "city"},
+    {"id": "use-message", "source": "in", "sourceHandle": "message", "target": "request", "targetHandle": "message"},
+    {"id": "done", "source": "request", "sourceHandle": "text", "target": "reply", "targetHandle": "input"}
+  ]
+}

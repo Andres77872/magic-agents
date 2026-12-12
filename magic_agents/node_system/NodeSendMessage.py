@@ -4,6 +4,7 @@ from typing import Optional
 
 from magic_agents.models.factory.Nodes import SendMessageNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 from magic_llm.model.ModelChatStream import ChatCompletionModel, ChoiceModel, DeltaModel
 
 logger = logging.getLogger(__name__)
@@ -78,3 +79,25 @@ class NodeSendMessage(Node):
         state['json_extras'] = self.json_extras
         
         return state
+
+
+register_node(NodeDefinition(
+    type='send_message',
+    title='Send message',
+    category='input_output',
+    description='Sends a configured message to the caller in the middle of a run.',
+    node_class=NodeSendMessage,
+    config_model=SendMessageNodeModel,
+    inputs=(
+        Port(NodeSendMessage.DEFAULT_INPUT_SEND_EXTRA, T.JSON,
+             'Extras attached to the message (an object, or a JSON string).',
+             cardinality='one', rename=('send_extra', 'extra'), name='extra'),
+    ),
+    outputs=(
+        Port(NodeSendMessage.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The sent message, for downstream nodes.',
+             rename=('output', 'message'), name='message'),
+        Port(NodeSendMessage.OUTPUT_HANDLE_CONTENT, T.TEXT, 'The message on the run stream.', stream=True,
+             name='stream'),
+    ),
+    field_aliases={'content': 'message', 'extras': 'json_extras'},
+))

@@ -215,12 +215,16 @@ class CoordinationTools:
         receipt = result.get('receipt')
         if receipt and type(receipt.get('expiresAt')) in (int, float):
             receipt['expiresAt'] = _utc(receipt['expiresAt'])
-        if len(ToolExecutor.serialize_output(result)) <= self._output_limits[name]:
+        # The tool result limit keeps tool results within the model's context window.
+        size = len(ToolExecutor.serialize_output(result))
+        if size <= self._output_limits[name]:
             return result
         # Receipts remain small by service contract. Do not report a successful
-        # mutation as rejected merely because some observation became too big.
+        # mutation as rejected merely because some observation became too big;
+        # the result says the rest was left out, and how large it was.
         if receipt:
-            compact = {'ok': result['ok'], 'receipt': receipt}
+            compact = {'ok': result['ok'], 'receipt': receipt,
+                       'omitted': {'output_chars': size, 'limit_chars': self._output_limits[name]}}
             if 'currentDisposition' in result:
                 compact['currentDisposition'] = result['currentDisposition']
             if len(ToolExecutor.serialize_output(compact)) <= self._output_limits[name]:

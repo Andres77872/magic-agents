@@ -29,10 +29,30 @@ from .storage import (ExecutionCause, ExecutionEvent, ExecutionState,
 
 _scope = ContextVar('native_execution_scope', default=None)
 _node = ContextVar('native_execution_node', default=None)
+# The loop phase of the node invocation running in this task ('loop:static',
+# 'loop:iteration:<i>[/<j>...]', 'loop:post'), set by the executor per node
+# task. Unset, the scope's own ``execution_phase`` applies.
+_UNSET_PHASE = object()
+_phase = ContextVar('native_execution_phase', default=_UNSET_PHASE)
 
 
 def current_scope():
     return _scope.get()
+
+
+def set_execution_phase(phase):
+    """Set the loop phase of the node invocations of this task; returns the reset token."""
+    return _phase.set(phase)
+
+
+def reset_execution_phase(token):
+    _phase.reset(token)
+
+
+def execution_phase(scope):
+    """The loop phase a node invocation in this task records and restores under."""
+    phase = _phase.get()
+    return scope.execution_phase if phase is _UNSET_PHASE else phase
 
 
 def current_node():
@@ -40,10 +60,12 @@ def current_node():
 
 
 class CoreRecorder:
-    def __init__(self, store, snapshot, stop_requested=None, restore=None):
+    def __init__(self, store, snapshot, stop_requested=None, restore=None, resume=None):
         self.store, self.snapshot = store, snapshot
         self.stop_requested = stop_requested
         self.restore = restore
+        # Answers to the restored record's interrupts (interrupt_id -> answer).
+        self.resume = dict(resume or {})
         self.state = ExecutionState()
         self.lease = None
         self.lock = asyncio.Lock()
@@ -65,6 +87,10 @@ class CoreRecorder:
 
     async def start(self):
         try:
+            from .interrupts import InterruptError, check_answers
+            if self.resume and self.restore is None:
+                raise InterruptError('interrupt_resume_requires_record',
+                                     'Answers continue a recorded run: pass its record as execution_restore')
             record = self.restore or await self.store.create(self.snapshot)
             if self.restore is None:
                 if record.state.status != 'pending' or record.version != 0:
@@ -76,6 +102,8 @@ class CoreRecorder:
                     raise ExecutionStorageError(eligible.reason, 'Retained execution is not safely resumable')
                 if record.snapshot != self.snapshot:
                     raise ExecutionStorageError('execution_snapshot_conflict', 'Manual continuation must use the original snapshot')
+                # Before the claim: a refused answer changes nothing in the record.
+                check_answers(record, self.resume)
             self.state = record.state
             self.sequence = (record.state.checkpoint or {}).get('producer_sequence', 0)
             self.lease = await self.store.claim(self.snapshot.identity, expected_version=record.version,
@@ -135,6 +163,10 @@ class CoreRecorder:
         if value is None or type(value) in (bool, int, float, str):
             canonical_bytes(value)
             return {'type': 'value', 'value': value}
+        from magic_agents.util.env_resolver import EnvReference
+        if type(value) is EnvReference:
+            # The graph-authored placeholder text, never the env value it names.
+            return {'type': 'env_reference', 'value': str(value)}
         reference = self.resources.get(id(value))
         if reference is not None:
             return {'type': 'resource', 'reference': reference[1]}
@@ -176,7 +208,7 @@ class CoreRecorder:
         raise ExecutionStorageError('execution_value_unsupported',
                                     'Native value has no canonical codec or authored resource reference')
 
-    async def record(self, scope, kind, data, *, node_id=None, status=None, visible_output=None, effect=None, private_state=None, coordinator_state=None, coordination_ledger=None, canonical_nodes=(), loop_state=None, effect_records=()):
+    async def record(self, scope, kind, data, *, node_id=None, status=None, visible_output=None, effect=None, private_state=None, coordinator_state=None, coordination_ledger=None, canonical_nodes=(), loop_state=None, effect_records=(), loop_prune=None):
         if self.state.status == 'cancelled':
             raise asyncio.CancelledError('Native execution was explicitly stopped')
         if self.failure is not None:
@@ -188,7 +220,9 @@ class CoreRecorder:
                 graphs = checkpoint['graphs']
                 graph = graphs.setdefault(scope.instance_id, {'node_path': list(scope.path),
                     'run_id': scope.run_id, 'execution_id': scope.execution_id, 'parent_execution_id': scope.parent_execution_id,
-                    'nodes': {}, 'deliveries': {}, 'status': 'running'})
+                    'nodes': {}, 'deliveries': {}, 'status': 'running',
+                    # The attempt of the retried node that runs this graph (None: no retry).
+                    **({'attempt': scope.attempt} if scope.attempt is not None else {})})
                 for canonical in canonical_nodes:
                     target = graphs[canonical['scope_instance_id']]['nodes'].setdefault(canonical['node_id'], {})
                     target['llm_checkpoint'] = {'boundary': canonical['boundary'], 'checkpoint': canonical['checkpoint']}
@@ -216,10 +250,40 @@ class CoreRecorder:
                         node.setdefault('confirmed_attempts', {})[private_state['physical_attempt_id']] = True
                     if kind == 'llm_checkpoint' and data.get('boundary') == 'tool_results':
                         node.pop('llm_response', None)
+                    if kind == 'attempt_start':
+                        retry = node.setdefault('retry', {'failed': []})
+                        if retry.get('attempt') != data['attempt']:
+                            # A new attempt: the previous one's provider work and
+                            # subgraphs are not this attempt's.
+                            for key in PER_ATTEMPT_RECORD:
+                                node.pop(key, None)
+                            for other in graphs.values():
+                                if (other.get('parent_execution_id') == data['execution_id']
+                                        and other.get('attempt') is not None and other['attempt'] < data['attempt']):
+                                    other['superseded'] = True
+                        retry.update(attempt=data['attempt'], state='running', retry_at_ms=None)
+                    if kind == 'attempt_failed':
+                        retry = node.setdefault('retry', {'failed': []})
+                        retry['failed'].append(private_state)
+                        retry.update(state='waiting', retry_at_ms=data['retry_at_ms'])
                 if kind == 'loop_checkpoint':
-                    graph['loop'] = private_state
+                    _keep_loop_cursor(graph, private_state)
+                if loop_prune is not None:
+                    # The cursors of the loops nested in an iteration that completed.
+                    loops = graph.get('loops') or {}
+                    for key in [key for key in loops if key.startswith(loop_prune)]:
+                        del loops[key]
+                if kind == 'interrupt_requested':
+                    checkpoint.setdefault('interrupts', {})[data['interrupt_id']] = {
+                        'request': private_state['request'], 'status': 'pending'}
+                if kind == 'interrupt_answered':
+                    entry = checkpoint.setdefault('interrupts', {}).get(data['interrupt_id'])
+                    if entry is None or entry.get('status') != 'pending':
+                        from .interrupts import InterruptError
+                        raise InterruptError('interrupt_already_answered', 'Interrupt has no pending request')
+                    entry.update(status='answered', answer=private_state['answer'])
                 if loop_state is not None:
-                    graph['loop'] = loop_state
+                    _keep_loop_cursor(graph, loop_state)
                 if coordination_ledger is not None:
                     checkpoint['coordination_ledger'] = coordination_ledger
                 if kind == 'delivery':
@@ -294,6 +358,20 @@ class CoreRecorder:
             raise self.fail(error, boundary=kind + '.' + phase) from error
 
 
+def _keep_loop_cursor(graph, cursor):
+    """Keep a loop cursor in its graph record under its key (``graph['loops']``)."""
+    key = cursor.get('cursor_key') or cursor['node_id']
+    graph.setdefault('loops', {})[key] = cursor
+    legacy = graph.get('loop')
+    if legacy is not None and legacy.get('node_id') == cursor['node_id']:
+        # A record from before per-loop cursors: this cursor replaces it.
+        del graph['loop']
+
+
+# Node record entries of one attempt's provider work; see invocation_control.
+PER_ATTEMPT_RECORD = ('llm_checkpoint', 'llm_response', 'provider_attempts', 'confirmed_attempts')
+
+
 @dataclass
 class NodeInvocation:
     node_id: str
@@ -301,6 +379,8 @@ class NodeInvocation:
     cause: ExecutionCause
     active_response_id: str | None = None
     saved: dict | None = None
+    # The attempt running now, for a node with a retry policy (1 for the first).
+    attempt: int | None = None
 
 
 @dataclass
@@ -316,6 +396,8 @@ class CoreScope:
     parent_execution_id: str | None = None
     resumed: bool = False
     execution_phase: str | None = None
+    # The attempt of the retried node running this graph (None: no retry).
+    attempt: int | None = None
 
     async def record(self, kind, data, **kwargs):
         return await self.recorder.record(self, kind, data, **kwargs)
@@ -344,7 +426,13 @@ class CoreScope:
         return await self.record('coordination_checkpoint', {'state_digest': digest},
             coordinator_state=entries, coordination_ledger=ledger, canonical_nodes=canonical_nodes, effect_records=effect_records)
 
-    def mark_output(self, node_id, chunk):
+    def mark_output(self, node_id, chunk, stream=None):
+        """Add the visible-output marker of ``chunk``.
+
+        ``stream`` names a separate event stream of the same response (an
+        llm's ``reasoning`` events): its offsets live under their own response
+        identity, so they never shift the markers of the content events.
+        """
         if getattr(chunk, '_native_output_owner', None) is self.recorder:
             return chunk
         choices = getattr(chunk, 'choices', None)
@@ -353,6 +441,8 @@ class CoreScope:
         invocation = current_node()
         identity = ([invocation.execution_id, invocation.active_response_id]
                     if invocation is not None else [node_id, 'settled-output'])
+        if stream is not None:
+            identity = [*identity, stream]
         response_id = hashlib.sha256(canonical_bytes([self.instance_id, node_id, identity])).hexdigest()
         offsets = self.recorder.output_offsets.setdefault(response_id, [0, 0])
         delta = choices[0].delta
@@ -403,29 +493,42 @@ class CoreScope:
 
 
 
+def loop_cursor_key(loop_id, frames=()):
+    """The key of one run of loop ``loop_id``: its id, after the iterations it runs in
+    (``frames``: ``(loop id, index)`` of each enclosing loop, outermost first), e.g. ``outer:1/inner``."""
+    return ''.join(f'{enclosing}:{index}/' for enclosing, index in frames) + loop_id
+
+
 class CoreLoopCursor:
-    """One current cursor for the executor-owned Loop; no independent runner."""
-    def __init__(self, scope, node):
+    """The durable cursor of one run of a loop: every loop of a graph scope has its own,
+    and a loop nested in another's body has one per iteration of the enclosing loop
+    (``graph['loops'][key]``, see ``loop_cursor_key``)."""
+    def __init__(self, scope, node, key=None):
         self.scope, self.node = scope, node
+        self.key = key or node.node_id
         graph = ((scope.recorder.restore.state.checkpoint or {}).get('graphs', {}).get(scope.instance_id, {})
                  if scope.recorder.restore is not None else {})
-        self.restored = copy.deepcopy(graph.get('loop'))
+        restored = (graph.get('loops') or {}).get(self.key)
+        legacy = graph.get('loop')
+        if restored is None and legacy is not None and self.key == node.node_id and legacy.get('node_id') == node.node_id:
+            restored = legacy  # recorded before per-loop cursors
+        self.restored = copy.deepcopy(restored)
         self.value = copy.deepcopy(self.restored) if self.restored is not None else {
             'schema_version': 1, 'node_id': node.node_id, 'execution_id': uuid.uuid4().hex,
             'phase': 'static', 'next_index': 0, 'aggregate': scope.recorder.encode([]),
             'started_at': None, 'start_time': None, 'items_digest': None,
             'lifecycle': 'new', 'lifecycle_pending': None,
         }
+        self.value['cursor_key'] = self.key
         if self.value['node_id'] != node.node_id or self.value['lifecycle_pending'] is not None:
             raise ExecutionStorageError('loop_checkpoint_unavailable', 'Loop has no safe continuation boundary')
-        scope.execution_phase = 'loop:static'
 
-    async def save(self, **changes):
+    async def save(self, *, loop_prune=None, **changes):
         self.value.update(changes)
-        await self.scope.record('loop_checkpoint', {'node_id': self.node.node_id,
+        await self.scope.record('loop_checkpoint', {'node_id': self.node.node_id, 'cursor_key': self.key,
             'phase': self.value['phase'], 'next_index': self.value['next_index'],
             'state_digest': hashlib.sha256(canonical_bytes(self.value)).hexdigest()},
-            private_state=copy.deepcopy(self.value))
+            private_state=copy.deepcopy(self.value), loop_prune=loop_prune)
 
     async def start(self):
         if self.value['lifecycle'] == 'ended':
@@ -451,6 +554,13 @@ class CoreLoopCursor:
             await self.save(lifecycle_pending=None, lifecycle='started')
 
     async def prepare(self, items, max_iterations):
+        return await self._prepare(items, max_iterations, len(items))
+
+    async def prepare_until(self, start, max_iterations, until):
+        """An until loop: its identity is its first item, its condition and its bound."""
+        return await self._prepare({'start': start, 'until': until}, max_iterations, max_iterations)
+
+    async def _prepare(self, items, max_iterations, most):
         digest = hashlib.sha256(canonical_bytes(self.scope.recorder.encode(items))).hexdigest()
         if self.value['items_digest'] is not None and (self.value['items_digest'] != digest
                 or self.value.get('max_iterations') != max_iterations):
@@ -459,19 +569,27 @@ class CoreLoopCursor:
             await self.save(items_digest=digest, max_iterations=max_iterations, start_time=time.time())
         from .recovery import decode_value
         aggregate = decode_value(self.value['aggregate'], self.scope)
-        if type(self.value['next_index']) is not int or not 0 <= self.value['next_index'] <= min(len(items), max_iterations) or len(aggregate) != self.value['next_index']:
+        if type(self.value['next_index']) is not int or not 0 <= self.value['next_index'] <= most or len(aggregate) != self.value['next_index']:
             raise ExecutionStorageError('loop_checkpoint_invalid', 'Loop iteration cursor is inconsistent')
         return aggregate, self.value['start_time'], self.value['next_index']
 
     async def iteration(self, index):
-        self.scope.execution_phase = 'loop:iteration:' + str(index)
         await self.save(phase='iteration', next_index=index)
 
-    async def completed_iteration(self, index, aggregate):
-        await self.save(next_index=index + 1, aggregate=self.scope.recorder.encode(aggregate))
+    async def completed_iteration(self, index, aggregate, until_done=None):
+        """Iteration ``index`` is done; an until loop also records whether its condition held then."""
+        changes = {'next_index': index + 1, 'aggregate': self.scope.recorder.encode(aggregate)}
+        if until_done is not None:
+            changes['until_done'] = bool(until_done)
+        # The loops nested in the iteration are done with it: their cursors go.
+        await self.save(loop_prune=f'{self.key}:{index}/', **changes)
+
+    def until_done(self):
+        """Whether the until condition held after the last completed iteration, as recorded (None: not recorded)."""
+        value = self.value.get('until_done')
+        return value if type(value) is bool else None
 
     async def post(self):
-        self.scope.execution_phase = 'loop:post'
         await self.save(phase='post')
 
 
@@ -501,7 +619,8 @@ def recorded_graph(function):
         if parent is None:
             if store is None or snapshot is None:
                 raise ExecutionStorageError('execution_storage_required', 'Native recording requires its store and authored snapshot')
-            recorder = CoreRecorder(store, snapshot, getattr(runtime, 'execution_stop_requested', None), restore)
+            recorder = CoreRecorder(store, snapshot, getattr(runtime, 'execution_stop_requested', None), restore,
+                                    getattr(runtime, 'execution_resume', None))
             await recorder.start()
             run_id, execution_id = snapshot.identity.run_id, snapshot.identity.root_execution_id
             path = ()
@@ -514,10 +633,13 @@ def recorded_graph(function):
             run_id = bound.arguments.get('run_id') or uuid.uuid4().hex
             execution_id = uuid.uuid4().hex
         scope = CoreScope(recorder, graph, path, run_id, execution_id, uuid.uuid4().hex, parent is None,
-            parent.run_id if parent else None, current_node().execution_id if parent else None)
+            parent.run_id if parent else None, current_node().execution_id if parent else None,
+            attempt=current_node().attempt if parent else None)
         if recorder.restore is not None:
+            # A retried node runs its subgraph once per attempt: the attempt tells them apart.
             candidates = [(identity, value) for identity, value in recorder.restore.state.checkpoint['graphs'].items()
-                          if tuple(value['node_path']) == path and value.get('parent_execution_id') == scope.parent_execution_id]
+                          if tuple(value['node_path']) == path and value.get('parent_execution_id') == scope.parent_execution_id
+                          and value.get('attempt') == scope.attempt]
             if len(candidates) > 1:
                 raise ExecutionStorageError('execution_scope_ambiguous', 'Nested continuation scope is not unique')
             if candidates:
@@ -553,6 +675,10 @@ def recorded_graph(function):
                         await scope.record('effect_abandoned', {'effect_id': effect.effect_id, 'reason': 'not_dispatched'},
                             effect=effect.model_copy(update={'status': 'failed'}))
             await scope.record('graph_start', {'status': 'running', 'snapshot_digest': recorder.snapshot.graph_digest, 'resumed': scope.resumed}, status='running' if parent is None else None)
+            if parent is None and recorder.resume:
+                # Kept before any node runs: the asking nodes find them in the record.
+                from .interrupts import record_answers
+                await record_answers(scope, recorder.resume)
             if parent is None:
                 yield {'type': 'execution_started', 'content': {'run_id': run_id,
                     'version': recorder.lease.version, 'output_cursor': recorder.state.output_cursor,
@@ -567,12 +693,18 @@ def recorded_graph(function):
                     await pending
         except BaseException as caught:
             error = caught
-            raise
+            from .interrupts import InterruptPending
+            # The top graph waits for answers: its run ends (blocked) instead
+            # of raising. A nested graph raises to the node that ran it.
+            if parent is not None or not isinstance(caught, InterruptPending):
+                raise
         finally:
             with CancelScope(shield=True):
                 try:
+                    from .interrupts import InterruptPending
                     if recorder.failure is None and recorder.state.status != 'cancelled':
-                        status = (('cancelled' if await recorder.user_stopped() else 'blocked') if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else
+                        status = ('blocked' if isinstance(error, InterruptPending) else
+                                  ('cancelled' if await recorder.user_stopped() else 'blocked') if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else
                                   'failed' if error is not None or result.get('has_errors') else 'completed')
                         await scope.record('graph_end', {'status': status,
                             'error_type': type(error).__name__ if error is not None else None},
@@ -613,11 +745,26 @@ def recorded_node(function):
         saved = None
         if scope.recorder.restore is not None:
             saved = scope.recorder.restore.state.checkpoint['graphs'].get(scope.instance_id, {}).get('nodes', {}).get(node.node_id)
-            if saved and (saved.get('node_start', {}).get('activation_id') != getattr(caller, 'activation_id', None) or saved.get('node_start', {}).get('execution_phase') != scope.execution_phase):
+            if saved and (saved.get('node_start', {}).get('activation_id') != getattr(caller, 'activation_id', None) or saved.get('node_start', {}).get('execution_phase') != execution_phase(scope)):
                 saved = None
             if saved and 'node_end' in saved:
-                from .recovery import decode_value
-                node.outputs = decode_value(saved['node_end']['outputs'], scope)
+                from .recovery import adopt_resources, decode_value, has_resource
+                encoded = saved['node_end']['outputs']
+                rebuild = getattr(node, 'rebuilds_outputs_on_restore', None)
+                if has_resource(encoded) and callable(rebuild) and rebuild():
+                    # A tool provider: its tool is a live object built from its
+                    # configuration and inputs, without effects. Build it again
+                    # (no hooks, no observers) and keep the original references.
+                    handles = [key for key, _ in encoded['items']]
+                    rebuilt = {}
+                    async with aclosing(node.process(chat_log)) as source:
+                        async for item in source:
+                            if isinstance(item, dict) and item.get('type') in handles:
+                                rebuilt[item['type']] = item['content']
+                    adopt_resources(encoded, rebuilt, scope)
+                    node.outputs = rebuilt
+                else:
+                    node.outputs = decode_value(encoded, scope)
                 if 'selected_handle' in saved['node_end']:
                     node.selected_handle = saved['node_end']['selected_handle']
                 for handle, content in node.outputs.items():
@@ -644,21 +791,24 @@ def recorded_node(function):
                 node.inputs = decode_value(retained_inputs, scope)
                 encoded_inputs = copy.deepcopy(retained_inputs)
             await scope.record('node_start', {'inputs': encoded_inputs,
-                'node_type': type(node).__name__, 'execution_phase': scope.execution_phase, 'activation_id': getattr(caller, 'activation_id', None), 'resumed': bool(saved and 'node_start' in saved), **span}, node_id=node.node_id)
+                'node_type': type(node).__name__, 'execution_phase': execution_phase(scope), 'activation_id': getattr(caller, 'activation_id', None), 'resumed': bool(saved and 'node_start' in saved), **span}, node_id=node.node_id)
             async with aclosing(function(node, *args, **kwargs)) as source:
                 async for item in source:
                     kind = item.get('type') if isinstance(item, dict) else None
-                    if kind and kind not in ('debug', 'debug_summary', 'loop_progress', SYSTEM_EVENT_STREAMING, getattr(node, 'OUTPUT_HANDLE_CONTENT', None)):
+                    if kind and kind not in ('debug', 'debug_summary', 'loop_progress', SYSTEM_EVENT_STREAMING, getattr(node, 'OUTPUT_HANDLE_CONTENT', None),
+                                             getattr(node, 'OUTPUT_HANDLE_REASONING_STREAM', None)):
                         reference = {'node_path': [*scope.path, node.node_id], 'handle': kind}
                         value = core.encode(item.get('content'), resource=reference)
                         await scope.record('node_output', {'handle': kind, 'value': value, **span}, node_id=node.node_id)
                     yield item
             await scope.record('node_end', {'outputs': core.encode(node.outputs), 'selected_handle': getattr(node, 'selected_handle', None), 'status': 'completed', **span}, node_id=node.node_id)
         except BaseException as error:
+            from .interrupts import InterruptPending
             with CancelScope(shield=True):
                 if core.failure is None and core.state.status != 'cancelled':
                     await scope.record('node_error', {'error_type': type(error).__name__,
-                        'status': 'cancelled' if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else 'failed',
+                        'status': ('blocked' if isinstance(error, InterruptPending) else
+                                   'cancelled' if isinstance(error, (asyncio.CancelledError, GeneratorExit)) else 'failed'),
                         **span}, node_id=node.node_id)
             raise
         finally:

@@ -1,0 +1,542 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "web_scrape",
+    "title": "Scrape a page into the conversation",
+    "description": "Download a web page's text with a scraping provider (Serper's scrape endpoint, then the Jina reader when Serper fails or has no text) and save it in the conversation's store (store node, key \"page/<sha256 of the canonical URL>\", one day), for page_read. A page the conversation already saved is not downloaded again. Returns one JSON text: ok, status (ready, already_registered, failed, blocked), url, canonical_url, canonical_url_hash, content_key, char_length, retryable and read_hint; a failure has error_code and message. Needs a store backend (build(..., store=...))."
+  },
+  "nodes": [
+    {
+      "id": "url",
+      "type": "user_input",
+      "data": {
+        "input": "url",
+        "port": "JSON",
+        "description": "HTTP(S) URL to validate and download."
+      }
+    },
+    {
+      "id": "reason",
+      "type": "user_input",
+      "data": {
+        "input": "reason",
+        "port": "JSON",
+        "required": false,
+        "description": "Optional relevance note for why this URL should be downloaded (not used to fetch)."
+      }
+    },
+    {
+      "id": "serper_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "serper_endpoint",
+        "port": "TEXT",
+        "default": "https://scrape.serper.dev",
+        "description": "The Serper scrape endpoint (POST {\"url\": <page>}, answers the page's text)."
+      }
+    },
+    {
+      "id": "serper_headers",
+      "type": "user_input",
+      "data": {
+        "input": "serper_headers",
+        "port": "JSON",
+        "default": {
+          "X-API-KEY": "{{env.SERPER_API_KEY}}",
+          "Content-Type": "application/json"
+        },
+        "description": "Headers of the Serper request; its key (X-API-KEY) by env reference."
+      }
+    },
+    {
+      "id": "jina_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "jina_endpoint",
+        "port": "TEXT",
+        "default": "https://r.jina.ai/",
+        "description": "The fallback reader, asked when Serper fails or has no text: GET <jina_endpoint><page URL> answers the page's text (Jina Reader)."
+      }
+    },
+    {
+      "id": "jina_headers",
+      "type": "user_input",
+      "data": {
+        "input": "jina_headers",
+        "port": "JSON",
+        "default": {},
+        "description": "Headers of the reader request (Jina Reader: Authorization: Bearer <key> raises its rate limit). Optional."
+      }
+    },
+    {
+      "id": "check",
+      "type": "parser",
+      "data": {
+        "text": "{%- set _ = reason -%}{%- if url is not string or not url.strip() -%}{{ {'route': 'bad', 'url': url} | tojson }}{%- else -%}{%- set u = url.strip() -%}{%- set c = namespace(state='invalid', url=none, hash=none) -%}{%- set parts = u | urlsplit if u is string else none -%}{%- if u is string and u and not (u | regex_findall('[\\x00-\\x1f\\x7f]')) and parts and parts.scheme in ['http', 'https'] and parts.netloc and parts.hostname -%}{%- set info = parts.netloc.rpartition('@')[0] -%}{%- set host = parts.hostname.rstrip('.') -%}{%- set labels = host.split('.') -%}{%- if info.partition(':')[0] or info.partition(':')[2] or '@' in info -%}{%- set c.state = 'blocked' -%}{%- elif not host or not host.isascii() or ('' not in labels and (labels | map('length') | max) < 64) -%}{%- set name = host.lower() if host.isascii() else host.encode('idna').decode('ascii').lower() -%}{%- set netloc = name if parts.port in [none, (443 if parts.scheme == 'https' else 80)] else name ~ ':' ~ parts.port -%}{%- set decoded = (parts.path or '/') | urlunquote -%}{%- set p = namespace(segments=[]) -%}{%- for segment in decoded.split('/') -%}{%- if segment == '..' -%}{%- set p.segments = p.segments[:-1] -%}{%- elif segment not in ['', '.'] -%}{%- set p.segments = p.segments + [segment] -%}{%- endif -%}{%- endfor -%}{%- set path = ('//' if decoded.startswith('//') and not decoded.startswith('///') else '/') ~ (p.segments | join('/')) -%}{%- if decoded.endswith('/') and not path.endswith('/') -%}{%- set path = path ~ '/' -%}{%- endif -%}{%- set c.url = parts.scheme ~ '://' ~ netloc ~ (path | urlquote('/%:@')) ~ ('?' ~ parts.query if parts.query else '') -%}{%- set c.hash = c.url | sha256 -%}{%- set c.state = 'ok' -%}{%- endif -%}{%- endif -%}{%- if c.state != 'ok' -%}{{ {'route': c.state, 'url': u} | tojson }}{%- else -%}{{ {'route': 'ok', 'url': u, 'canonical_url': c.url, 'hash': c.hash, 'key': 'page/' ~ c.hash, 'serper_url': serper_endpoint, 'serper_body': {'url': c.url}, 'jina_url': jina_endpoint ~ c.url} | tojson }}{%- endif -%}{%- endif -%}"
+      }
+    },
+    {
+      "id": "route",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "ok",
+          "bad",
+          "invalid",
+          "blocked"
+        ]
+      }
+    },
+    {
+      "id": "page_key",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.key }}"
+      }
+    },
+    {
+      "id": "known",
+      "type": "store",
+      "data": {
+        "operation": "get"
+      }
+    },
+    {
+      "id": "decide",
+      "type": "parser",
+      "data": {
+        "text": "{%- set _ = missing -%}{%- set record = (page | fromjson) if page is string else none -%}{%- set out = dict(args) -%}{%- if record is mapping -%}{%- set _ = out.update({'route': 'known', 'page': record}) -%}{%- else -%}{%- set _ = out.update({'route': 'fetch'}) -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "cached",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "known",
+          "fetch"
+        ]
+      }
+    },
+    {
+      "id": "serper_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.serper_url }}"
+      }
+    },
+    {
+      "id": "serper_body",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.serper_body | tojson }}"
+      }
+    },
+    {
+      "id": "serper",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "after_serper",
+      "type": "parser",
+      "data": {
+        "text": "{%- set out = dict(args) -%}{%- set t = none -%}{%- if not error and response is mapping -%}{%- set t = response['text'] or response['content'] or response['markdown'] -%}{%- if not t and response['result'] is mapping -%}{%- set t = response['result']['text'] or response['result']['content'] -%}{%- endif -%}{%- endif -%}{%- if t and t is string -%}{%- set _ = out.update({'route': 'save', 'text': 'Content from ' ~ args.canonical_url ~ ':\\n' ~ t}) -%}{%- else -%}{%- set _ = out.update({'route': 'jina'}) -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "serper_answered",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "save",
+          "jina"
+        ]
+      }
+    },
+    {
+      "id": "jina_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.jina_url }}"
+      }
+    },
+    {
+      "id": "jina",
+      "type": "fetch",
+      "data": {
+        "method": "GET",
+        "policy": {
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "after_jina",
+      "type": "parser",
+      "data": {
+        "text": "{%- set out = dict(args) -%}{%- if error or response is not defined -%}{%- set _ = out.update({'route': 'failed'}) -%}{%- else -%}{%- set t = response if response is string else ('' if response is none else response | tojson) -%}{%- set _ = out.update({'route': 'save', 'text': 'Content from ' ~ args.canonical_url ~ ':\\n' ~ (t if t else '(No extractable text found)')}) -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "jina_answered",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "save",
+          "failed"
+        ]
+      }
+    },
+    {
+      "id": "save",
+      "type": "parser",
+      "data": {
+        "text": "{%- set a = serper if serper is mapping else jina -%}{%- set record = {'canonical_url': a.canonical_url, 'canonical_url_hash': a.hash, 'content_key': a.hash, 'requested_url': a.url, 'final_url': a.canonical_url, 'title': none, 'status': 'ready', 'char_length': a.text | length, 'scraped_at': now().epoch_ms, 'text': a.text} -%}{{ {'key': a.key, 'record': record, 'result': {'ok': true, 'status': 'ready', 'url': a.url, 'canonical_url': a.canonical_url, 'canonical_url_hash': a.hash, 'content_key': a.hash, 'char_length': a.text | length, 'retryable': false, 'read_hint': 'Call read with this URL after scrape reports ready for the current chat session.'}} | tojson }}"
+      }
+    },
+    {
+      "id": "save_key",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.key }}",
+        "parse_json": [
+          "args"
+        ]
+      }
+    },
+    {
+      "id": "save_value",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.record | tojson }}",
+        "parse_json": [
+          "args"
+        ]
+      }
+    },
+    {
+      "id": "put",
+      "type": "store",
+      "data": {
+        "operation": "put",
+        "ttl": 86400
+      }
+    },
+    {
+      "id": "render",
+      "type": "parser",
+      "data": {
+        "text": "{%- set hint = 'Call read with this URL after scrape reports ready for the current chat session.' -%}{%- if early is mapping -%}{%- if early.route == 'bad' -%}{%- set out = {'ok': false, 'error_code': 'BROWSING_INTERNAL_ERROR', 'message': 'Browsing failed with an internal error.', 'retryable': false} -%}{%- if early.url is not none -%}{%- set _ = out.update({'url': early.url}) -%}{%- endif -%}{%- elif early.route == 'blocked' -%}{%- set out = {'ok': false, 'status': 'blocked', 'url': early.url, 'error_code': 'BROWSING_URL_BLOCKED', 'message': 'The URL was blocked by browsing safety policy.', 'next_action': 'choose_different_url', 'retryable': false, 'read_hint': hint} -%}{%- else -%}{%- set out = {'ok': false, 'status': 'failed', 'url': early.url, 'error_code': 'BROWSING_INVALID_URL', 'message': 'The URL is invalid for browsing.', 'next_action': 'choose_different_url', 'retryable': false, 'read_hint': hint} -%}{%- endif -%}{%- elif known is mapping -%}{%- set out = {'ok': true, 'status': 'already_registered', 'url': known.url, 'canonical_url': known.canonical_url, 'canonical_url_hash': known.hash, 'content_key': known.page.content_key, 'char_length': known.page.char_length, 'retryable': false, 'read_hint': hint} -%}{%- if known.page.title is not none -%}{%- set _ = out.update({'title': known.page.title}) -%}{%- endif -%}{%- elif failed is mapping -%}{%- set out = {'ok': false, 'status': 'failed', 'url': failed.url, 'canonical_url': failed.canonical_url, 'canonical_url_hash': failed.hash, 'content_key': failed.hash, 'error_code': 'BROWSING_PROVIDER_ERROR', 'message': 'The browsing provider failed.', 'retryable': false, 'read_hint': hint} -%}{%- elif saved is string -%}{%- set out = stored.result -%}{%- else -%}{%- set out = {'ok': false, 'error_code': 'BROWSING_INTERNAL_ERROR', 'message': 'Browsing failed with an internal error.', 'retryable': false, 'url': stored.result.url} -%}{%- endif -%}{{ out | tojson(sort_keys=true, ensure_ascii=false) }}",
+        "parse_json": [
+          "stored"
+        ]
+      }
+    },
+    {
+      "id": "result",
+      "type": "end",
+      "data": {
+        "output": "result"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "check-url",
+      "source": "url",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "url"
+    },
+    {
+      "id": "check-reason",
+      "source": "reason",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "reason"
+    },
+    {
+      "id": "check-serper",
+      "source": "serper_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "serper_endpoint"
+    },
+    {
+      "id": "check-jina",
+      "source": "jina_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "jina_endpoint"
+    },
+    {
+      "id": "checked",
+      "source": "check",
+      "sourceHandle": "text",
+      "target": "route",
+      "targetHandle": "input"
+    },
+    {
+      "id": "ok-key",
+      "source": "route",
+      "sourceHandle": "ok",
+      "target": "page_key",
+      "targetHandle": "args"
+    },
+    {
+      "id": "lookup",
+      "source": "page_key",
+      "sourceHandle": "text",
+      "target": "known",
+      "targetHandle": "key"
+    },
+    {
+      "id": "ok-decide",
+      "source": "route",
+      "sourceHandle": "ok",
+      "target": "decide",
+      "targetHandle": "args"
+    },
+    {
+      "id": "known-page",
+      "source": "known",
+      "sourceHandle": "value",
+      "target": "decide",
+      "targetHandle": "page"
+    },
+    {
+      "id": "unknown-page",
+      "source": "known",
+      "sourceHandle": "missing",
+      "target": "decide",
+      "targetHandle": "missing"
+    },
+    {
+      "id": "decided",
+      "source": "decide",
+      "sourceHandle": "text",
+      "target": "cached",
+      "targetHandle": "input"
+    },
+    {
+      "id": "fetch-url",
+      "source": "cached",
+      "sourceHandle": "fetch",
+      "target": "serper_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "fetch-body",
+      "source": "cached",
+      "sourceHandle": "fetch",
+      "target": "serper_body",
+      "targetHandle": "args"
+    },
+    {
+      "id": "serper-url",
+      "source": "serper_url",
+      "sourceHandle": "text",
+      "target": "serper",
+      "targetHandle": "url"
+    },
+    {
+      "id": "serper-body",
+      "source": "serper_body",
+      "sourceHandle": "text",
+      "target": "serper",
+      "targetHandle": "json_data"
+    },
+    {
+      "id": "serper-headers",
+      "source": "serper_headers",
+      "sourceHandle": "value",
+      "target": "serper",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "serper-args",
+      "source": "cached",
+      "sourceHandle": "fetch",
+      "target": "after_serper",
+      "targetHandle": "args"
+    },
+    {
+      "id": "serper-response",
+      "source": "serper",
+      "sourceHandle": "response",
+      "target": "after_serper",
+      "targetHandle": "response"
+    },
+    {
+      "id": "serper-error",
+      "source": "serper",
+      "sourceHandle": "error",
+      "target": "after_serper",
+      "targetHandle": "error"
+    },
+    {
+      "id": "serper-done",
+      "source": "after_serper",
+      "sourceHandle": "text",
+      "target": "serper_answered",
+      "targetHandle": "input"
+    },
+    {
+      "id": "jina-url-args",
+      "source": "serper_answered",
+      "sourceHandle": "jina",
+      "target": "jina_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "jina-url",
+      "source": "jina_url",
+      "sourceHandle": "text",
+      "target": "jina",
+      "targetHandle": "url"
+    },
+    {
+      "id": "jina-headers",
+      "source": "jina_headers",
+      "sourceHandle": "value",
+      "target": "jina",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "jina-args",
+      "source": "serper_answered",
+      "sourceHandle": "jina",
+      "target": "after_jina",
+      "targetHandle": "args"
+    },
+    {
+      "id": "jina-response",
+      "source": "jina",
+      "sourceHandle": "response",
+      "target": "after_jina",
+      "targetHandle": "response"
+    },
+    {
+      "id": "jina-error",
+      "source": "jina",
+      "sourceHandle": "error",
+      "target": "after_jina",
+      "targetHandle": "error"
+    },
+    {
+      "id": "jina-done",
+      "source": "after_jina",
+      "sourceHandle": "text",
+      "target": "jina_answered",
+      "targetHandle": "input"
+    },
+    {
+      "id": "save-serper",
+      "source": "serper_answered",
+      "sourceHandle": "save",
+      "target": "save",
+      "targetHandle": "serper"
+    },
+    {
+      "id": "save-jina",
+      "source": "jina_answered",
+      "sourceHandle": "save",
+      "target": "save",
+      "targetHandle": "jina"
+    },
+    {
+      "id": "save-key",
+      "source": "save",
+      "sourceHandle": "text",
+      "target": "save_key",
+      "targetHandle": "args"
+    },
+    {
+      "id": "save-value",
+      "source": "save",
+      "sourceHandle": "text",
+      "target": "save_value",
+      "targetHandle": "args"
+    },
+    {
+      "id": "put-key",
+      "source": "save_key",
+      "sourceHandle": "text",
+      "target": "put",
+      "targetHandle": "key"
+    },
+    {
+      "id": "put-value",
+      "source": "save_value",
+      "sourceHandle": "text",
+      "target": "put",
+      "targetHandle": "value"
+    },
+    {
+      "id": "render-bad",
+      "source": "route",
+      "sourceHandle": "bad",
+      "target": "render",
+      "targetHandle": "early"
+    },
+    {
+      "id": "render-invalid",
+      "source": "route",
+      "sourceHandle": "invalid",
+      "target": "render",
+      "targetHandle": "early"
+    },
+    {
+      "id": "render-blocked",
+      "source": "route",
+      "sourceHandle": "blocked",
+      "target": "render",
+      "targetHandle": "early"
+    },
+    {
+      "id": "render-known",
+      "source": "cached",
+      "sourceHandle": "known",
+      "target": "render",
+      "targetHandle": "known"
+    },
+    {
+      "id": "render-failed",
+      "source": "jina_answered",
+      "sourceHandle": "failed",
+      "target": "render",
+      "targetHandle": "failed"
+    },
+    {
+      "id": "render-stored",
+      "source": "save",
+      "sourceHandle": "text",
+      "target": "render",
+      "targetHandle": "stored"
+    },
+    {
+      "id": "render-saved",
+      "source": "put",
+      "sourceHandle": "key",
+      "target": "render",
+      "targetHandle": "saved"
+    },
+    {
+      "id": "rendered",
+      "source": "render",
+      "sourceHandle": "text",
+      "target": "result",
+      "targetHandle": "input"
+    }
+  ]
+}

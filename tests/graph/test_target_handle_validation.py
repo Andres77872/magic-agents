@@ -50,9 +50,11 @@ class TestCanonicalInputHandlesRegistry:
         assert len(user_inputs) == 0
 
     def test_void_accepts_anything(self):
-        """VOID node accepts any handle (sink)."""
+        """VOID node declares its sink input and accepts any handle, also in strict mode."""
         void_inputs = get_canonical_input_handles(ModelAgentFlowTypesModel.VOID)
-        assert len(void_inputs) == 0  # No restriction
+        assert void_inputs == {'handle-void'}
+        is_valid, _ = is_valid_target_handle('any_name', ModelAgentFlowTypesModel.VOID, mode='strict')
+        assert is_valid is True
 
 
 class TestIsValidTargetHandle:
@@ -291,9 +293,10 @@ class TestBuildIntegration:
         
         graph = build(graph_json, message="test")
 
-        # Accepted in warn mode, but surfaced as exactly one contract warning.
+        # Accepted in warn mode, but surfaced as exactly one contract warning;
+        # the version 1 notice lists it among the graph's version 2 errors.
         assert [(d["code"], d["severity"]) for d in graph.contract_report.diagnostics] == [
-            ("PORT_TARGET_HANDLE_UNKNOWN", "warning"),
+            ("PORT_TARGET_HANDLE_UNKNOWN", "warning"), ("GRAPH_FORMAT_V1_DEPRECATED", "warning"),
         ]
 
 
@@ -336,5 +339,6 @@ class TestDynamicTargetHandles:
         
         graph = build(graph_json, message="test")
         
-        # Dynamic tool slots are canonical: no contract diagnostic at all.
-        assert graph.contract_report.diagnostics == []
+        # Dynamic tool slots are canonical: no contract diagnostic but the
+        # one saying the graph was version 1.
+        assert [d["code"] for d in graph.contract_report.diagnostics] == ["GRAPH_FORMAT_V1_DEPRECATED"]

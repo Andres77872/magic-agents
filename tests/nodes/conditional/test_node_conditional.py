@@ -7,6 +7,10 @@ Tests cover:
 - _merge_inputs() collision detection
 """
 
+import jinja2
+import pytest
+
+from magic_agents.agt_flow import build
 from magic_agents.node_system import NodeConditional
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
 
@@ -169,3 +173,26 @@ class TestConditionalMergeInputs:
         ctx = node._merge_inputs()
         assert ctx["value"] == {"data": "test"}
         assert ctx["handle_input"] == {"data": "test"}
+
+
+class TestConditionalBuildRejectsUnknownFilter:
+    """A condition naming a filter the evaluator does not have fails at build."""
+
+    def test_build_rejects_condition_with_unknown_filter(self):
+        graph = {
+            "type": "graph",
+            "nodes": [
+                {"id": "in", "type": "user_input"},
+                {"id": "cond", "type": "conditional",
+                 "data": {"condition": "{{ value | no_such_filter }}", "output_handles": ["yes"]}},
+                {"id": "end", "type": "end"},
+            ],
+            "edges": [
+                {"id": "e1", "source": "in", "target": "cond",
+                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                {"id": "e2", "source": "cond", "target": "end",
+                 "sourceHandle": "yes", "targetHandle": "handle_flow_input"},
+            ],
+        }
+        with pytest.raises(jinja2.TemplateAssertionError, match="no_such_filter"):
+            build(graph, message="hi")

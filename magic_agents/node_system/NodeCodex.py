@@ -4,6 +4,7 @@ from typing import Optional
 
 from magic_agents.models.factory.Nodes import CodexNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -129,3 +130,21 @@ class NodeCodex(Node):
         state['prepended_count'] = self._last_prepended_count
         state['message_length'] = self._last_message_length
         return state
+
+
+register_node(NodeDefinition(
+    type='codex',
+    title='Codex',
+    category='context',
+    description='Prepends the codex entries whose triggers appear in the message.',
+    node_class=NodeCodex,
+    config_model=CodexNodeModel,
+    inputs=(
+        Port(NodeCodex.DEFAULT_INPUT_HANDLE, T.TEXT, 'The message to scan.', cardinality='one', rename=('input',),
+             name='input'),
+    ),
+    outputs=(
+        Port(NodeCodex.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The message with matched entries prepended.',
+             rename=('output',), name='output'),
+    ),
+))

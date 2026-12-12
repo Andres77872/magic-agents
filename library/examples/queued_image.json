@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Generate an image on a job queue",
+    "description": "The message is the prompt of image_generate_queue: the job is submitted to a fal.ai queue endpoint (the endpoint input), polled every poll_interval seconds until it completes, and its first image URL is the image output. The key goes in the headers input, by env reference (FAL_AI_API_KEY)."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "endpoint", "type": "user_input", "data": {
+      "input": "endpoint", "port": "TEXT",
+      "description": "The queue endpoint of the image model (https://queue.fal.run/<model>)."}},
+    {"id": "headers", "type": "user_input", "data": {
+      "input": "headers", "port": "JSON", "default": {"Authorization": "Key {{env.FAL_AI_API_KEY}}"},
+      "description": "Headers of every queue request; the key by env reference."}},
+    {"id": "parameters", "type": "user_input", "data": {
+      "input": "parameters", "port": "JSON", "default": {"image_size": {"width": 1024, "height": 1024}, "num_images": 1},
+      "description": "Body fields sent with the prompt."}},
+    {"id": "interval", "type": "user_input", "data": {
+      "input": "poll_interval", "port": "JSON", "default": 1,
+      "description": "Seconds between two status checks of the job."}},
+    {"id": "generate", "type": "inner", "data": {"ref": "image_generate_queue"}},
+    {"id": "image", "type": "end", "data": {"output": "image"}}
+  ],
+  "edges": [
+    {"id": "prompt", "source": "in", "sourceHandle": "message", "target": "generate", "targetHandle": "prompt"},
+    {"id": "fix-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "generate", "targetHandle": "endpoint"},
+    {"id": "fix-headers", "source": "headers", "sourceHandle": "value", "target": "generate", "targetHandle": "headers"},
+    {"id": "fix-parameters", "source": "parameters", "sourceHandle": "value", "target": "generate", "targetHandle": "parameters"},
+    {"id": "fix-interval", "source": "interval", "sourceHandle": "value", "target": "generate", "targetHandle": "poll_interval"},
+    {"id": "generated", "source": "generate", "sourceHandle": "image", "target": "image", "targetHandle": "input"}
+  ]
+}

@@ -9,6 +9,17 @@ Emit a static text payload into the graph.
 - `NodeText`
 - model: `TextNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `input` | ANY | one edge |
+| out | `text` | TEXT |  |
+
+Version 1 field aliases, rejected in version 2: `content` → `text`.
+
 ## Default output
 
 - `handle_text_output`

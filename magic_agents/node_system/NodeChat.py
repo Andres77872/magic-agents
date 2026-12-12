@@ -7,22 +7,51 @@ from magic_llm.model import ModelChat
 from magic_agents.models.factory.Nodes.ChatNodeModel import ChatNodeModel
 from magic_agents.node_system.Node import Node
 from magic_agents.node_system.chat_attachments import ChatAttachmentProcessor, MAX_CHAT_FILES
-from magic_agents.node_system.utils import apply_windowing
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
+
+
+def systems_first(messages: list[Any]) -> list[Any]:
+    """The order a request's messages are assembled in: the instructions first,
+    then the conversation; each group keeps its order.
+
+    A chat node assembles its messages slot by slot (system input, history,
+    runtime messages, custom messages, current turn), so its system messages come
+    in that slot order, and the conversation's own order is never changed. An llm
+    applies the same rule to the conversation it is given with its own system and
+    message inputs. Every ``system`` message moves to the front. A ``developer``
+    message that already leads the request (nothing but system and developer
+    messages before it) stays with the instructions, in the order it was sent; a
+    ``developer`` message inside the conversation keeps its place. The message
+    windows are magic-llm's (``ModelChat.get_messages``): they never count a
+    system message and always send it, wherever it is.
+    """
+    def role(message: Any) -> Any:
+        return message.get('role') if isinstance(message, dict) else None
+
+    leading = 0
+    while leading < len(messages) and role(messages[leading]) in ('system', 'developer'):
+        leading += 1
+
+    def is_instruction(index: int) -> bool:
+        return role(messages[index]) == 'system' or index < leading
+
+    return ([message for index, message in enumerate(messages) if is_instruction(index)]
+            + [message for index, message in enumerate(messages) if not is_instruction(index)])
 
 
 class NodeChat(Node):
     """
     Chat node - handle names are configurable via JSON data.handles.
     JSON is the source of truth for all handle names.
-    
-    Merge order (per backend contract):
-    1. Persisted session history (from backend via chat_log.id_chat)
-    2. Runtime messages input (handle_messages) - APPEND or REPLACE based on mode
-    3. custom_messages from config - APPEND
-    4. System context - INSERT at index 0
-    5. User message - APPEND (final slot)
+
+    The request it assembles, in order (``systems_first``):
+    1. System messages: the system input, then those of the history and the runtime
+       messages input, then those of custom_messages
+    2. The conversation: the other messages of the history (then of the runtime
+       messages input: APPEND or REPLACE based on mode), then the other custom_messages
+    3. The current turn: its files, then the user message (with its images)
     """
     # Default handle names - can be overridden by JSON data.handles
     DEFAULT_INPUT_SYSTEM_CONTEXT = 'handle-system-context'
@@ -89,11 +118,6 @@ class NodeChat(Node):
         else:
             self._max_input_tokens = None
 
-        # Windowing diagnostics counters
-        self._messages_before_windowing = 0
-        self._messages_discarded = 0
-        self._total_tokens_estimated = None
-
         # Handle name overrides from validated model
         handles = handles if handles is not None else (data.handles or {})
         self.INPUT_HANDLER_SYSTEM_CONTEXT = handles.get('system_context', handles.get('system', self.DEFAULT_INPUT_SYSTEM_CONTEXT))
@@ -104,9 +128,15 @@ class NodeChat(Node):
         # Output handle
         self.OUTPUT_HANDLE = handles.get('output', handles.get('chat', self.DEFAULT_OUTPUT_HANDLE))
         
-        # Initialize empty ModelChat - backend loads history via chat_log.id_chat
-        # Uses resolved self._max_input_tokens (Layer 2 safety net)
-        self.chat = ModelChat(max_input_tokens=self._max_input_tokens)
+        # Both budgets travel with the conversation: ModelChat applies them
+        # once, when the request is sent (whole older turns left out; system
+        # messages and the current turn always sent, or the request is refused
+        # with COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT / _MESSAGE_LIMIT).
+        # 'token_budget' leaves the window to the token budget alone.
+        self.chat = ModelChat(max_input_tokens=self._max_input_tokens, max_messages=self._message_window())
+
+    def _message_window(self):
+        return self._max_messages if self._truncation_strategy != 'token_budget' else None
 
     @staticmethod
     def _decode_attachment_input(value: Any) -> list[Any]:
@@ -257,14 +287,16 @@ class NodeChat(Node):
     async def process(self, chat_log):
         """
         Process chat node with merge logic aligned with backend contract.
-        
-        Merge order (BACKEND-AUTHORITATIVE ARCHITECTURE):
+
+        Slots (BACKEND-AUTHORITATIVE ARCHITECTURE):
         1. history_messages from backend (persisted + runtime) - injected via build()
         2. Runtime messages input (APPEND or REPLACE based on mode) - from input handles
         3. custom_messages from config (APPEND)
         4. System context (INSERT at index 0)
         5. User message (APPEND, final slot)
-        
+        Then every system message is moved first (``systems_first``): the system
+        context, then those of slots 1-3 in slot order; nothing else moves.
+
         Args:
             chat_log: ModelAgentRunLog with id_chat for session context
         """
@@ -320,7 +352,9 @@ class NodeChat(Node):
             if current_text or files or images:
                 self.chat.messages.append({'role': 'user', 'content': current_text or '',
                                            'files': files, 'images': images})
-            self.chat.messages = await self.prepare_messages(self.chat.messages)
+            # System messages first, wherever their slot put them (a custom system
+            # prompt comes after the history): the declared order of a request.
+            self.chat.messages = systems_first(await self.prepare_messages(self.chat.messages))
         except (TypeError, ValueError) as exc:
             logger.error("NodeChat:%s invalid attachment input: %s", self.node_id, exc)
             yield self.yield_debug_error(
@@ -334,17 +368,6 @@ class NodeChat(Node):
             diagnostic = self.yield_debug_error('FileCacheWarning', warning)
             diagnostic['content']['severity'] = 'warning'
             yield diagnostic
-
-        # Post-merge windowing (Layer 1 - PRIMARY)
-        if self._max_messages is not None or self._max_input_tokens is not None:
-            self._messages_before_windowing = len(self.chat.messages)
-            self.chat.messages = apply_windowing(
-                messages=self.chat.messages,
-                max_messages=self._max_messages,
-                max_input_tokens=self._max_input_tokens,
-                truncation_strategy=self._truncation_strategy,
-            )
-            self._messages_discarded = self._messages_before_windowing - len(self.chat.messages)
 
         logger.info("NodeChat:%s chat prepared with %d messages (session=%s, append_mode=%s)", 
                    self.node_id, len(self.chat.messages), session_id, self._messages_append_mode)
@@ -378,12 +401,37 @@ class NodeChat(Node):
         state['max_messages'] = self._max_messages
         state['max_input_tokens'] = self._max_input_tokens
         state['truncation_strategy'] = self._truncation_strategy
-        state['messages_before_windowing'] = self._messages_before_windowing
-        state['messages_after_windowing'] = len(self.chat.messages) if self.chat else 0
-        state['messages_discarded'] = self._messages_discarded
-        state['total_tokens_estimated'] = self._total_tokens_estimated
-        state['windowing_applied'] = (
-            self._max_messages is not None or self._max_input_tokens is not None
-        )
+        # The window is the chat's: ModelChat applies it when the request is sent.
+        state['message_window'] = self._message_window()
         
         return state
+
+
+register_node(NodeDefinition(
+    type='chat',
+    title='Chat history',
+    category='model',
+    description=('Assembles the conversation for an llm node: history, runtime messages, custom '
+                 'messages, system context and the current user turn with its files and images.'),
+    node_class=NodeChat,
+    config_model=ChatNodeModel,
+    inputs=(
+        Port(NodeChat.DEFAULT_INPUT_SYSTEM_CONTEXT, T.TEXT, 'System prompt.', rename=('system_context', 'system'),
+             cardinality='one', name='system'),
+        Port(NodeChat.DEFAULT_INPUT_USER_MESSAGE, T.TEXT, 'Current user message.', rename=('user_message', 'message'),
+             cardinality='one', name='message'),
+        Port(NodeChat.DEFAULT_INPUT_MESSAGES, T.MESSAGES, 'Runtime messages, appended to or replacing the history.',
+             rename=('messages',), cardinality='one', name='messages'),
+        Port(NodeChat.DEFAULT_INPUT_USER_FILES, T.FILE, 'Files attached to the current turn.',
+             rename=('user_files', 'files'), cardinality='one', name='files'),
+        Port(NodeChat.DEFAULT_INPUT_USER_IMAGES, T.IMAGE, 'Images attached to the current turn.',
+             rename=('user_images', 'images'), cardinality='one', name='images'),
+    ),
+    outputs=(
+        Port(NodeChat.DEFAULT_OUTPUT_HANDLE, T.MESSAGES, 'The assembled chat.', rename=('output', 'chat'),
+             name='chat'),
+    ),
+    # build() sets ``message`` from the request; ``memory`` is version 1's
+    # spelling of max_input_tokens (the migrator moves it).
+    v1_only_fields=('message', 'memory'),
+))

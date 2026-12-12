@@ -100,7 +100,7 @@ Routing is no longer documented only from the source side.
 
 - `sourceHandle` is validated against the source node contract
 - `targetHandle` is also validated against the target node contract
-- multiple edges into the same `targetHandle` are checked against port cardinality / fan-in rules
+- multiple edges into the same `targetHandle` are checked against port cardinality: a `many` port joins them; a one-value port accepts several only when they are exclusive (different routes of one conditional, or a node's outputs and its error output), see [GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md#one-value-per-input)
 
 See [VALIDATION.md](VALIDATION.md) for the exact enforcement nuances and current `warn`/`shadow`/partial-`strict` behavior.
 

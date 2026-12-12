@@ -116,8 +116,8 @@ class TestToolRoundtrip:
         assert "Rate limit exceeded" in result
     
     @pytest.mark.asyncio
-    async def test_structured_content_preferred(self, mock_session_with_tools):
-        """Test structuredContent is preferred and JSON-serialized."""
+    async def test_structured_content_comes_with_a_text_that_says_something_else(self, mock_session_with_tools):
+        """structuredContent is JSON-serialized and a different text block is kept with it."""
         # Mock result with structuredContent
         mock_result = MagicMock()
         mock_result.isError = False
@@ -143,10 +143,9 @@ class TestToolRoundtrip:
         wrapper = bundle.tool_functions["weather_get_weather"]
         result = await wrapper(location="Test")
         
-        # Should be JSON from structuredContent
         data = json.loads(result)
-        assert data["temperature"] == 22
-        assert data["conditions"] == "sunny"
+        assert data["structuredContent"] == {"temperature": 22, "conditions": "sunny", "humidity": 45}
+        assert data["content"] == [{"type": "text", "text": "Fallback text"}]
 
 
 class TestPaginatedDiscovery:

@@ -155,16 +155,18 @@ class CodeRunner:
         self,
         safety_mode: str = "subprocess",
         timeout: float = 30.0,
-        max_output_chars: int = 8000,
     ):
         """Initialize CodeRunner.
+
+        The value ``run()`` returns is returned whole. A tool that sends it to
+        the model bounds it itself (``magic_agents.util.tool_output``: an
+        error result or a labelled preview, never a cut).
 
         Args:
             safety_mode: Execution mode ('subprocess', 'in_process', or 'restricted_builtins').
             timeout: Maximum execution time in seconds. In subprocess mode it
                 starts once the spawned worker is ready to run user code;
                 worker start-up is bounded separately.
-            max_output_chars: Maximum output length before truncation.
 
         Warning:
             NOT a security boundary. Do not use with untrusted code without an
@@ -175,12 +177,9 @@ class CodeRunner:
             raise ValueError(f"Unsupported Python execution safety mode: {safety_mode!r}")
         if timeout <= 0:
             raise ValueError("Python execution timeout must be greater than zero")
-        if max_output_chars < 0:
-            raise ValueError("max_output_chars must be non-negative")
 
         self.safety_mode = safety_mode
         self._timeout = timeout
-        self._max_output_chars = max_output_chars
 
     def compile(self, code: str) -> Callable:
         """Compile user code and extract the run() function.
@@ -200,12 +199,6 @@ class CodeRunner:
                        or compilation fails (syntax error).
         """
         return _compile_run_function(code, _RESTRICTED_BUILTINS)
-
-    def _truncate_result(self, value: Any) -> Any:
-        if isinstance(value, str) and len(value) > self._max_output_chars:
-            omitted = len(value) - self._max_output_chars
-            return value[: self._max_output_chars] + f"\n... [truncated {omitted} chars]"
-        return value
 
     @staticmethod
     def _stop_process(process: multiprocessing.Process, ready) -> None:
@@ -278,7 +271,7 @@ class CodeRunner:
                         kind, payload = "error", "Python worker exited without a result"
                     process.join(timeout=0.5)
                     if kind == "result":
-                        return {"result": self._truncate_result(payload)}
+                        return {"result": payload}
                     return {"error": str(payload)}
 
                 if not alive:
@@ -304,7 +297,7 @@ class CodeRunner:
             asyncio.to_thread(run_func, handler),
             timeout=self._timeout,
         )
-        return {"result": self._truncate_result(result)}
+        return {"result": result}
 
     async def execute(self, code: str, handler: dict) -> dict:
         """Compile code and execute run(handler) with timeout enforcement.

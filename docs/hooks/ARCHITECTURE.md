@@ -72,7 +72,7 @@ Direct `HookContext()` construction is deprecated (`flow_hooks.py`).
 
 ## Runtime Flow
 
-1. `agt_flow.py` (`execute_graph()`) or `agt_flow.py` (`execute_graph_loop()`) → merges `RuntimeConfig` + `AgentFlowModel.hooks` → creates `HookRegistry` (`agt_flow.py`).
+1. `agt_flow.py` (`execute_graph()`) → merges `RuntimeConfig` + `AgentFlowModel.hooks` → creates `HookRegistry` (`agt_flow.py`).
 
 2. `reactive_executor.py` → `_wire_hooks_to_registry()` (auto-wires persistence/SSE hooks) → sets `hooks.execution_id` and `hooks.run_id` → `HookContextFactory.build_graph_context()` → `hooks.invoke("on_graph_start", ctx)`.
 
@@ -82,7 +82,7 @@ Direct `HookContext()` construction is deprecated (`flow_hooks.py`).
 
 5. On error/bypass: `reactive_executor.py` → `_propagate_error_bypass()` → `dispatcher.propagate_error_bypass()` → `HookContextFactory.build_bypass_context(reason="upstream_error")` → `hooks.invoke("on_node_bypass", ctx, reason="upstream_error")`.
 
-6. On cancellation, the reactive executor fires `on_graph_error` with the cancellation error before re-raising. The loop executor (`execute_graph_loop_reactive`) does not: a cancelled or crashed loop graph fires neither `on_graph_end` nor `on_graph_error`, so auto-wired persistence hooks do not see that run end.
+6. On cancellation, the reactive executor fires `on_graph_error` with the cancellation error before re-raising. Graphs with loops run in the same executor, so a cancelled loop graph fires it too.
 
 ## 3-Tier Dispatch Order
 

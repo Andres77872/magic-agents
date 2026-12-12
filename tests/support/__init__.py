@@ -20,6 +20,8 @@ from tests.support.env import (
 from tests.support.hooks import AsyncRecordingHook, RecordingHook
 
 FIXTURE_GRAPHS = Path(__file__).resolve().parents[1] / "fixtures" / "graphs"
+# Graph JSON version 1 originals of the fixtures: the build() bridge's fixtures.
+V1_FIXTURE_GRAPHS = FIXTURE_GRAPHS / "v1"
 
 
 def fixture_graph_path(name: str) -> Path:
@@ -31,8 +33,16 @@ def fixture_graph_path(name: str) -> Path:
 
 
 def load_fixture_graph(name: str) -> dict[str, Any]:
-    """Load a tracked graph fixture as a fresh dict."""
+    """Load a tracked graph fixture (graph JSON version 2) as a fresh dict."""
     return json.loads(fixture_graph_path(name).read_text(encoding="utf-8"))
+
+
+def load_v1_fixture_graph(name: str) -> dict[str, Any]:
+    """Load the version 1 original of a tracked graph fixture (a bridge fixture) as a fresh dict."""
+    path = V1_FIXTURE_GRAPHS / name
+    if not path.is_file():
+        raise FileNotFoundError(f"tracked version 1 graph fixture missing: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def debug_errors(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -53,6 +63,7 @@ async def collect_all_from_generator(async_gen: AsyncIterable[Any]) -> list[Any]
 __all__ = [
     "AsyncRecordingHook",
     "FIXTURE_GRAPHS",
+    "V1_FIXTURE_GRAPHS",
     "RecordingHook",
     "_is_placeholder_value",
     "_load_env_test",
@@ -62,5 +73,6 @@ __all__ = [
     "debug_errors",
     "fixture_graph_path",
     "load_fixture_graph",
+    "load_v1_fixture_graph",
     "skip_if_no_api_keys",
 ]

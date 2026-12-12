@@ -132,10 +132,9 @@ async def test_node_call_drives_a_real_observer_around_process():
         )
     ]
 
-    # The telemetry decorator brackets the node's routed value with content
-    # lifecycle chunks; the middle event is the node's actual output.
-    assert [event["type"] for event in yielded] == ["content", "end", "content"]
-    assert yielded[1] == {
+    # The node's routed value is all it yields; its timing reaches NODE_END.
+    assert [event["type"] for event in yielded] == ["end"]
+    assert yielded[0] == {
         "type": "end",
         "content": {"node": "_ExecutionNode", "content": "test output"},
     }

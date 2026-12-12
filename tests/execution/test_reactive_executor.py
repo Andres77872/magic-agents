@@ -225,8 +225,16 @@ class TestOutputQueueDraining:
     @pytest.mark.asyncio
     async def test_all_outputs_collected(self):
         """Verify all yielded items are collected, no items lost."""
-        node_a = _CollectingNode(node_id="a", output_value="A_result")
-        node_b = _CollectingNode(node_id="b", output_value="B_result")
+
+        class _StreamingNode(_CollectingNode):
+            async def process(self, chat_log):
+                for part in ("1", "2"):
+                    yield {"type": SYSTEM_EVENT_STREAMING,
+                           "content": self.prep(f"{self.node_id}-{part}")}
+                yield self.yield_static(self.output_value, content_type=self.output_handle)
+
+        node_a = _StreamingNode(node_id="a", output_value="A_result")
+        node_b = _StreamingNode(node_id="b", output_value="B_result")
         node_end = _CollectingNode(node_id="end", output_value="END", output_handle="h1")
 
         nodes = {"a": node_a, "b": node_b, "end": node_end}
@@ -238,20 +246,14 @@ class TestOutputQueueDraining:
         graph = _make_mock_graph(nodes, edges)
         results = await _collect_all(execute_graph_reactive(graph))
 
-        # The telemetry wrapper yields 'content' events with ChatCompletionModel.
-        # The executor puts these on the queue as SYSTEM_EVENT_STREAMING with
-        # content = ChatCompletionModel. We verify by checking node_id in extras.
+        # Every chunk the parallel nodes stream reaches the consumer, in order
+        # per node and tagged with its source.
         streaming = [r for r in results if isinstance(r, dict) and r.get("type") == SYSTEM_EVENT_STREAMING]
-        node_ids_seen = []
+        by_node = {}
         for item in streaming:
-            content = item.get("content")
-            if content and hasattr(content, "extras"):
-                meta = content.extras.get("meta", {})
-                node_ids_seen.append(meta.get("node_id"))
-
-        # Both a and b should have produced streaming output
-        assert "a" in node_ids_seen, f"Node 'a' not in streaming. Got nodes: {node_ids_seen}"
-        assert "b" in node_ids_seen, f"Node 'b' not in streaming. Got nodes: {node_ids_seen}"
+            by_node.setdefault(item["source_node"], []).append(item["content"])
+        assert by_node == {"a": ["a-1", "a-2"], "b": ["b-1", "b-2"]}
+        assert node_end.execute_count == 1
 
     @pytest.mark.asyncio
     async def test_none_sentinel_terminates(self):

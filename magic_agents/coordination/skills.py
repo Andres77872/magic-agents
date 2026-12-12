@@ -54,8 +54,9 @@ def _bundle(data):
 class PinnedSkills:
     """Bounded immutable catalog plus reconstructible invocation provenance."""
     def __init__(self, bundle, max_input_tokens):
-        cap = 32768 if max_input_tokens is None else max_input_tokens
-        if type(cap) is not int or cap < 0:
+        # The llm's declared input budget; None: none declared, none checked.
+        cap = max_input_tokens
+        if cap is not None and (type(cap) is not int or cap < 0):
             raise _invalid()
         encoded = _json(_manifest(bundle), max_bytes=256 * 1024)
         # Validate even trusted bundle data before retaining the immutable bytes.
@@ -96,7 +97,8 @@ class PinnedSkills:
                 'skillIds': [item['definition']['id'] for item in value['skills']]}
 
     def attach_guard(self, node):
-        cap = min(self.cap, node._max_input_tokens) if node._max_input_tokens is not None else self.cap
+        declared = [value for value in (self.cap, node._max_input_tokens) if value is not None]
+        cap = min(declared) if declared else None
         self.cap = cap  # narrowing is retained; a later wake cannot raise it again
         bundle = self.bundle
         guard = create_request_guard(cap, source_node_id=bundle.source_node_id,

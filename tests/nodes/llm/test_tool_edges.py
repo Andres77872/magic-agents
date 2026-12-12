@@ -30,8 +30,6 @@ def _make_mock_llm_node(node_id: str = "llm-1"):
             self._response = None
             self.generated = ""
             self.INPUT_TOOL_PREFIX = NodeLLM.DEFAULT_INPUT_TOOL_PREFIX
-        def mark_bypassed(self):
-            pass
         def _collect_tools(self):
             """Use the real _collect_tools logic."""
             return NodeLLM._collect_tools(self)
@@ -50,8 +48,6 @@ def _make_mock_fetch_node(node_id: str = "fetch-1", tool_mode: bool = True,
             self._tool_mode = tool_mode
             self._output_handle = output_handle
             self._outputs = {}
-        def mark_bypassed(self):
-            pass
         @property
         def outputs(self):
             if self._tool_mode:
@@ -181,8 +177,6 @@ class TestCustomFetchOutputHandle:
                 self.inputs = {}
                 self._response = None
                 self.generated = ""
-            def mark_bypassed(self):
-                pass
             @property
             def outputs(self):
                 callable_tool = FetchToolCallable(
@@ -245,8 +239,6 @@ class TestMultipleToolInputs:
                 self.inputs = {}
                 self._response = None
                 self.generated = ""
-            def mark_bypassed(self):
-                pass
             @property
             def outputs(self):
                 return {"handle_fetch_output": {"content": FetchToolCallable(
@@ -260,8 +252,6 @@ class TestMultipleToolInputs:
                 self.inputs = {}
                 self._response = None
                 self.generated = ""
-            def mark_bypassed(self):
-                pass
             @property
             def outputs(self):
                 return {"handle_fetch_output": {"content": FetchToolCallable(
@@ -314,8 +304,6 @@ class TestMultipleToolInputs:
                 self.inputs = {}
                 self._response = None
                 self.generated = ""
-            def mark_bypassed(self):
-                pass
             @property
             def outputs(self):
                 return {"handle_fetch_output": {"content": FetchToolCallable(
@@ -330,8 +318,6 @@ class TestMultipleToolInputs:
                 self._response = None
                 self.generated = ""
                 self.executor = PythonExecutor(safety_mode='subprocess')
-            def mark_bypassed(self):
-                pass
             @property
             def outputs(self):
                 return {"handle-tool-definition": {"content": self.executor}}

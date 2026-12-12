@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "agent_loop",
+    "title": "Agent loop",
+    "description": "Answer a message with a model that calls the connected tools until it has an answer, and return that answer."
+  },
+  "nodes": [
+    {"id": "message", "type": "user_input", "data": {
+      "input": "message", "port": "TEXT",
+      "description": "The task or question to answer. Empty text to continue a conversation that ends with tool results."}},
+    {"id": "system", "type": "user_input", "data": {
+      "input": "system", "port": "TEXT", "required": false,
+      "description": "Instructions for the agent (its system prompt). Optional."}},
+    {"id": "tools", "type": "user_input", "data": {
+      "input": "tools", "port": "TOOL", "default": [],
+      "description": "The tools the agent may call: connect every tool provider (fetch or inner in tool mode, mcp, python_exec, node_tool)."}},
+    {"id": "conversation", "type": "chat", "data": {}},
+    {"id": "model", "type": "client", "data": {"ref": "agent"}},
+    {"id": "agent", "type": "llm", "data": {"stream": true}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}},
+    {"id": "pending", "type": "end", "data": {"output": "tool_calls"}}
+  ],
+  "edges": [
+    {"id": "ask", "source": "message", "sourceHandle": "value", "target": "conversation", "targetHandle": "message"},
+    {"id": "converse", "source": "conversation", "sourceHandle": "chat", "target": "agent", "targetHandle": "chat"},
+    {"id": "instruct", "source": "system", "sourceHandle": "value", "target": "agent", "targetHandle": "system"},
+    {"id": "equip", "source": "tools", "sourceHandle": "value", "target": "agent", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "agent", "targetHandle": "client"},
+    {"id": "answer", "source": "agent", "sourceHandle": "content", "target": "reply", "targetHandle": "input"},
+    {"id": "hand-back", "source": "agent", "sourceHandle": "tool_calls", "target": "pending", "targetHandle": "input"}
+  ]
+}

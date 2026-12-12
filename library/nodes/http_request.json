@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "http_request",
+    "title": "HTTP request",
+    "description": "Send one HTTP request and return the response body (JSON decoded, any other content as text)."
+  },
+  "nodes": [
+    {"id": "url", "type": "user_input", "data": {
+      "input": "url", "port": "TEXT",
+      "description": "The request URL, sent as given."}},
+    {"id": "method", "type": "user_input", "data": {
+      "input": "method", "port": "TEXT", "default": "GET",
+      "description": "The HTTP method (GET, POST, PUT, PATCH, DELETE...)."}},
+    {"id": "headers", "type": "user_input", "data": {
+      "input": "headers", "port": "JSON", "default": {},
+      "description": "HTTP headers. Optional."}},
+    {"id": "body", "type": "user_input", "data": {
+      "input": "body", "port": "JSON", "required": false,
+      "description": "A JSON body. Optional: without it the request is sent with no body, whatever its method."}},
+    {"id": "send", "type": "fetch", "data": {}},
+    {"id": "response", "type": "end", "data": {"output": "response"}}
+  ],
+  "edges": [
+    {"id": "to", "source": "url", "sourceHandle": "value", "target": "send", "targetHandle": "url"},
+    {"id": "verb", "source": "method", "sourceHandle": "value", "target": "send", "targetHandle": "method"},
+    {"id": "with-headers", "source": "headers", "sourceHandle": "value", "target": "send", "targetHandle": "headers"},
+    {"id": "with-body", "source": "body", "sourceHandle": "value", "target": "send", "targetHandle": "json_data"},
+    {"id": "received", "source": "send", "sourceHandle": "response", "target": "response", "targetHandle": "input"}
+  ]
+}

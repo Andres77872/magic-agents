@@ -1,8 +1,8 @@
 """
 Unit tests for NodeLoop.process() standalone behavior.
 
-Note: During real loop execution, process() is bypassed — the executor
-(execute_graph_loop_reactive) handles iteration directly. These tests
+Note: During real loop execution, process() is bypassed — the reactive
+executor (execute_graph_reactive) handles iteration directly. These tests
 prove the node's standalone behavior, not the executor's loop logic.
 """
 import json

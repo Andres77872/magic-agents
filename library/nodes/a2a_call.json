@@ -1,0 +1,40 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "a2a_call",
+    "title": "A2A call",
+    "description": "Send one text message to an A2A agent (Agent2Agent protocol 1.0, JSON-RPC binding, method SendMessage) and return its JSON-RPC response."
+  },
+  "nodes": [
+    {"id": "url", "type": "user_input", "data": {
+      "input": "url", "port": "TEXT",
+      "description": "The agent's JSON-RPC endpoint URL, as its Agent Card lists it."}},
+    {"id": "message", "type": "user_input", "data": {
+      "input": "message", "port": "TEXT",
+      "description": "The text sent to the agent as the user message."}},
+    {"id": "context_id", "type": "user_input", "data": {
+      "input": "context_id", "port": "TEXT", "required": false,
+      "description": "The contextId of an earlier reply, to continue that conversation. Optional."}},
+    {"id": "task_id", "type": "user_input", "data": {
+      "input": "task_id", "port": "TEXT", "required": false,
+      "description": "The id of the task this message continues (for example one waiting for input). Optional."}},
+    {"id": "headers", "type": "user_input", "data": {
+      "input": "headers", "port": "JSON", "default": {"A2A-Version": "1.0"},
+      "description": "HTTP headers, sent as given; put an Authorization header here. Default: {\"A2A-Version\": \"1.0\"}."}},
+    {"id": "message_id", "type": "unique_id"},
+    {"id": "request", "type": "parser", "data": {
+      "text": "{\"jsonrpc\": \"2.0\", \"id\": {{ id | tojson }}, \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": {{ id | tojson }}, \"role\": \"ROLE_USER\", \"parts\": [{\"text\": {{ message | tojson }}}]{% if context_id %}, \"contextId\": {{ context_id | tojson }}{% endif %}{% if task_id %}, \"taskId\": {{ task_id | tojson }}{% endif %}}}}"}},
+    {"id": "send", "type": "fetch", "data": {"method": "POST"}},
+    {"id": "response", "type": "end", "data": {"output": "response"}}
+  ],
+  "edges": [
+    {"id": "new-id", "source": "message_id", "sourceHandle": "id", "target": "request", "targetHandle": "id"},
+    {"id": "text", "source": "message", "sourceHandle": "value", "target": "request", "targetHandle": "message"},
+    {"id": "context", "source": "context_id", "sourceHandle": "value", "target": "request", "targetHandle": "context_id"},
+    {"id": "task", "source": "task_id", "sourceHandle": "value", "target": "request", "targetHandle": "task_id"},
+    {"id": "to", "source": "url", "sourceHandle": "value", "target": "send", "targetHandle": "url"},
+    {"id": "with-headers", "source": "headers", "sourceHandle": "value", "target": "send", "targetHandle": "headers"},
+    {"id": "body", "source": "request", "sourceHandle": "text", "target": "send", "targetHandle": "json_data"},
+    {"id": "received", "source": "send", "sourceHandle": "response", "target": "response", "targetHandle": "input"}
+  ]
+}

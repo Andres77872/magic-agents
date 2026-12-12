@@ -18,7 +18,7 @@ Each node task:
 
 ## Why this is reactive
 
-There is no single imperative "walk the graph from master node" loop.
+There is no single imperative "walk the graph from a start node" loop.
 
 Instead:
 
@@ -27,7 +27,7 @@ Instead:
 - multiple independent branches can execute concurrently
 - output routing is handle-based, not node-type-based
 
-That is why the legacy `master` field is ignored by the runtime: nothing reads it, and a graph's entry points are simply the nodes with no incoming edges.
+A graph's entry points are simply the nodes with no incoming edges.
 
 ## Event types you will see
 
@@ -84,56 +84,65 @@ A node fails when it raises, times out waiting for its inputs, or emits `__bypas
 
 The cascade is edge-scoped. Each outgoing edge of the failed node is marked bypassed; a downstream node is bypassed (reason `upstream_error`, recursively) only when **all** its incoming edges are bypassed. A fan-in node keeps waiting for its other in-flight inputs and runs once with what arrived, so the outcome does not depend on which producer finishes first. A node that receives nothing is skipped.
 
-An edge whose source completed without emitting that handle (a silent handle) is neither delivered nor bypassed, so a node that waits on it times out after the graph `timeout`, even when another of its inputs failed. Before the edge-scoped cascade, a sibling's failure bypassed such a node at once; now only its failed input is bypassed and the silent one is still awaited.
+### Outputs a node completes without
+
+A node can complete without emitting some of its outputs (an llm that called no tool emits no `tool_calls`; a conditional emits only the route it took; a node with `policy.on_error: "route"` emits its outputs or its `error`). When the node completes, the edges of every output it did not emit are bypassed, as for a route not taken. A consumer of such an edge runs with what did arrive (a fan-in or join) or is skipped (`on_node_bypass`, reason `not_ready`) when nothing did; it never waits for the graph `timeout`. In a loop body the same holds per iteration.
+
+A node's `data.policy` can bound its run (`timeout`), repeat it after a retryable failure (`retry`), and turn a failure into a skip, a routed error or fallback outputs (`on_error`) so the run goes on. See [NODE_POLICY.md](NODE_POLICY.md).
 
 ### Result sink
 
-`execute_graph_reactive(..., result={})` (and `execute_graph_loop_reactive`) fill the dict when the run finishes: `has_errors` (any node ended in `ERROR`, or blocking validation aborted the run), `failed_nodes`, `summary` (`get_execution_summary()`) and `node_errors` (`{node_id: {error_type, error_code, retryable}}`; `retryable` is set only for typed failures, and a failed Inner Flow also has `cause_path`). Inner Flow step and tool mode use it to decide whether the sub-flow failed.
+`execute_graph_reactive(..., result={})` fills the dict when the run finishes: `has_errors` (any node ended in `ERROR`, or blocking validation aborted the run), `failed_nodes`, `summary` (`get_execution_summary()`) and `node_errors` (`{node_id: {error_type, error_code, retryable}}`; `retryable` is set only for typed failures, and a failed Inner Flow also has `cause_path`). Inner Flow step and tool mode use it to decide whether the sub-flow failed.
 
 ### Inner Flow failures
 
-An Inner Flow fails when a node of its sub-flow ends in `ERROR` (child node state, not the presence of diagnostic frames: a `JSONParseError` diagnostic recovered by a Hook leaves the sub-flow successful). The Inner node then emits `SUBGRAPH_END` with `status: "error"` and raises `OperationFailure("INNER_FLOW_FAILED")`, so it is an ordinary failed node: downstream is bypassed, `on_node_error` fires, and `onError` / `onFinish` lifecycle Hooks on it see the typed outcome and can recover it. The partial result is not delivered; it is in `error.details.partial_content`. This holds for a failure the sub-flow tolerates too (a Loop item that fails, a fan-in that renders with the other inputs): an `onError` Hook can adopt `partial_content` to keep the degraded Result. See [../nodes/inner.md](../nodes/inner.md).
+An Inner Flow fails when a node of its sub-flow ends in `ERROR` (child node state, not the presence of diagnostic frames: a `JSONParseError` diagnostic recovered by a Hook leaves the sub-flow successful). The Inner node then emits `SUBGRAPH_END` with `status: "error"` and raises `OperationFailure("INNER_FLOW_FAILED")` (or, when the step that failed first is an error end, the failure the sub-flow declared there: [CUSTOM_NODES.md](CUSTOM_NODES.md#failing-with-its-own-error)), so it is an ordinary failed node: downstream is bypassed, `on_node_error` fires, and `onError` / `onFinish` lifecycle Hooks on it see the typed outcome and can recover it. The partial result is not delivered; it is in `error.details.partial_content`. This holds for a failure the sub-flow tolerates too (a Loop item that fails, a fan-in that renders with the other inputs): an `onError` Hook can adopt `partial_content` to keep the degraded Result. See [../nodes/inner.md](../nodes/inner.md).
 
 ## Loop execution
 
-If any node is a `NodeLoop`, execution switches to `execute_graph_loop_reactive()`.
-
-That executor uses three phases:
+Loops run in `execute_graph_reactive()` like every other node; there is no separate loop executor. A graph may hold any number of loops, side by side or nested, and a loop may sit inside an Inner Flow or hold one in its body. Node-level details are in [../nodes/loop.md](../nodes/loop.md).
 
 ```mermaid
 flowchart LR
-  A[static phase] --> B[iteration phase]
-  B --> C[post-loop phase]
+  A[nodes before the loop] --> L[loop node task]
+  L -->|each item, in order| B[body node tasks]
+  B -->|feedback into loop| L
+  L -->|aggregated list on end| C[nodes after the loop]
 ```
 
-### Static phase
+### Bodies
 
-- runs nodes that must complete before the loop starts
-- excludes nodes that depend on `loop.handle_end`
-- can still execute conditionals if their inputs are available
+`magic_agents/util/loop_topology.py` computes each loop's body: every node reachable from its `item` output, stopping at its own `loop` input. Edges into `loop` are feedback edges: they never trigger the loop node, and their values go to the loop's slot for the current item. A node belongs to the innermost loop whose body holds it; that loop starts its task once per item. Bodies that overlap without one holding the other fail the build with `LOOP_BODY_OVERLAP`. Nodes outside every body start when the run starts, as in a graph without loops: nodes upstream of a loop run before it, nodes downstream of its `end` run after it, and unrelated branches run alongside.
 
-### Iteration phase
+### One item
 
-For each item in the list:
+When its list arrives, the loop node fails with a typed error if the list is not one (`LOOP_INPUT_NOT_A_LIST`, `LOOP_INPUT_MISSING`), is longer than its `max_iterations` (`LOOP_MAX_ITERATIONS_EXCEEDED`), or a setting that arrived on its `max_iterations` / `delay` input is of the wrong kind (`LOOP_SETTING_INVALID`), before any item runs. Otherwise, for each item (after waiting `delay` seconds before every item but the first):
 
-1. clear the previous iteration's values: every input that an iteration node receives from the loop item or from another iteration node is removed (inputs from pre-loop nodes are kept)
-2. emit `handle_item`
-3. run the iteration subgraph in topological order
-4. collect feedback sent back into `handle_loop`
-5. append that feedback into the aggregation array (`null` when nothing was fed back)
+1. clear the previous item's values: every input that a body node receives from the loop item or from another body node is removed (inputs from nodes before the loop are kept), and each body node's state, outputs and cached result are reset
+2. emit `loop_progress` and the `ITERATION_START` debug frame
+3. emit `handle_item`, start one task per body node (independent branches of one item run concurrently) and wait for all of them; a nested loop runs all its own items inside this step
+4. append what the feedback edge delivered to the aggregation array (`null` when nothing was fed back), then emit `ITERATION_END`
 
-Within an iteration a node runs with whatever arrived **for this item** and is skipped when none of its in-iteration edges (from the loop item or from another iteration node) delivered a value, because the producers failed, were bypassed or stayed silent in this iteration. Pre-loop inputs (a Client, a fixed Text, tool definitions) are the same for every item, so on their own they never make a node run: an `llm` whose message producer failed is skipped, not called without a message. A node with at least one in-iteration value runs without the missing ones (for example a step fed by the item and by a failed step).
+Within an iteration a node runs with whatever arrived **for this item** and is skipped when none of its in-iteration edges (from the loop item or from another body node) delivered a value, because the producers failed, were bypassed or stayed silent in this iteration. Pre-loop inputs (a Client, a fixed Text, tool definitions) are the same for every item, so on their own they never make a node run: an `llm` whose message producer failed is skipped, not called without a message. A node with at least one in-iteration value runs without the missing ones (for example a step fed by the item and by a failed step). Unlike a node outside a body, a node waiting on a body node that completed without emitting that handle does not wait for the graph `timeout`: that edge is bypassed when its producer completes.
 
-- A skipped node reports `on_node_bypass` with reason `upstream_error` (metadata `phase: "iteration"`, `iteration`, `upstream_error_node`) when a producer failed in this item, and `not_ready` when its producers were silent or bypassed. Failure-caused bypasses in the static and post-loop phases also report `upstream_error`, like the reactive executor.
+- A skipped node reports `on_node_bypass` with reason `upstream_error` (metadata `phase: "iteration"`, `iteration`, `upstream_error_node`) when a producer failed in this item, and `not_ready` when its producers were silent or bypassed. A node in a nested body also gets `iterations` (one index per enclosing loop, outermost first). Bypasses outside every body carry `phase: "static"` or `phase: "post_loop"`.
 - A node never runs with another item's value. The aggregated slot is `null` when the feedback node failed or was skipped; when the feedback node still ran with a partial input, the slot holds what it produced.
-- A node that fails in any iteration keeps the run's status failed (`on_graph_error`).
+- A node that fails in any iteration keeps the run's status failed (`on_graph_error`); the other items still run.
+- After the last item, each body node keeps the most severe state it reached in any item (`ERROR`, then `COMPLETED`, then `BYPASSED`), so the run summary and `result` sink count a failure in any item.
 
-`llm` nodes only re-run per iteration when `data.iterate: true`.
+### Until mode
 
-### Post-loop phase
+A loop with `data.until` repeats its body instead of walking a list: the first item is its `start` input, each later item is what the previous iteration fed back, and after each iteration its Jinja expression is evaluated on `value` (the fed-back value), `item` and `iteration`. The loop ends after the first iteration for which it holds. Each iteration runs the four steps above; `delay` is waited before every iteration after the first. The loop is always bounded: without `max_iterations` (in data or on its input) it is refused at build (`REQUIRED_INPUT`) or fails at run (`LOOP_UNBOUNDED`), and when the condition still does not hold after `max_iterations` iterations it fails with `LOOP_MAX_ITERATIONS_EXCEEDED`; an expression that raises fails it with `LOOP_UNTIL_FAILED`. Cancelling the run cancels the loop task, which ends a `delay` wait at once. See [../nodes/loop.md](../nodes/loop.md#until-mode).
 
-- the loop writes the aggregated array to `handle_end`
-- downstream post-loop nodes execute in topological order
+### After the loop
+
+The loop writes the aggregated array to `handle_end` and completes; nodes downstream of `end` receive it like any other output. A loop whose list is empty skips its body (reason `not_ready`, metadata `phase: "loop_no_iterations"`) and emits `[]`.
+
+A node downstream of a running loop waits for it however long the loop runs: when its input wait reaches the graph `timeout` while a loop it depends on is still running, the wait continues until that loop ends and then starts over. The loop's length is bounded by its list or its `max_iterations`, not by the downstream node's wait.
+
+### Coordination and durable recording
+
+Loops are allowed in coordinated graphs, but a coordination participant inside a loop body fails the build with `unsupported_coordination_topology` (a participant is admitted once per run). With core storage every loop run keeps its own cursor (one per loop, one per enclosing iteration for a nested loop), so a graph may hold any number of loops, sequential, parallel or nested. Each recorded node invocation carries its phase (`loop:static`, `loop:iteration:<i>[/<j>…]`, `loop:post`), and a resumed run continues the loop from the first item not completed (an until loop from the iteration after the last completed one, with the item it had fed back).
 
 ## Timeout behavior
 

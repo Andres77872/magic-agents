@@ -1,169 +1,192 @@
 {
+  "schema_version": 2,
   "nodes": [
     {
       "id": "input",
       "type": "user_input",
-      "position": {
-        "x": 70,
-        "y": 0
-      },
-      "data": {}
+      "data": {},
+      "ui": {
+        "position": {
+          "x": 70,
+          "y": 0
+        }
+      }
     },
     {
       "id": "tavily",
       "type": "fetch",
-      "position": {
-        "x": 0,
-        "y": 340
-      },
       "data": {
         "tool_mode": true,
         "tool_name": "search_web",
         "tool_description": "Search the web for a query. Returns source links and excerpts. Supports automatic provider fallback.",
         "method": "POST",
-        "url": "https://api.tavily.com/search",
         "headers": {
           "Authorization": "Bearer {{env.TAVILY_API_KEY}}",
           "Content-Type": "application/json"
         },
+        "url": "https://api.tavily.com/search",
         "json_data": {
           "query": "{{query}}",
           "max_results": 5
+        }
+      },
+      "ui": {
+        "position": {
+          "x": 0,
+          "y": 340
         }
       }
     },
     {
       "id": "exa",
       "type": "fetch",
-      "position": {
-        "x": 560,
-        "y": 1270
-      },
       "data": {
         "tool_mode": true,
         "tool_name": "search_exa",
         "tool_description": "Search the web with Exa for a query. Returns source links and search results.",
         "method": "POST",
-        "url": "https://api.exa.ai/search",
         "headers": {
           "x-api-key": "{{env.EXA_API_KEY}}",
           "Content-Type": "application/json"
         },
+        "url": "https://api.exa.ai/search",
         "json_data": {
           "query": "{{query}}",
           "numResults": 5
+        }
+      },
+      "ui": {
+        "position": {
+          "x": 560,
+          "y": 1270
         }
       }
     },
     {
       "id": "serper",
       "type": "fetch",
-      "position": {
-        "x": 560,
-        "y": 1890
-      },
       "data": {
         "tool_mode": true,
         "tool_name": "search_serper",
         "tool_description": "Search Google through Serper for a query. Returns organic results with titles, links and snippets.",
         "method": "POST",
-        "url": "https://google.serper.dev/search",
         "headers": {
           "X-API-KEY": "{{env.SERPER_API_KEY}}",
           "Content-Type": "application/json"
         },
+        "url": "https://google.serper.dev/search",
         "json_data": {
           "q": "{{query}}",
           "num": 5
+        }
+      },
+      "ui": {
+        "position": {
+          "x": 560,
+          "y": 1890
         }
       }
     },
     {
       "id": "recover-tavily",
       "type": "hook",
-      "position": {
-        "x": 0,
-        "y": 1540
-      },
       "data": {
         "lifecycle_event": "onError",
         "failure_policy": "preserve",
         "function_template": "async def recover(context, chat_log):\n    error = context.outcome.get(\"error\", {})\n    if error.get(\"code\") == \"HTTP_ERROR\":\n        return {\"action\": \"redirect\", \"connection\": \"recover-tavily.handle-child-call->exa.handle_fetch_input\", \"content\": context.request[\"content\"]}\n    return None\n"
+      },
+      "ui": {
+        "position": {
+          "x": 0,
+          "y": 1540
+        }
       }
     },
     {
       "id": "recover-exa",
       "type": "hook",
-      "position": {
-        "x": 0,
-        "y": 2270
-      },
       "data": {
         "lifecycle_event": "onError",
         "target_node_id": "exa",
         "failure_policy": "preserve",
         "function_template": "async def recover(context, chat_log):\n    error = context.outcome.get(\"error\", {})\n    if error.get(\"code\") == \"HTTP_ERROR\":\n        return {\"action\": \"redirect\", \"connection\": \"recover-exa.handle-child-call->serper.handle_fetch_input\", \"content\": context.request[\"content\"]}\n    return None\n"
+      },
+      "ui": {
+        "position": {
+          "x": 0,
+          "y": 2270
+        }
       }
     },
     {
       "id": "client",
       "type": "client",
-      "position": {
-        "x": 0,
-        "y": 960
-      },
       "data": {
-        "engine": "openai",
-        "model": "gpt-6.1-sol",
         "endpoint": "responses",
+        "engine": "openai",
         "api_info": {
           "api_key": "{{env.OPENAI_API_KEY}}"
+        },
+        "model": "gpt-6.1-sol"
+      },
+      "ui": {
+        "position": {
+          "x": 0,
+          "y": 960
         }
       }
     },
     {
       "id": "llm",
       "type": "llm",
-      "position": {
-        "x": 560,
-        "y": 490
-      },
       "data": {
         "stream": true,
-        "truncation_strategy": "tail"
+        "truncation_strategy": "tail",
+        "tool_manifest": true,
+        "agent_config": {
+          "builtin_todo_tools": true
+        }
+      },
+      "ui": {
+        "position": {
+          "x": 560,
+          "y": 490
+        }
       }
     },
     {
       "id": "end",
       "type": "end",
-      "position": {
-        "x": 1120,
-        "y": 1380
-      },
-      "data": {}
+      "data": {},
+      "ui": {
+        "position": {
+          "x": 1120,
+          "y": 1380
+        }
+      }
     }
   ],
   "edges": [
     {
       "id": "input.handle_user_message->llm.handle_user_message",
       "source": "input",
-      "sourceHandle": "handle_user_message",
+      "sourceHandle": "message",
       "target": "llm",
-      "targetHandle": "handle_user_message"
+      "targetHandle": "message"
     },
     {
       "id": "client.handle-client-provider->llm.handle-client-provider",
       "source": "client",
-      "sourceHandle": "handle-client-provider",
+      "sourceHandle": "client",
       "target": "llm",
-      "targetHandle": "handle-client-provider"
+      "targetHandle": "client"
     },
     {
       "id": "tavily.handle_fetch_output->llm.handle-tool-definition-0",
       "source": "tavily",
-      "sourceHandle": "handle_fetch_output",
+      "sourceHandle": "tool",
       "target": "llm",
-      "targetHandle": "handle-tool-definition-0",
+      "targetHandle": "tools",
       "hooks": {
         "hook_node_id": "recover-tavily",
         "enabled": true
@@ -172,23 +195,30 @@
     {
       "id": "recover-tavily.handle-child-call->exa.handle_fetch_input",
       "source": "recover-tavily",
-      "sourceHandle": "handle-child-call",
+      "sourceHandle": "child_call",
       "target": "exa",
-      "targetHandle": "handle_fetch_input"
+      "targetHandle": "input"
     },
     {
       "id": "recover-exa.handle-child-call->serper.handle_fetch_input",
       "source": "recover-exa",
-      "sourceHandle": "handle-child-call",
+      "sourceHandle": "child_call",
       "target": "serper",
-      "targetHandle": "handle_fetch_input"
+      "targetHandle": "input"
     },
     {
       "id": "llm.handle_generated_content->end.handle_flow_input",
       "source": "llm",
-      "sourceHandle": "handle_generated_content",
+      "sourceHandle": "content",
       "target": "end",
-      "targetHandle": "handle_flow_input"
+      "targetHandle": "input"
+    },
+    {
+      "id": "history-llm",
+      "source": "input",
+      "sourceHandle": "history",
+      "target": "llm",
+      "targetHandle": "chat"
     }
   ]
 }

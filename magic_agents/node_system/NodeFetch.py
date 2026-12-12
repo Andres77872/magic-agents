@@ -12,14 +12,19 @@ from magic_agents.node_system.fetch_request import (
     FetchRequest,
     FetchSecrets,
     TemplateError as FetchTemplateError,
+    binary_request_body,
+    binary_type,
+    binary_value,
     check_header_values,
     check_method,
     network_message,
     parse_json_input,
     parse_mapping,
     send_step_request,
+    text_or_bytes,
 )
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
+from magic_agents.registry import NodeDefinition, NodeMode, Port, PortType as T, field_truthy, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +216,8 @@ class FetchToolCallable:
         data: Optional[Any] = None,
         json_data: Optional[Any] = None,
         params: Optional[Any] = None,
+        binary: Optional[Any] = None,
+        files: Optional[Any] = None,
         tool_name: str = "fetch",
         tool_description: Optional[str] = None,
         tool_parameters: Optional[dict] = None,
@@ -223,6 +230,8 @@ class FetchToolCallable:
         self._data = data
         self._json_data = json_data
         self._params = params
+        self._binary = binary
+        self._files = files
         self._tool_name = tool_name
         self._tool_description = tool_description or self._build_description()
         self._tool_parameters = tool_parameters  # Explicit schema params (optional)
@@ -352,13 +361,17 @@ class FetchToolCallable:
         url = overrides.get('url', self._url)
         if 'url' in overrides or 'url' not in literal:
             url = renderer.text(url, 'url')
+        else:
+            url = renderer.literal(url, 'url')
         method = self._method
         if 'method' in overrides:
             method = str(renderer.text(overrides['method'], 'method')).upper().strip()
         check_method(method)
 
         headers = _json_parse_mapping(self._headers, "headers", self._tool_name)
-        if 'headers' not in literal:
+        if 'headers' in literal:
+            headers = renderer.literal(headers, 'headers')
+        else:
             headers = {key: renderer.text(value, 'headers') for key, value in headers.items()}
         if 'headers' in overrides:
             override = _json_parse_mapping(overrides['headers'], "headers", self._tool_name)
@@ -372,13 +385,15 @@ class FetchToolCallable:
         data = overrides.get('data', self._data)
         if data is not None and ('data' in overrides or 'data' not in literal):
             data = renderer.body(data, 'data')
+        elif data is not None:
+            data = renderer.literal(data, 'data')
 
         json_data = overrides.get('json_data', self._json_data)
         if json_data is not None:
             if 'json_data' in overrides or 'json_data' not in literal:
                 json_data = renderer.body(json_data, 'json_data')
             else:
-                json_data = parse_json_input(json_data, 'json_data')
+                json_data = renderer.literal(parse_json_input(json_data, 'json_data'), 'json_data')
 
         # Unknown entries are extra JSON body fields, rendered as body leaves.
         known_keys = {'url', 'method', 'headers', 'data', 'json_data', 'params'}
@@ -390,8 +405,10 @@ class FetchToolCallable:
             if isinstance(json_data, dict):
                 json_data = {**json_data, **extras}
 
+        body = binary_request_body(renderer, self._binary, self._files, literal=literal,
+                                   json_body=json_data, data_body=data)
         return FetchRequest(method, url, headers, params=params, json_body=json_data,
-                            data_body=data, secrets=secrets)
+                            secrets=secrets, **{'data_body': data, **body})
 
     async def __call__(self, **kwargs: str) -> str:
         """Execute HTTP fetch with provided parameters as template context.
@@ -416,8 +433,6 @@ class FetchToolCallable:
         try:
             request = self._build_request(kwargs, secrets)
             safe = request.safe_url
-            if not request.has_body and request.method != 'GET':
-                return json.dumps({"error": f"No body provided for {request.method} request"})
 
             scope = getattr(self, '_dispatch_scope', None)
             if scope is not None:
@@ -452,7 +467,14 @@ class FetchToolCallable:
                             f"HTTP {response.status}: {reason}"
                             f"\n\nResponse body:\n{body_text}"
                         )
-                    body = await response.text()
+                    declared = binary_type(response.headers.get("Content-Type"))
+                    if declared is not None:
+                        # Bytes stay bytes: the binary value, never decoded as text.
+                        value = binary_value(await response.read(), declared)
+                        return value if strict else json.dumps(value)
+                    body = await text_or_bytes(response)
+                    if isinstance(body, dict):
+                        return body if strict else json.dumps(body)
                     # Try to parse as JSON for cleaner output
                     try:
                         parsed = json.loads(body)
@@ -520,6 +542,8 @@ class NodeFetch(Node):
     DEFAULT_INPUT_DATA = 'handle-fetch-data'
     DEFAULT_INPUT_JSON_DATA = 'handle-fetch-json_data'
     DEFAULT_INPUT_HEADERS = 'handle-fetch-headers'
+    DEFAULT_INPUT_BINARY = 'handle-fetch-binary'
+    DEFAULT_INPUT_FILES = 'handle-fetch-files'
     DEFAULT_INPUT_TEMPLATE_CONTEXT = 'handle_fetch_input'
 
     def __init__(self,
@@ -542,6 +566,10 @@ class NodeFetch(Node):
         self.url = self._default_url
         self.data = self._default_data
         self.jsondata = self._default_jsondata
+        self._default_binary = data.binary
+        self._default_files = data.files
+        self.binary = self._default_binary
+        self.files = self._default_files
         # Allow JSON to override handle names
         handles = handles or {}
         self.INPUT_HANDLE_URL = handles.get('url', self.DEFAULT_INPUT_URL)
@@ -549,12 +577,17 @@ class NodeFetch(Node):
         self.INPUT_HANDLE_DATA = handles.get('data', self.DEFAULT_INPUT_DATA)
         self.INPUT_HANDLE_JSON_DATA = handles.get('json_data', self.DEFAULT_INPUT_JSON_DATA)
         self.INPUT_HANDLE_HEADERS = handles.get('headers', self.DEFAULT_INPUT_HEADERS)
+        self.INPUT_HANDLE_BINARY = handles.get('binary', self.DEFAULT_INPUT_BINARY)
+        self.INPUT_HANDLE_FILES = handles.get('files', self.DEFAULT_INPUT_FILES)
         # Backward-compatible template-context input used by existing browsing examples.
         # It does not override request fields; it is exposed to Jinja templates via self.inputs.
         self.INPUT_HANDLE_TEMPLATE_CONTEXT = handles.get('input', self.DEFAULT_INPUT_TEMPLATE_CONTEXT)
         self.OUTPUT_HANDLE = handles.get('output', handles.get('response', self.DEFAULT_OUTPUT_HANDLE))
         # Tool mode configuration
         self.tool_mode = getattr(data, 'tool_mode', False)
+        # data.approval: each call of this tool waits for a person's approval.
+        self._approval = getattr(data, 'approval', None)
+        self.can_interrupt = self._approval is not None
         self.tool_name = getattr(data, 'tool_name', None) or 'fetch'
         self.tool_description = getattr(data, 'tool_description', None)
         self.tool_parameters = getattr(data, 'tool_parameters', None)
@@ -564,16 +597,28 @@ class NodeFetch(Node):
         """Request fields whose value arrived on an input handle.
 
         These values are data: they are sent verbatim, never compiled as
-        templates and never env-resolved. Templates and ``{{env.NAME}}``
-        placeholders apply only to the node's own static fields.
+        templates. Templates and ``{{env.NAME}}`` placeholders apply only to
+        the node's own static fields; in these values only env references
+        (``EnvReference``, a named input's graph-authored default) resolve.
         """
         handles = {
             'url': self.INPUT_HANDLE_URL,
             'headers': self.INPUT_HANDLE_HEADERS,
             'data': self.INPUT_HANDLE_DATA,
             'json_data': self.INPUT_HANDLE_JSON_DATA,
+            'binary': self.INPUT_HANDLE_BINARY,
+            'files': self.INPUT_HANDLE_FILES,
         }
         return frozenset(field for field, handle in handles.items() if input_has_value(self.inputs, handle))
+
+    def _runtime_bytes(self) -> tuple[Any, Any]:
+        """``binary`` and ``files`` for this run: an input that delivered replaces the static field."""
+        binary, files = self._default_binary, self._default_files
+        if input_has_value(self.inputs, self.INPUT_HANDLE_BINARY):
+            binary = self.inputs[self.INPUT_HANDLE_BINARY]
+        if input_has_value(self.inputs, self.INPUT_HANDLE_FILES):
+            files = self.inputs[self.INPUT_HANDLE_FILES]
+        return binary, files
 
     def _resolve_runtime_request_config(self) -> tuple[str, str, Any, Any, Any]:
         url = self._default_url
@@ -605,6 +650,8 @@ class NodeFetch(Node):
             data=data,
             json_data=json_data,
             params=self.params,
+            binary=self.binary,
+            files=self.files,
             tool_name=self.tool_name,
             tool_description=getattr(self, 'tool_description', None),
             tool_parameters=getattr(self, 'tool_parameters', None),
@@ -626,29 +673,40 @@ class NodeFetch(Node):
         renderer = FetchRenderer(self.inputs, secrets, base_context={"method": self.method})
         literal = self._runtime_literal_fields()
 
-        url = self.url if 'url' in literal else renderer.text(self.url, 'url')
+        url = renderer.literal(self.url, 'url') if 'url' in literal else renderer.text(self.url, 'url')
         if not isinstance(url, str) or not url:
             raise FetchTemplateError("Fetch node has no URL", context={"field": "url", "method": self.method})
 
         headers = parse_mapping(self.headers, 'headers', {"method": self.method})
-        if 'headers' not in literal:
+        if 'headers' in literal:
+            headers = renderer.literal(headers, 'headers')
+        else:
             headers = {key: renderer.text(value, 'headers') for key, value in headers.items()}
         check_header_values(headers, {"method": self.method})
 
         json_data = data = params = None
         if self.jsondata is not None:
-            json_data = (parse_json_input(self.jsondata, 'json_data', {"method": self.method})
+            json_data = (renderer.literal(parse_json_input(self.jsondata, 'json_data', {"method": self.method}),
+                                          'json_data')
                          if 'json_data' in literal else renderer.body(self.jsondata, 'json_data'))
         elif self.data:
-            data = self.data if 'data' in literal else renderer.body(self.data, 'data')
+            data = renderer.literal(self.data, 'data') if 'data' in literal else renderer.body(self.data, 'data')
         if self.params is not None:
             params = renderer.body(self.params, 'params')
+        body = binary_request_body(renderer, self.binary, self.files, literal=literal,
+                                   json_body=json_data, data_body=data)
 
         return FetchRequest(self.method, url, headers, params=params, json_body=json_data,
-                            data_body=data, secrets=secrets)
+                            secrets=secrets, **{'data_body': data, **body})
+
+    def rebuilds_outputs_on_restore(self) -> bool:
+        """In tool mode its output is a tool built from config and inputs, without effects:
+        a continued run builds it again instead of reading it from the record."""
+        return bool(self.tool_mode)
 
     async def process(self, chat_log):
         self.url, self.method, self.headers, self.data, self.jsondata = self._resolve_runtime_request_config()
+        self.binary, self.files = self._runtime_bytes()
 
         # Tool mode: yield callable with explicit schema, do NOT execute fetch
         if self.tool_mode:
@@ -659,35 +717,26 @@ class NodeFetch(Node):
                 from magic_agents.coordination.dispatch import register_dispatch_callable
                 callable_tool._dispatch_scope = scope
                 register_dispatch_callable(callable_tool)
-            yield self.yield_static(callable_tool, content_type=self.OUTPUT_HANDLE)
+            from magic_agents.execution.interrupts import mark_approval
+            yield self.yield_static(mark_approval(callable_tool, self._approval), content_type=self.OUTPUT_HANDLE)
             return
 
-        # Step mode. A failure raises a typed FetchError (HTTPError,
-        # NetworkError, TemplateError, UnexpectedError): the node fails, its
-        # downstream is bypassed at once and onError Hooks can recover it.
-        # An explicit Hook call (child call or redirect) always sends its
-        # request, also with empty content into a static-URL Fetch.
-        run = (any(value is not None for value in self.inputs.values())
-               or getattr(self, '_explicit_invocation', False))
-        if not run:
-            if self.debug:
-                logger.debug("NodeFetch:%s no inputs set; skipping request", self.node_id)
-            yield self.yield_static({}, content_type=self.OUTPUT_HANDLE)
-            return
-
+        # Step mode. A step Fetch that runs sends its request, also with no
+        # input set (a source node, or inputs that delivered null). A failure
+        # raises a typed FetchError (HTTPError, NetworkError, TemplateError,
+        # UnexpectedError): the node fails, its downstream is bypassed at once
+        # and onError Hooks can recover it.
         try:
             request = self._build_step_request()
         except FetchTemplateError as error:
             logger.error("NodeFetch:%s %s", self.node_id, error)
             raise
 
-        if not request.has_body and request.method != 'GET':
-            yield self.yield_static({}, content_type=self.OUTPUT_HANDLE)
-            return
-
         logger.info("NodeFetch:%s %s %s", self.node_id, request.method, request.safe_url)
         if self.debug:
-            payload_type = 'json' if request.json_body is not None else ('data' if request.data_body is not None else 'none')
+            payload_type = ('binary' if request.binary_body is not None else 'multipart' if request.files is not None
+                            else 'json' if request.json_body is not None
+                            else 'data' if request.data_body is not None else 'none')
             logger.debug("NodeFetch:%s request payload type=%s headers_keys=%s",
                          self.node_id, payload_type, list(request.headers.keys()))
         try:
@@ -719,3 +768,53 @@ class NodeFetch(Node):
             state['json_data'] = self.jsondata
         
         return state
+
+
+_FETCH_RESPONSE_RENAME = ('output', 'response')
+
+register_node(NodeDefinition(
+    type='fetch',
+    title='HTTP request',
+    category='capabilities',
+    description=('Sends an HTTP request built from its config and inputs (step mode), or hands the '
+                 'request to an llm node as a tool (tool_mode).'),
+    node_class=NodeFetch,
+    config_model=FetchNodeModel,
+    inputs=(
+        Port(NodeFetch.DEFAULT_INPUT_URL, T.TEXT, 'URL for this run.', cardinality='one', rename=('url',),
+             name='url'),
+        Port(NodeFetch.DEFAULT_INPUT_METHOD, T.TEXT, 'HTTP method for this run.', cardinality='one',
+             rename=('method',), name='method'),
+        Port(NodeFetch.DEFAULT_INPUT_DATA, T.JSON, 'Form body for this run.', cardinality='one', rename=('data',),
+             name='data'),
+        Port(NodeFetch.DEFAULT_INPUT_JSON_DATA, T.JSON, 'JSON body for this run.', cardinality='one',
+             rename=('json_data',), name='json_data'),
+        # A context input: headers (an API key, for example) never make a request on their own.
+        Port(NodeFetch.DEFAULT_INPUT_HEADERS, T.JSON, 'Headers for this run.', cardinality='one',
+             rename=('headers',), name='headers', context=True),
+        Port(NodeFetch.DEFAULT_INPUT_BINARY, T.JSON,
+             'Raw body bytes for this run: a binary value {content_type, base64} or a data: URI.',
+             cardinality='one', rename=('binary',), name='binary'),
+        Port(NodeFetch.DEFAULT_INPUT_FILES, T.JSON,
+             'multipart/form-data file parts for this run: field name -> binary value or data: URI.',
+             cardinality='one', rename=('files',), name='files'),
+        Port(NodeFetch.DEFAULT_INPUT_TEMPLATE_CONTEXT, T.ANY, 'Value exposed to the request templates.',
+             cardinality='one', rename=('input',), name='input'),
+    ),
+    outputs=(
+        Port(NodeFetch.DEFAULT_OUTPUT_HANDLE, T.JSON,
+             'The response body: decoded JSON, text, or for any other type the binary value '
+             '{content_type, base64}.',
+             rename=_FETCH_RESPONSE_RENAME, name='response'),
+    ),
+    modes=(
+        NodeMode('tool', field_truthy('tool_mode'), 'tool_mode: the node emits a tool instead of sending.',
+                 outputs=(
+                     Port(NodeFetch.DEFAULT_OUTPUT_HANDLE, T.TOOL, 'The request as a tool.',
+                          rename=_FETCH_RESPONSE_RENAME, name='tool'),
+                     Port('handle-tool-definition', T.TOOL, 'Tool output name used by older graphs.',
+                          alias_of=NodeFetch.DEFAULT_OUTPUT_HANDLE, name='tool', v2=False),
+                 )),
+    ),
+    field_aliases={'endpoint': 'url', 'query': 'params', 'body': 'data', 'json_body': 'json_data'},
+))

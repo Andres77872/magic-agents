@@ -5,8 +5,7 @@ Tests cover:
 1. FetchToolCallable __name__ for tool_functions registration
 2. tool_parameters explicit schema support
 3. handle-tool-calls output handle
-4. Sync run_agent fallback via asyncio.to_thread
-5. _assign_tool_handles only rewrites fetch edges when tool_mode=true
+4. _assign_tool_handles only rewrites fetch edges when tool_mode=true
 """
 import pytest
 from unittest.mock import AsyncMock, MagicMock
@@ -68,6 +67,8 @@ class TestSchemaOnlyNodeToolEnvelope:
             "source": "schema_only",
             "node_id": "llm-1",
             "tool_calls": [tool_call],
+            # What the caller adds to its history before the tool result.
+            "messages": [{"role": "assistant", "content": None, "tool_calls": [tool_call]}],
         }
         assert any(
             event["type"] == "debug" and event["content"].get("event_type") == "TOOL_CALL"
@@ -113,6 +114,7 @@ class TestSchemaOnlyNodeToolEnvelope:
             "source": "schema_only",
             "node_id": "llm-1",
             "tool_calls": [tool_call],
+            "messages": [{"role": "assistant", "content": None, "tool_calls": [tool_call]}],
         }
 
     @pytest.mark.asyncio
@@ -175,6 +177,12 @@ class TestSchemaOnlyNodeToolEnvelope:
                     "function": {"name": "client_lookup", "arguments": "{\"query\":\"value\"}"},
                 }
             ],
+            # The assistant message carries the calls in OpenAI format (no stream index).
+            "messages": [{"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_fragmented",
+                "type": "function",
+                "function": {"name": "client_lookup", "arguments": "{\"query\":\"value\"}"},
+            }]}],
         }
 
 
@@ -302,8 +310,6 @@ class TestToolParametersSchema:
 
 class TestHandleToolCalls:
     """NodeLLM must emit handle-tool-calls output."""
-
-# ─── Gap 4: Sync fallback via asyncio.to_thread ─────────────────────────────
 
 # ─── Gap 5: _assign_tool_handles only for tool_mode fetch ───────────────────
 

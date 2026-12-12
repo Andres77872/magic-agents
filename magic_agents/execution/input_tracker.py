@@ -82,6 +82,15 @@ class NodeInputTracker:
         self.node_id = node_id
         # KEY CHANGE: Dict keyed by edge_id, not handle
         self._expected_inputs: Dict[str, InputInfo] = {}
+        # A loop body node runs once per item: only these edges (produced in
+        # the iteration) decide whether it runs; edges from before the loop
+        # (a Client, a fixed Text) never make it run on their own. None: any
+        # received edge does.
+        self.trigger_edges: Optional[frozenset] = None
+        # Edges into a context input (a port declared ``context``): they never
+        # make the node run on their own. When every other edge was bypassed the
+        # node is bypassed, whether or not these delivered.
+        self.context_edges: frozenset = frozenset()
         self._ready_event = asyncio.Event()
         self._lock = asyncio.Lock()
         
@@ -127,27 +136,78 @@ class NodeInputTracker:
     
     @property
     def is_ready(self) -> bool:
-        """Check if all expected inputs are accounted for (received or bypassed)."""
+        """Check if all expected inputs are accounted for (received or bypassed).
+
+        With trigger edges, a node whose trigger edges were all bypassed is
+        decided (it will not run) without waiting for its other edges.
+        """
         if not self._expected_inputs:
+            return True
+        if self._triggers_bypassed():
             return True
         return all(
             info.received or info.bypassed 
             for info in self._expected_inputs.values()
         )
+
+    def _triggers(self) -> set:
+        """The edges that decide whether the node runs: its trigger edges (all edges
+        when it has none) without the context edges, unless only context edges remain."""
+        edges = set(self.trigger_edges if self.trigger_edges is not None else self._expected_inputs)
+        edges &= set(self._expected_inputs)
+        return (edges - self.context_edges) or edges
+
+    def _triggers_bypassed(self) -> bool:
+        if self.trigger_edges is None and not self.context_edges:
+            return False
+        triggers = self._triggers()
+        return bool(triggers) and all(self._expected_inputs[edge_id].bypassed for edge_id in triggers)
+
+    def _trigger_received(self) -> bool:
+        return any(self._expected_inputs[edge_id].received for edge_id in self._triggers())
     
     @property
     def should_execute(self) -> bool:
-        """True if node should execute (at least one real input received)."""
+        """True if node should execute (at least one real input received; a trigger edge when it has them)."""
         if not self._expected_inputs:
             return True  # Source nodes always execute
-        return self.is_ready and len(self.received_edges) > 0
+        return self.is_ready and self._trigger_received()
     
     @property
     def is_bypassed(self) -> bool:
-        """True if ALL inputs were bypassed (no real data received)."""
+        """True if ALL inputs were bypassed (no real data received; on its trigger edges when it has them)."""
         if not self._expected_inputs:
             return False  # Source nodes are never bypassed
-        return self.is_ready and len(self.received_edges) == 0
+        return self.is_ready and not self._trigger_received()
+
+    def set_context_edges(self, edge_ids) -> None:
+        """These edges feed context inputs: they never make the node run on their own."""
+        self.context_edges = frozenset(edge_id for edge_id in edge_ids if edge_id in self._expected_inputs)
+        self._check_ready()
+
+    def set_trigger_edges(self, edge_ids) -> None:
+        """Only these edges decide whether the node runs (a loop body node's in-iteration edges)."""
+        ids = frozenset(edge_id for edge_id in edge_ids if edge_id in self._expected_inputs)
+        self.trigger_edges = ids or None
+
+    def exclude_edges(self, edge_ids) -> None:
+        """Stop waiting on these edges (a loop's feedback edges: the loop runs before they deliver)."""
+        for edge_id in edge_ids:
+            self._expected_inputs.pop(edge_id, None)
+        self._check_ready()
+
+    def reset_edges(self, edge_ids) -> None:
+        """Forget what these edges delivered (a loop iteration's edges, before the next item)."""
+        for edge_id in edge_ids:
+            info = self._expected_inputs.get(edge_id)
+            if info is not None:
+                info.content = None
+                info.received = False
+                info.bypassed = False
+        if self.is_ready:
+            self._ready_event.set()
+        else:
+            self._ready_event.clear()
     
     async def receive_input(
         self,

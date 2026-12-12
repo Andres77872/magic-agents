@@ -1,13 +1,12 @@
-import asyncio
 from contextlib import aclosing
+import copy
 import json
 import re
 import uuid
 import logging
 from typing import Any, Optional, TYPE_CHECKING
 
-from magic_agents.util.llm_usage import usage_detail_outputs
-from magic_agents.util.telemetry import magic_telemetry
+from magic_agents.util.llm_usage import merge_provider_extra, usage_detail_outputs
 from magic_llm import MagicLLM
 from magic_llm.model import ModelChat
 from magic_llm.model.ModelChatStream import ChatCompletionModel, ChoiceModel, DeltaModel
@@ -15,9 +14,11 @@ from magic_llm.model.ModelChatStream import ChatCompletionModel, ChoiceModel, De
 from magic_agents.models.factory.Nodes import LlmNodeModel
 from magic_agents.models.factory.Nodes.LlmNodeModel import normalize_reasoning_effort
 from magic_agents.node_system.Node import Node
-from magic_agents.node_system.utils import apply_windowing
+from magic_agents.node_system.NodeChat import systems_first
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
 from magic_agents.mcp.errors import ToolNameCollisionError
+from magic_agents.registry import (NodeDefinition, NodeMode, Port, PortFamily, PortType as T, all_of,
+                                   any_of, field_equals, register_node)
 
 if TYPE_CHECKING:
     from magic_llm.agent import TaskManifest, SubagentBundle
@@ -25,12 +26,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: The llm has nothing to answer: no message and a conversation that does not end
+#: with a user message or tool results.
+LLM_INPUT_MISSING = 'LLM_INPUT_MISSING'
+#: The chat input carries something that is not a conversation.
+LLM_CHAT_INVALID = 'LLM_CHAT_INVALID'
+#: json_output is on and the reply has no JSON, or its JSON does not parse.
+LLM_JSON_OUTPUT_INVALID = 'LLM_JSON_OUTPUT_INVALID'
+#: The system message ``structured_output.on_unsupported: "json_output"`` adds
+#: when the provider path has no structured-output mechanism (unless
+#: ``structured_output.instruction`` replaces it); the schema follows on the next line.
+STRUCTURED_OUTPUT_JSON_INSTRUCTION = ('Reply with only a JSON value, and no other text, that is valid against '
+                                      'this JSON Schema:')
+
 
 class NodeLLM(Node):
     """
     LLM node - handle names are configurable via JSON data.handles.
     JSON is the source of truth for all handle names.
     """
+    # Connected tools whose calls wait for approval, by name (set by _collect_tools).
+    _tool_approvals: dict = {}
     # Default handle names - can be overridden by JSON data.handles
     DEFAULT_INPUT_CLIENT_PROVIDER = 'handle-client-provider'
     DEFAULT_INPUT_CHAT = 'handle-chat'
@@ -44,16 +60,18 @@ class NodeLLM(Node):
     DEFAULT_INPUT_STREAM = 'handle-llm-stream'
     DEFAULT_INPUT_ITERATE = 'handle-llm-iterate'
     DEFAULT_INPUT_JSON_OUTPUT = 'handle-llm-json_output'
+    DEFAULT_INPUT_SCHEMA = 'handle-llm-schema'
     # Output handles
     DEFAULT_OUTPUT_CONTENT = 'handle_streaming_content'
     DEFAULT_OUTPUT_GENERATED = 'handle_generated_content'
     DEFAULT_OUTPUT_TOOL_CALLS = 'handle-tool-calls'
+    DEFAULT_OUTPUT_STRUCTURED = 'handle_structured_output'
+    DEFAULT_OUTPUT_REASONING = 'handle_reasoning_content'
+    DEFAULT_OUTPUT_REASONING_STREAM = 'handle_streaming_reasoning'
     # Tool input handle prefix — dynamic collection from tool-prefixed handles
     DEFAULT_INPUT_TOOL_PREFIX = 'handle-tool-'
     # Engines known to NOT support tools via kwargs
     _UNSUPPORTED_ENGINES = {'cohere', 'cloudflare'}
-    # Default max_messages for no-CHAT fallback path (L2)
-    DEFAULT_MAX_MESSAGES = 30
 
     def __init__(self,
                  data: LlmNodeModel,
@@ -79,10 +97,17 @@ class NodeLLM(Node):
         self.INPUT_HANDLER_STREAM = handles.get('stream', self.DEFAULT_INPUT_STREAM)
         self.INPUT_HANDLER_ITERATE = handles.get('iterate', self.DEFAULT_INPUT_ITERATE)
         self.INPUT_HANDLER_JSON_OUTPUT = handles.get('json_output', handles.get('json_mode', self.DEFAULT_INPUT_JSON_OUTPUT))
+        self.INPUT_HANDLER_SCHEMA = handles.get('schema', self.DEFAULT_INPUT_SCHEMA)
         # Output handles
         self.OUTPUT_HANDLE_CONTENT = handles.get('output_content', handles.get('streaming', self.DEFAULT_OUTPUT_CONTENT))
         self.OUTPUT_HANDLE_GENERATED = handles.get('output_generated', handles.get('generated', self.DEFAULT_OUTPUT_GENERATED))
         self.OUTPUT_HANDLE_TOOL_CALLS = handles.get('output_tool_calls', self.DEFAULT_OUTPUT_TOOL_CALLS)
+        self.OUTPUT_HANDLE_STRUCTURED = handles.get('output_structured', self.DEFAULT_OUTPUT_STRUCTURED)
+        self.OUTPUT_HANDLE_REASONING = handles.get('output_reasoning', self.DEFAULT_OUTPUT_REASONING)
+        # Routed by the executor to the run's 'reasoning' events, as the
+        # content handle is to its 'content' events.
+        self.OUTPUT_HANDLE_REASONING_STREAM = handles.get('output_reasoning_stream',
+                                                          self.DEFAULT_OUTPUT_REASONING_STREAM)
         # Tool input handle prefix (configurable via JSON data.handles.tool_prefix)
         self.INPUT_TOOL_PREFIX = handles.get('tool_prefix', self.DEFAULT_INPUT_TOOL_PREFIX)
         self._default_iterate = getattr(data, 'iterate', False)
@@ -92,13 +117,16 @@ class NodeLLM(Node):
         self._default_top_p = data.top_p
         self._default_max_tokens = data.max_tokens
         self._default_reasoning_effort = data.reasoning_effort
+        self._default_reasoning_budget = data.reasoning_budget_tokens
+        self._structured_output = data.structured_output
         self._base_extra_data = dict(data.extra_data or {})
         self._agent_config = data.agent_config
+        self._tool_manifest = data.tool_manifest
         self.messaging = data.messaging.model_copy(deep=True) if data.messaging else None
-        # Backend-injected history_messages for no-CHAT graph path
-        # (playground inline graphs without CHAT nodes)
+        # History written on this node (data.history_messages), used when no chat
+        # is wired; build() gives the run's history only to chat nodes.
         self._history_messages = data.history_messages or []
-        # STM windowing fields (no-CHAT fallback path)
+        # The budget of that history (no-chat path)
         self._max_messages = data.max_messages
         self._max_input_tokens = data.max_input_tokens
         self._truncation_strategy = data.truncation_strategy
@@ -113,13 +141,21 @@ class NodeLLM(Node):
         self._skills_bundle = None
         self._skills_request_guard = None
         self._skills_relay = None
+        # Per invocation: the reasoning of each provider response and the
+        # provider records of the non-streamed responses.
+        self._reasoning_parts: list[str] = []
+        self._provider_extra: dict = {}
+        # Structured output of the current attempt (see process and _attempt).
+        self._last_structured_request: Optional[dict] = None
+        self._structured_fallback: Optional[dict] = None
+        self._structured_record: Optional[dict] = None
         if (not isinstance(self.INPUT_HANDLER_SKILLS, str) or not self.INPUT_HANDLER_SKILLS
                 or self.INPUT_HANDLER_SKILLS.startswith(self.INPUT_TOOL_PREFIX)
                 or self.INPUT_HANDLER_SKILLS in {self.INPUT_HANDLER_CHAT, self.INPUT_HANDLER_CLIENT_PROVIDER,
                     self.INPUT_HANDLER_USER_MESSAGE, self.INPUT_HANDLER_SYSTEM_CONTEXT,
                     self.INPUT_HANDLER_TEMPERATURE, self.INPUT_HANDLER_TOP_P, self.INPUT_HANDLER_MAX_TOKENS,
                     self.INPUT_HANDLER_REASONING_EFFORT, self.INPUT_HANDLER_STREAM, self.INPUT_HANDLER_ITERATE,
-                    self.INPUT_HANDLER_JSON_OUTPUT}):
+                    self.INPUT_HANDLER_JSON_OUTPUT, self.INPUT_HANDLER_SCHEMA}):
             raise ValueError('SKILLS_CONNECTION_INVALID: Skills input alias conflicts with another port')
 
     def _resolve_runtime_value(self, handle: str, default, value_type: str):
@@ -153,23 +189,30 @@ class NodeLLM(Node):
 
         # A connected input overrides the explicit node field, which overrides
         # legacy extra_data. Rebuild each invocation so loops cannot leak values.
+        # The explicit settings become magic-llm's ``reasoning_config``, which
+        # each engine maps to its own request knob (or refuses before any
+        # request). A legacy raw ``reasoning_effort`` stays a provider kwarg.
+        explicit_effort = (input_has_value(self.inputs, self.INPUT_HANDLER_REASONING_EFFORT)
+                           or self._default_reasoning_effort is not None)
         if input_has_value(self.inputs, self.INPUT_HANDLER_REASONING_EFFORT):
             effort = normalize_reasoning_effort(self.inputs[self.INPUT_HANDLER_REASONING_EFFORT])
-            if effort is None:
-                extra_data.pop('reasoning_effort', None)
-            else:
-                extra_data['reasoning_effort'] = effort
-        elif self._default_reasoning_effort is not None:
-            extra_data['reasoning_effort'] = self._default_reasoning_effort
+        else:
+            effort = self._default_reasoning_effort
+        if explicit_effort:
+            extra_data.pop('reasoning_effort', None)
         elif 'reasoning_effort' in extra_data:
-            effort = normalize_reasoning_effort(extra_data['reasoning_effort'])
-            if effort is None:
+            legacy = normalize_reasoning_effort(extra_data['reasoning_effort'])
+            if legacy is None:
                 extra_data.pop('reasoning_effort')
             else:
-                extra_data['reasoning_effort'] = effort
+                extra_data['reasoning_effort'] = legacy
+        config = {key: value for key, value in (('effort', effort), ('budget_tokens', self._default_reasoning_budget))
+                  if value is not None}
+        if config:
+            base = extra_data.get('reasoning_config')
+            extra_data['reasoning_config'] = {**(dict(base) if isinstance(base, dict) else {}), **config}
 
-        if (input_has_value(self.inputs, self.INPUT_HANDLER_REASONING_EFFORT)
-                or self._default_reasoning_effort is not None):
+        if explicit_effort:
             # The explicit graph setting also overrides a legacy nested effort.
             # Keep summary and other provider options, without mutating the graph.
             if isinstance(extra_data.get('reasoning'), dict):
@@ -182,16 +225,49 @@ class NodeLLM(Node):
 
         return extra_data
 
+    def _structured_request(self) -> Optional[dict]:
+        """The ``structured_output`` request option of this invocation, or None.
+
+        The schema input wins over ``structured_output.schema``; connecting it
+        alone turns structured output on with the default name and strictness.
+        Without either, a ``structured_output`` in extra_data is used as given.
+        """
+        from magic_llm import StructuredOutput
+        from magic_llm.exception.ChatException import RequestOptionsError
+        from magic_agents.models.factory.Nodes.LlmNodeModel import StructuredOutputConfig
+        schema = self.inputs.get(self.INPUT_HANDLER_SCHEMA) if input_has_value(self.inputs, self.INPUT_HANDLER_SCHEMA) else None
+        if isinstance(schema, str):
+            try:
+                schema = json.loads(schema)
+            except json.JSONDecodeError:
+                raise RequestOptionsError('The schema input must be a JSON Schema object, got text that is not JSON') from None
+        if schema is not None and not isinstance(schema, dict):
+            raise RequestOptionsError(f'The schema input must be a JSON Schema object, got {type(schema).__name__}')
+        config = self._structured_output
+        if config is None and schema is None:
+            legacy = self.extra_data.get('structured_output')
+            return StructuredOutput.coerce(legacy).to_dict() if legacy is not None else None
+        request = (config or StructuredOutputConfig()).request(schema)
+        if request['schema'] is None:
+            raise RequestOptionsError('structured_output needs a schema: set structured_output.schema '
+                                      'or connect the schema input')
+        return StructuredOutput.coerce(request).to_dict()
+
     def _agent_loop_options(self, chat: Optional[ModelChat] = None) -> dict:
         """Build execution objects from JSON without leaking limits to providers."""
         options = dict(self.extra_data)
+        # magic-llm offers its todowrite/todoread tools unless told otherwise;
+        # here they are an explicit agent_config option, off by default.
+        options['builtin_todo_tools'] = bool(self._agent_config is not None and self._agent_config.builtin_todo_tools)
         if chat is not None and chat.messages and chat.messages[-1].get('role') == 'tool':
             # Continue the existing assistant/tool exchange without moving the
             # earlier user turn after its result. The system prompt (including
             # manifest) is supplied separately by the caller.
+            # The conversation within its budgets (ModelChat.get_messages), as
+            # the loop's other inputs are (agent_loop_inputs).
             from copy import deepcopy
             initial_chat = ModelChat()
-            initial_chat.messages = deepcopy([m for m in chat.messages if m.get('role') != 'system'])
+            initial_chat.messages = deepcopy([m for m in chat.get_messages() if m.get('role') != 'system'])
             options['initial_chat'] = initial_chat
         if self._agent_config is not None:
             from magic_llm.agent.types import AgentBudget
@@ -255,6 +331,33 @@ class NodeLLM(Node):
             raise OperationFailure(error.code, error.message) from None
         return bool(self._skills_bundle.skills)
 
+    @staticmethod
+    def _choice_excludes_tool(choice: Any, name: str) -> Optional[str]:
+        """Why ``tool_choice`` keeps the model from calling tool ``name``, or None.
+
+        ``auto``, ``required``/``any`` (some tool, the model picks) and a choice
+        naming ``name`` leave it callable. On a model that rejects forced tool
+        use magic-llm sends ``auto`` instead and reports it in
+        ``request_adjustments``; that changes nothing here. ``none`` and a
+        choice naming another tool rule it out on every model.
+        """
+        if choice is None:
+            return None
+        kind = choice.get('type') if isinstance(choice, dict) else choice
+        if kind in ('auto', 'required', 'any'):
+            return None
+        if kind == 'none':
+            return "tool_choice 'none' allows no tool call"
+        if isinstance(choice, dict):
+            # OpenAI {"type": "function", "function": {"name"}}; Anthropic {"type": "tool", "name"}.
+            function = choice.get('function')
+            forced = function.get('name') if isinstance(function, dict) else choice.get('name')
+            if forced == name:
+                return None
+            if isinstance(forced, str) and forced:
+                return f"tool_choice forces the tool {forced!r}"
+        return f"tool_choice {choice!r} is not auto, required, any or a choice naming it"
+
     def _install_skills(self, client, chat, schemas, functions, subagent_bundle):
         from copy import deepcopy
         from magic_agents.skills import (SKILLS_TOOL_NAME, SKILLS_TOOL_SCHEMA, create_skills_loader, create_request_guard)
@@ -270,8 +373,10 @@ class NodeLLM(Node):
         if SKILLS_TOOL_NAME in names or SKILLS_TOOL_NAME in registered_names:
             raise OperationFailure('SKILLS_TOOL_CONFLICT', 'The skills_load tool name is reserved')
         choice = self.extra_data.get('tool_choice', getattr(client.llm, 'kwargs', {}).get('tool_choice'))
-        if choice not in (None, 'auto'):
-            raise OperationFailure('SKILLS_TOOL_CONFLICT', 'Skills discovery requires auto tool choice')
+        conflict = self._choice_excludes_tool(choice, SKILLS_TOOL_NAME)
+        if conflict:
+            raise OperationFailure('SKILLS_TOOL_CONFLICT',
+                                   f'Skills need the model to be able to call {SKILLS_TOOL_NAME}; {conflict}')
         engine = getattr(client.llm, 'engine', None) or getattr(client.llm, 'engine_name', None)
         if engine not in {'openai', 'google', 'anthropic'}:
             raise OperationFailure('SKILLS_PROVIDER_UNSUPPORTED', 'Selected provider has no supported Skills tool replay path')
@@ -290,16 +395,25 @@ class NodeLLM(Node):
         self._skills_request_guard = create_request_guard(self._max_input_tokens, source_node_id=bundle.source_node_id, source_node_ids=bundle.ordered_source_ids)
 
     def _drain_tool_call_events(self, relay):
-        """Persist already-started/completed calls, including a failed loop."""
+        """The loop's tool events not yet emitted, in the order they happened (a failed loop's too).
+
+        A turn's ``TOOL_CALL`` events, then what its tools reported while they
+        ran (``TOOL_USAGE``, ``HOOK_RESULT``), then its ``TOOL_RESULT`` events.
+        """
         for event in relay.get_collected_tool_data_for_yield():
-            yield {
-                'type': 'debug',
-                'content': {
-                    'event_type': 'TOOL_CALL' if event['type'] == 'tool_call' else 'TOOL_RESULT',
-                    'node_id': self.node_id,
-                    'data': event['data'],
-                },
+            if event['type'] == 'event':
+                yield event['event']
+                continue
+            content = {
+                'event_type': 'TOOL_CALL' if event['type'] == 'tool_call' else 'TOOL_RESULT',
+                'node_id': self.node_id,
+                'data': event['data'],
             }
+            if event.get('error_code'):
+                # The code of a failure a tool graph declared (an error end):
+                # next to the result entry, which keeps its own fields.
+                content['error_code'] = event['error_code']
+            yield {'type': 'debug', 'content': content}
 
     def _drain_tool_events(self, functions: dict):
         """Forward accounting from buffered tools without publishing child text."""
@@ -312,7 +426,10 @@ class NodeLLM(Node):
             if not callable(drain):
                 continue
             for event in drain() or []:
-                if isinstance(event, dict) and event.get('type') == 'hook_result':
+                if isinstance(event, dict) and event.get('type') == 'tool_failure':
+                    # The code of a tool call's declared failure; the relay puts it on its TOOL_RESULT.
+                    yield event
+                elif isinstance(event, dict) and event.get('type') == 'hook_result':
                     yield {'type': 'debug', 'content': {'event_type': 'HOOK_RESULT',
                            'node_id': self.node_id, 'data': event}}
                 elif isinstance(event, dict) and event.get('type') == 'tool_usage':
@@ -324,6 +441,31 @@ class NodeLLM(Node):
                             'data': event,
                         },
                     }
+
+    def _loop_relay(self, client, client_tool_names, tool_functions):
+        """The HookRelay of an agent-loop run: it keeps the tool events in the order they happen.
+
+        What the tools report while they run is taken when their results
+        arrive, so it lands between the calls and the results.
+        """
+        relay = self._create_hook_relay(client=client)
+        relay.client_tool_names = client_tool_names
+        relay.collect_tool_side_events = lambda: list(self._drain_tool_events(tool_functions))
+        return relay
+
+    def _drain_loop_events(self, relay, tool_functions):
+        """Every tool event of the loop not yet emitted: the relay's, in order, then any tool's leftovers."""
+        yield from self._drain_tool_call_events(relay)
+        for event in self._drain_tool_events(tool_functions):
+            if event.get('type') != 'tool_failure':
+                yield event
+
+    @staticmethod
+    def _loop_answer(relay) -> Optional[str]:
+        """The loop's answer: the final turn's text, or the last turn's when the run stopped at
+        calls the caller runs. None when no turn finished."""
+        response = relay.final_response if relay.final_response is not None else relay.last_response
+        return None if response is None else (getattr(response, 'content', None) or '')
 
     async def _collect_tools(self) -> tuple[list, dict, dict[str, str]]:
         """Collect all tool definitions from tool-prefixed input handles.
@@ -351,6 +493,8 @@ class NodeLLM(Node):
         tools_schemas = []
         tool_functions = {}
         mcp_instructions: dict[str, str] = {}
+        # Executed tools whose calls wait for approval (their node's data.approval), by name.
+        self._tool_approvals = {}
         seen: dict[str, tuple[Any, str]] = {}
         schema_only_names: set[str] = set()
         callable_names: set[str] = set()
@@ -416,6 +560,8 @@ class NodeLLM(Node):
                         tool_functions[name] = control.wrap_tool(function, self, source.split('[')[0], getattr(self, '_invocation_chat_log', None)) if control else function
                         callable_names.add(name)
                         tag(function, '_source_node_id', source)
+                        if getattr(value, '_tool_approval', None) is not None:
+                            self._tool_approvals[name] = value._tool_approval
                 return
             if callable(value) and not isinstance(value, dict):
                 name = getattr(value, '__name__', None)
@@ -425,6 +571,8 @@ class NodeLLM(Node):
                     tool_functions[name] = control.wrap_tool(value, self, source.split('[')[0], getattr(self, '_invocation_chat_log', None)) if control else value
                     callable_names.add(name)
                     tag(value, '_source_node_id', self.node_id)
+                    if getattr(value, '_tool_approval', None) is not None:
+                        self._tool_approvals[name] = value._tool_approval
                 return
             if isinstance(value, dict):
                 name = NodeLLM._extract_tool_name(value)
@@ -438,23 +586,22 @@ class NodeLLM(Node):
             if handle_name.startswith(self.INPUT_TOOL_PREFIX):
                 add(value, handle_name)
 
-        if schema_only_names and callable_names:
-            raise ValueError(
-                f"NodeLLM:{self.node_id} does not support mixed callable and schema-only tools in v1. "
-                "Move node_tool schemas to a separate LLM node or remove callable tools from this LLM."
-            )
-
+        # Schema-only and executed tools may share one llm: the executed ones
+        # run in the agent loop, a schema-only call ends the run with the
+        # pending calls on the tool-calls output (see _ClientCallStop).
         return tools_schemas, tool_functions, mcp_instructions
 
+    def _tools_connected(self) -> bool:
+        """Whether an edge delivered to the tools input (an empty list counts)."""
+        return any(handle.startswith(self.INPUT_TOOL_PREFIX) for handle in self.inputs)
+
+    def _schema_only_names(self, tools_schemas: list, tool_functions: dict) -> frozenset:
+        """Names of the connected tools the caller runs (definitions without an executor)."""
+        return frozenset(name for schema in tools_schemas if isinstance(schema, dict)
+                         and (name := self._extract_tool_name(schema)) and name not in tool_functions)
+
     def _has_schema_only_tools(self, tools_schemas: list, tool_functions: dict) -> bool:
-        callable_names = set(tool_functions.keys())
-        for schema in tools_schemas:
-            if not isinstance(schema, dict):
-                continue
-            name = self._extract_tool_name(schema)
-            if name and name not in callable_names:
-                return True
-        return False
+        return bool(self._schema_only_names(tools_schemas, tool_functions))
 
     @staticmethod
     def _extract_tool_name(schema: Any) -> str | None:
@@ -547,12 +694,21 @@ class NodeLLM(Node):
                 tool_calls.append(call)
         return tool_calls
 
-    def _schema_only_tool_call_envelope(self, tool_calls: list) -> dict:
+    def _schema_only_tool_call_envelope(self, tool_calls: list, messages: Optional[list] = None) -> dict:
+        """The calls the caller runs, as the tool-calls output carries them.
+
+        ``messages`` (OpenAI format) is what the caller adds to the history
+        before its ``role: tool`` results: every assistant turn of this run
+        and the results of the calls it executed. Empty when nothing is pending.
+        """
+        if messages is None:
+            messages = [_assistant_call_message(self.generated, tool_calls)] if tool_calls else []
         return {
             "execution": "client",
             "source": "schema_only",
             "node_id": self.node_id,
             "tool_calls": tool_calls,
+            "messages": messages,
         }
 
     def _emit_schema_only_tool_call_debug(self, envelope: dict) -> dict:
@@ -657,7 +813,8 @@ class NodeLLM(Node):
         or duplicate the provider API ``tools`` parameter — the ``tools_schemas``
         list continues to be passed as the provider API parameter.
 
-        Max 4096 characters with warning when truncated.
+        Sent only when the node declares ``tool_manifest: true``. The whole
+        manifest is sent: nothing is cut.
 
         Args:
             tools_schemas: List of OpenAI-compatible tool definition dicts.
@@ -666,7 +823,7 @@ class NodeLLM(Node):
             mcp_instructions: Optional dict mapping MCP server key -> instructions text.
 
         Returns:
-            Markdown manifest string, max 4096 chars (empty if no tools).
+            Markdown manifest string (empty if no tools).
         """
         lines = []
 
@@ -739,19 +896,7 @@ class NodeLLM(Node):
                 lines.append(instructions_text)
                 lines.append("")
 
-        manifest = "\n".join(lines).strip()
-
-        # Truncation at 4096 chars with warning
-        if len(manifest) > 4096:
-            logger.warning(
-                "NodeLLM:%s tool manifest truncated at 4096 characters (was %d chars). "
-                "Consider reducing tool descriptions or parameter definitions.",
-                self.node_id,
-                len(manifest)
-            )
-            manifest = manifest[:4096]
-
-        return manifest
+        return "\n".join(lines).strip()
 
     def _create_hook_relay(self, client: Any = None) -> Any:
         """Create a HookRelay for tool call/result collection.
@@ -817,9 +962,43 @@ class NodeLLM(Node):
     _usage_detail_outputs = staticmethod(usage_detail_outputs)
 
     async def process(self, chat_log):
+        """One invocation. With ``structured_output.on_unsupported: "json_output"``, a
+        provider path that has no structured-output mechanism (magic-llm refuses the
+        request before sending it, ``PROVIDER_FEATURE_UNSUPPORTED``) is asked once
+        more without it: the schema goes in a system message and the reply is
+        validated against it the same way."""
+        from contextlib import aclosing
+        from magic_llm.exception.ChatException import UnsupportedFeatureError
+        fallback = None
+        while True:
+            delivered = False
+            try:
+                # aclosing: closing this stream closes the attempt (and its provider stream) at once.
+                async with aclosing(self._attempt(chat_log, fallback)) as attempt:
+                    async for item in attempt:
+                        delivered = delivered or (isinstance(item, dict) and item.get('type') != 'debug')
+                        yield item
+                return
+            except UnsupportedFeatureError as error:
+                fallback = None if fallback is not None or delivered else self._json_fallback_for(error)
+                if fallback is None:
+                    raise
+
+    def _json_fallback_for(self, error) -> Optional[dict]:
+        """The plain JSON request that replaces a refused structured-output one, or None."""
+        config = self._structured_output
+        request = self._last_structured_request
+        if (config is None or config.on_unsupported != 'json_output' or request is None
+                or not str(getattr(error, 'feature', '')).startswith('structured_output')):
+            return None
+        return {'request': request, 'instruction': config.instruction or STRUCTURED_OUTPUT_JSON_INSTRUCTION,
+                'unsupported': {'provider': getattr(error, 'provider', None), 'feature': error.feature}}
+
+    async def _attempt(self, chat_log, json_fallback: Optional[dict] = None):
         # ``process`` may run repeatedly inside a loop. Generated content belongs
         # to one invocation and must never bleed into the next iteration.
         from copy import deepcopy
+        from magic_agents.hooks.invocation_control import OperationFailure
         from magic_agents.skills import strip_ephemeral_skills_history
         coordination = getattr(chat_log, "coordination", None)
         skills_active = await coordination.prepare_skills(self) if coordination is not None else self._prepare_skills()
@@ -829,13 +1008,23 @@ class NodeLLM(Node):
         self.iterate = self._resolve_runtime_value(self.INPUT_HANDLER_ITERATE, self._default_iterate, 'bool')
         self.json_output = self._resolve_runtime_value(self.INPUT_HANDLER_JSON_OUTPUT, self._default_json_output, 'bool')
         self.extra_data = self._build_runtime_extra_data()
+        self._reasoning_parts = []
+        self._streamed_reasoning = ''
+        self._provider_extra = {}
+        structured = self._structured_request()
+        self._last_structured_request = structured
+        # The structured request validated in plain JSON mode (no provider option).
+        self._structured_fallback = json_fallback['request'] if json_fallback is not None else None
+        # What the content event's extras record about structured output.
+        self._structured_record = None
+        if structured is not None and json_fallback is None:
+            self.extra_data['structured_output'] = structured
+            self._structured_record = {'path': 'native'}
+        elif json_fallback is not None:
+            self._structured_record = {'path': 'json_output', 'unsupported': json_fallback['unsupported']}
         params = self.inputs
         # Avoid logging full params to prevent leaking content; log keys only
         logger.debug("NodeLLM:%s inputs keys: %s", self.node_id, list(params.keys()))
-        tool_continuation = bool(history_messages and history_messages[-1].get('role') == 'tool')
-        no_inputs = False
-        if not params.get(self.INPUT_HANDLER_SYSTEM_CONTEXT) and not params.get(self.INPUT_HANDLER_USER_MESSAGE) and not tool_continuation:
-            no_inputs = True
 
         def extract_message(msg):
             """Extract string message from various input types."""
@@ -853,41 +1042,22 @@ class NodeLLM(Node):
             return str(msg) if msg is not None else ''
 
         def inject_history_message(chat_obj: ModelChat, msg: dict) -> None:
-            role = msg.get('role', 'user')
-            raw_content = msg.get('content', '')
-            content = extract_message(raw_content)
-
-            if role == 'user':
-                if (isinstance(raw_content, list) and raw_content
-                        and all(isinstance(part, dict) and 'type' in part for part in raw_content)):
-                    # Multimodal content parts (text/image_url): keep them, as the
-                    # Chat node does, instead of sending their JSON as text.
-                    chat_obj.messages.append({'role': 'user', 'content': deepcopy(raw_content)})
-                else:
-                    chat_obj.add_user_message(content)
-            elif role == 'assistant':
-                tool_calls = msg.get('tool_calls')
-                if isinstance(tool_calls, list) and tool_calls:
-                    chat_obj.add_tool_call_message(
-                        tool_calls=tool_calls,
-                        content=None if raw_content is None else content,
-                    )
-                else:
-                    chat_obj.add_assistant_message(content)
-            elif role == 'tool':
-                tool_call_id = msg.get('tool_call_id')
-                if isinstance(tool_call_id, str) and tool_call_id:
-                    chat_obj.add_tool_result(
-                        tool_call_id=tool_call_id,
-                        content=content,
-                        is_error=bool(msg.get('is_error', False)),
-                    )
-                    if msg.get('name') is not None:
-                        chat_obj.messages[-1]['name'] = msg.get('name')
-                else:
-                    chat_obj.add_message(role, content)
-            elif role == 'system':
-                chat_obj.add_system_message(content)
+            # A conversation message keeps every field it has (name, reasoning,
+            # a provider's native state...): the provider adapter decides what
+            # its wire takes, nothing is dropped here. Only content that is not
+            # message content (a conditional's value object, a number) becomes
+            # text; a tool result says whether it failed.
+            message = deepcopy(msg)
+            role = message.setdefault('role', 'user')
+            raw_content = message.get('content', '')
+            parts = (isinstance(raw_content, list) and raw_content
+                     and all(isinstance(part, dict) and 'type' in part for part in raw_content))
+            keeps_none = raw_content is None and role == 'assistant' and bool(message.get('tool_calls'))
+            if not (isinstance(raw_content, str) or parts or keeps_none):
+                message['content'] = extract_message(raw_content)
+            if role == 'tool' and isinstance(message.get('tool_call_id'), str) and message['tool_call_id']:
+                message['is_error'] = bool(message.get('is_error', False))
+            chat_obj.messages.append(message)
 
         client: MagicLLM = self.get_input(self.INPUT_HANDLER_CLIENT_PROVIDER, required=True)
         coordination = getattr(chat_log, "coordination", None)
@@ -896,64 +1066,80 @@ class NodeLLM(Node):
         if coordination is not None:
             coordination.validate_client(self, client)
             provider_options["provider_attempt_control"] = coordination.attempt_control(self.node_id)
-        if c := params.get(self.INPUT_HANDLER_CHAT):
+        conversation = params.get(self.INPUT_HANDLER_CHAT)
+        if conversation is not None and not isinstance(conversation, (list, tuple)):
+            if not isinstance(getattr(conversation, 'messages', None), list):
+                raise OperationFailure(
+                    LLM_CHAT_INVALID,
+                    f"llm node '{self.node_id}': its chat input takes a conversation (a chat node's output, "
+                    f"or a list of role/content messages such as the chat input's history), "
+                    f"got {type(conversation).__name__}")
             # The Chat node's ModelChat is shared by every consumer and reused
             # across loop iterations; prompts added here must stay local.
-            chat = deepcopy(c)
+            chat = deepcopy(conversation)
             chat.messages = strip_ephemeral_skills_history(chat.messages)
             if sys_prompt := self.get_input(self.INPUT_HANDLER_SYSTEM_CONTEXT):
                 chat.set_system(extract_message(sys_prompt))
             if user_prompt := self.get_input(self.INPUT_HANDLER_USER_MESSAGE):
                 chat.add_user_message(extract_message(user_prompt))
         else:
-            if no_inputs:
-                logger.debug("NodeLLM:%s no inputs provided; yielding empty content", self.node_id)
+            # The conversation as messages: the history written on the node, then
+            # the list on the chat input (the chat input's history, a MESSAGES
+            # graph input...). The node's own max_messages and max_input_tokens
+            # bound the request; there is no default window.
+            if conversation is not None:
+                if any(not isinstance(message, dict) for message in conversation):
+                    raise OperationFailure(
+                        LLM_CHAT_INVALID,
+                        f"llm node '{self.node_id}': every message of its chat input must be an object "
+                        f"with a role")
+                history_messages = history_messages + strip_ephemeral_skills_history(list(conversation))
+            sys_context = params.get(self.INPUT_HANDLER_SYSTEM_CONTEXT)
+            continuation = bool(history_messages) and history_messages[-1].get('role') == 'tool'
+            if not params.get(self.INPUT_HANDLER_USER_MESSAGE) and not sys_context and not continuation:
+                # No message and no system prompt (the route that feeds them was
+                # not taken, or they are empty), and no tool results to continue
+                # from: no request, and the content is empty.
+                logger.debug("NodeLLM:%s no message or system prompt; no request, empty content", self.node_id)
+                if self._tools_connected():
+                    yield self.yield_static([], content_type=self.OUTPUT_HANDLE_TOOL_CALLS)
                 yield self.yield_static('', content_type=self.OUTPUT_HANDLE_GENERATED)
                 return
-
-            sys_context = params.get(self.INPUT_HANDLER_SYSTEM_CONTEXT)
-            chat = ModelChat(extract_message(sys_context) if sys_context else None)
-            # BACKEND-AUTHORITATIVE: Inject history_messages when no CHAT node provides them
-            # This enables playground inline graphs (user_input -> llm without CHAT node)
-            # to include loaded DB history in the ModelChat construction.
+            # Both budgets are applied once, by ModelChat, when the request is sent;
+            # the message window counts the message input too.
+            chat = ModelChat(extract_message(sys_context) if sys_context else None,
+                             max_input_tokens=self._max_input_tokens,
+                             max_messages=self._max_messages if self._truncation_strategy != 'token_budget' else None)
             if history_messages:
-                # Apply STM windowing (no-CHAT fallback path) (M1)
-                # Default max_messages=30 when not configured (L2)
-                effective_max_messages = (
-                    self._max_messages if self._max_messages is not None
-                    else NodeLLM.DEFAULT_MAX_MESSAGES
-                )
-
-                if effective_max_messages is not None or self._max_input_tokens is not None:
-                    logger.debug(
-                        "NodeLLM:%s applying no-CHAT windowing: max_messages=%s, max_input_tokens=%s",
-                        self.node_id, effective_max_messages, self._max_input_tokens
-                    )
-                    history_messages = apply_windowing(
-                        messages=history_messages,
-                        max_messages=effective_max_messages,
-                        max_input_tokens=self._max_input_tokens,
-                        truncation_strategy=self._truncation_strategy or 'tail',
-                    )
-
-                logger.debug("NodeLLM:%s injecting %d history_messages (no-CHAT graph path)",
-                             self.node_id, len(history_messages))
+                logger.debug("NodeLLM:%s adding %d history messages", self.node_id, len(history_messages))
                 for msg in history_messages:
                     inject_history_message(chat, msg)
             if k := params.get(self.INPUT_HANDLER_USER_MESSAGE):
                 chat.add_user_message(extract_message(k))
-            elif not tool_continuation:
-                logger.error("NodeLLM:%s missing required input '%s'", self.node_id, self.INPUT_HANDLER_USER_MESSAGE)
-                yield self.yield_debug_error(
-                    error_type="InputError",
-                    error_message=f"NodeLLM requires input '{self.INPUT_HANDLER_USER_MESSAGE}' with a user message.",
-                    context={
-                        "available_inputs": list(params.keys()),
-                        "required_input": self.INPUT_HANDLER_USER_MESSAGE,
-                        "node_config": {"stream": self.stream, "json_output": self.json_output}
-                    }
-                )
-                return
+            turns = [message for message in chat.messages if message.get('role') != 'system']
+            if not turns or turns[-1].get('role') not in ('user', 'tool'):
+                # Nothing to answer: fail now, not after the consumers' input timeout.
+                raise OperationFailure(
+                    LLM_INPUT_MISSING,
+                    f"llm node '{self.node_id}' has nothing to answer: its message input is empty and its "
+                    f"conversation does not end with a user message or tool results. Connect the message, "
+                    f"or (to continue a conversation or a tool call) the chat input's history to its chat input.",
+                    details={'message_connected': self.INPUT_HANDLER_USER_MESSAGE in params,
+                             'chat_connected': self.INPUT_HANDLER_CHAT in params,
+                             'conversation_messages': len(turns)})
+
+        # The declared order of a request (NodeChat's): system messages first (this
+        # node's system input, then the conversation's in their order), then the
+        # conversation, then this node's message. A chat node's output already
+        # has it; a list on the chat input (or history written on the node) may not.
+        chat.messages = systems_first(chat.messages)
+
+        if json_fallback is not None:
+            # Plain JSON mode: the schema is stated in a system message after the graph's own.
+            leading = next((index for index, message in enumerate(chat.messages) if message.get('role') != 'system'),
+                           len(chat.messages))
+            chat.set_system(f"{json_fallback['instruction']}\n"
+                            f"{json.dumps(json_fallback['request']['schema'], ensure_ascii=False)}", index=leading)
 
         def agent_loop_inputs(chat_obj: ModelChat) -> tuple[Any, str | None, list[dict]]:
             """Translate the assembled ModelChat without dropping its history."""
@@ -989,7 +1175,8 @@ class NodeLLM(Node):
 
         # Collect tools from tool-prefixed input handles
         tools_schemas, tool_functions, mcp_instructions = await self._collect_tools()
-        schema_only_tools_present = self._has_schema_only_tools(tools_schemas, tool_functions)
+        client_tool_names = self._schema_only_names(tools_schemas, tool_functions)
+        schema_only_tools_present = bool(client_tool_names)
         
         # Load task subagents via magic-llm unified API (if feature enabled)
         # magic-llm handles discovery → registration → tool schema injection
@@ -999,8 +1186,8 @@ class NodeLLM(Node):
         if subagent_bundle.registered_count > 0:
             if schema_only_tools_present:
                 raise ValueError(
-                    f"NodeLLM:{self.node_id} does not support mixed callable and schema-only tools in v1. "
-                    "Move node_tool schemas to a separate LLM node or remove callable tools from this LLM."
+                    f"NodeLLM:{self.node_id} cannot combine task subagents with schema-only tools (run by the "
+                    "caller). Move the node_tool schemas to a separate llm node."
                 )
             # Collision check: subagent tool names against existing graph tool schemas
             existing_names = {s.get("function", {}).get("name") for s in tools_schemas if "function" in s}
@@ -1038,6 +1225,18 @@ class NodeLLM(Node):
                 options.pop("initial_chat", None)
             return options
 
+        if agent_loop_required and client_tool_names:
+            # Executed and schema-only tools on one llm: the loop runs the
+            # executed calls and stops at a turn that calls a schema-only tool.
+            native_executor = _stop_on_client_calls(native_executor, client, client_tool_names,
+                                                    bool(loop_options().get('deduplicate', False)))
+        if agent_loop_required and self._tool_approvals:
+            # Tools that declare approval: the loop stops before a turn that
+            # calls one without an answer (an approval interrupt per call).
+            native_executor = _gate_approvals(native_executor, client, self._tool_approvals, self.node_id,
+                                              bool(loop_options().get('deduplicate', False)))
+        pending_stop: Optional[ClientToolCallsPending] = None
+
         # Track tool calls for the handle-tool-calls output
         final_tool_calls: list = []
 
@@ -1050,8 +1249,8 @@ class NodeLLM(Node):
 
                 user_msg, sys_msg, extra_messages = agent_loop_inputs(chat)
 
-                # Inject tool manifest into system prompt when tools exist
-                if native_options.get("continuation") is None and (tools_schemas or (subagent_bundle and subagent_bundle.registered_count > 0)):
+                # The tool manifest, when the node declares it (tool_manifest).
+                if self._tool_manifest and native_options.get("continuation") is None and (tools_schemas or (subagent_bundle and subagent_bundle.registered_count > 0)):
                     manifest = self._build_tool_manifest(
                         tools_schemas=tools_schemas,
                         tool_functions=tool_functions,
@@ -1061,72 +1260,39 @@ class NodeLLM(Node):
                     if manifest:
                         sys_msg = manifest + "\n\n" + (sys_msg or "")
 
-                if not hasattr(client, 'run_agent_async'):
-                    # Fallback: wrap sync run_agent via asyncio.to_thread
-                    logger.warning(
-                        "NodeLLM:%s async agent loop not available in installed magic-llm version — "
-                        "falling back to sync run_agent() via asyncio.to_thread(). "
-                        "Hook events will NOT be delivered via this path. "
-                        "Upgrade magic-llm for native async hook support.",
-                        self.node_id
+                hook_relay = self._loop_relay(client, client_tool_names, tool_functions)
+                try:
+                    intention = await client.run_agent_async(
+                        user_input=user_msg,
+                        system_prompt=sys_msg,
+                        tools=tools_schemas,
+                        tool_functions=tool_functions,
+                        hooks=hook_relay,
+                        task_executor=native_executor,
+                        extra_messages=extra_messages or None,
+                        **loop_options()
                     )
-                    if not hasattr(client, 'run_agent'):
-                        raise RuntimeError(
-                            f"NodeLLM:{self.node_id} has callable tools but magic-llm does not "
-                            f"provide client.run_agent_async() or client.run_agent(). Upgrade magic-llm."
-                        )
-                    hook_relay = self._create_hook_relay(client=client)
-                    try:
-                        intention = await asyncio.to_thread(
-                            client.run_agent,
-                            user_input=user_msg,
-                            system_prompt=sys_msg,
-                            tools=tools_schemas,
-                            tool_functions=tool_functions,
-                            hooks=hook_relay,
-                            extra_messages=extra_messages or None,
-                            **loop_options()
-                        )
-                    except Exception:
-                        for event in self._drain_tool_call_events(hook_relay):
-                            yield event
-                        # Account for child work even when a later provider call
-                        # or the parent execution budget fails. Do not yield on
-                        # GeneratorExit/CancelledError during stream closure.
-                        for event in self._drain_tool_events(tool_functions):
-                            yield event
-                        raise
-                    finally:
-                        await hook_relay.flush_pending_hooks()
-                    for event in self._drain_tool_events(tool_functions):
+                except ClientToolCallsPending as stop:
+                    pending_stop = stop
+                    hook_relay.complete_pending_turn(stop.results)
+                    # The turn that called the caller's tools is the last one.
+                    intention = hook_relay.last_response
+                except Exception:
+                    # Account for started calls and child work even when a later
+                    # provider call or the parent execution budget fails. Do not
+                    # yield on GeneratorExit/CancelledError during stream closure.
+                    for event in self._drain_loop_events(hook_relay, tool_functions):
                         yield event
-                else:
-                    hook_relay = self._create_hook_relay(client=client)
-                    try:
-                        intention = await client.run_agent_async(
-                            user_input=user_msg,
-                            system_prompt=sys_msg,
-                            tools=tools_schemas,
-                            tool_functions=tool_functions,
-                            hooks=hook_relay,
-                            task_executor=native_executor,
-                            extra_messages=extra_messages or None,
-                            **loop_options()
-                        )
-                    except Exception:
-                        for event in self._drain_tool_call_events(hook_relay):
-                            yield event
-                        # Account for child work even when a later provider call
-                        # or the parent execution budget fails. Do not yield on
-                        # GeneratorExit/CancelledError during stream closure.
-                        for event in self._drain_tool_events(tool_functions):
-                            yield event
-                        raise
-                    finally:
-                        await hook_relay.flush_pending_hooks()
-                    for event in self._drain_tool_events(tool_functions):
-                        yield event
+                    raise
+                finally:
+                    await hook_relay.flush_pending_hooks()
+                # Not streamed, the loop's tool events (turn by turn, each turn's
+                # calls before their results) all come before the reply.
+                for event in self._drain_loop_events(hook_relay, tool_functions):
+                    yield event
                 self.generated = intention.content or ""
+                self._reasoning_parts = list(hook_relay.reasoning_parts)
+                self._provider_extra = hook_relay.provider_extra
                 # Use REAL collected tool calls, not intention.tool_calls (always empty for callable-tool path)
                 if hook_relay is not None and hook_relay.collected_tool_calls:
                     final_tool_calls = list(hook_relay.collected_tool_calls)
@@ -1134,18 +1300,6 @@ class NodeLLM(Node):
                     final_tool_calls = getattr(intention, 'tool_calls', []) or []
                 # P1-NEW: _emit_llm_generation removed for HookRelay path — data parity confirmed
                 # (on_llm_end from HookRelay carries model, tokens, provider_request_id)
-
-                # Emit tool_call/tool_result debug events for API persistence
-                if hook_relay is not None:
-                    for te in hook_relay.get_collected_tool_data_for_yield():
-                        yield {
-                            'type': 'debug',
-                            'content': {
-                                'event_type': 'TOOL_CALL' if te['type'] == 'tool_call' else 'TOOL_RESULT',
-                                'node_id': self.node_id,
-                                'data': te['data'],
-                            }
-                        }
 
             elif tools_schemas:
                 # Schema-only tools: single generate call (LLM can reference tools but no executor)
@@ -1173,6 +1327,7 @@ class NodeLLM(Node):
                 intention = await core_generate(client.llm.async_generate,
                     chat, tools=tools_schemas, **provider_options, **self.extra_data
                 )
+                self._record_response(intention)
 
                 # === HOOK: on_llm_end (schema-only tools non-streaming path, Phase 0 R0.1) ===
                 if _llm_ctx is not None:
@@ -1217,6 +1372,7 @@ class NodeLLM(Node):
                     await self._hooks.invoke("on_llm_start", _llm_ctx)
 
                 intention = await core_generate(client.llm.async_generate, chat, **provider_options, **self.extra_data)
+                self._record_response(intention)
 
                 # === HOOK: on_llm_end (non-tool non-streaming path, Phase 0 R0.4) ===
                 if _llm_ctx is not None:
@@ -1243,7 +1399,8 @@ class NodeLLM(Node):
                 # before removing _emit_llm_generation fallback (P1-NEW)
                 yield self._emit_llm_generation(intention)
 
-            yield self._native_content_frame(intention, client.llm.model)
+            for frame in self._native_frames(intention, client.llm.model):
+                yield frame
         else:
             logger.info("NodeLLM:%s streaming generation with model=%s", self.node_id, client.llm.model)
 
@@ -1253,8 +1410,8 @@ class NodeLLM(Node):
 
                 user_msg, sys_msg, extra_messages = agent_loop_inputs(chat)
 
-                # Inject tool manifest into system prompt when tools exist
-                if native_options.get("continuation") is None and (tools_schemas or (subagent_bundle and subagent_bundle.registered_count > 0)):
+                # The tool manifest, when the node declares it (tool_manifest).
+                if self._tool_manifest and native_options.get("continuation") is None and (tools_schemas or (subagent_bundle and subagent_bundle.registered_count > 0)):
                     manifest = self._build_tool_manifest(
                         tools_schemas=tools_schemas,
                         tool_functions=tool_functions,
@@ -1264,133 +1421,64 @@ class NodeLLM(Node):
                     if manifest:
                         sys_msg = manifest + "\n\n" + (sys_msg or "")
 
-                if not hasattr(client, 'run_agent_stream_async'):
-                    # Fallback: wrap sync run_agent_stream via asyncio.to_thread
-                    logger.warning(
-                        "NodeLLM:%s async streaming agent loop not available in installed magic-llm version — "
-                        "falling back to sync run_agent_stream() via asyncio.to_thread(). "
-                        "Hook events will NOT be delivered via this path. "
-                        "Upgrade magic-llm for native async hook support.",
-                        self.node_id
-                    )
-                    if not hasattr(client, 'run_agent_stream'):
-                        raise RuntimeError(
-                            f"NodeLLM:{self.node_id} has callable tools with streaming but magic-llm does not "
-                            f"provide client.run_agent_stream_async() or client.run_agent_stream(). Upgrade magic-llm."
-                        )
-
-                    hook_relay = self._create_hook_relay(client=client)
-                    last_chunk = None
-                    sync_stream = None
+                hook_relay = self._loop_relay(client, client_tool_names, tool_functions)
+                last_chunk = None
+                stream = client.run_agent_stream_async(
+                    user_input=user_msg,
+                    system_prompt=sys_msg,
+                    tools=tools_schemas,
+                    tool_functions=tool_functions,
+                    hooks=hook_relay,
+                    task_executor=native_executor,
+                    extra_messages=extra_messages or None,
+                    **loop_options()
+                )
+                try:
+                    async for chunk in stream:
+                        # Every turn's text, as streamed (the content output is the answer: see below).
+                        self.generated += chunk.choices[0].delta.content or ''
+                        last_chunk = chunk
+                        hook_relay.observe_stream_chunk(chunk)
+                        # What the loop did before this chunk comes first: the
+                        # previous turn's tool calls and results (the loop yields
+                        # nothing while its tools run).
+                        for event in self._drain_loop_events(hook_relay, tool_functions):
+                            yield event
+                        for frame in self._stream_frames(chunk):
+                            yield frame
+                    # Capture tool_calls from the last chunk
+                    if last_chunk:
+                        if hook_relay is not None and hook_relay.collected_tool_calls:
+                            final_tool_calls = list(hook_relay.collected_tool_calls)
+                        else:
+                            final_tool_calls = getattr(last_chunk.choices[0].delta, 'tool_calls', []) or []
+                        # P1-NEW: _emit_llm_generation removed for HookRelay path — data parity confirmed
+                except ClientToolCallsPending as stop:
+                    pending_stop = stop
+                    hook_relay.complete_pending_turn(stop.results)
+                except Exception:
+                    # Account for started calls and child work even when a later
+                    # provider call or the parent execution budget fails. Do not
+                    # yield on GeneratorExit/CancelledError during stream closure.
+                    for event in self._drain_loop_events(hook_relay, tool_functions):
+                        yield event
+                    raise
+                finally:
                     try:
-                        # Legacy fallback: only the generator is created off the
-                        # loop; iterating it runs provider and tool work on the
-                        # event-loop thread (the relay needs that loop for async
-                        # hooks). Upgrade magic-llm for the native async stream.
-                        sync_stream = await asyncio.to_thread(
-                            client.run_agent_stream,
-                            user_input=user_msg,
-                            system_prompt=sys_msg,
-                            tools=tools_schemas,
-                            tool_functions=tool_functions,
-                            hooks=hook_relay,
-                            extra_messages=extra_messages or None,
-                            **loop_options()
-                        )
-                        for chunk in sync_stream:
-                            self.generated += chunk.choices[0].delta.content or ''
-                            last_chunk = chunk
-                            hook_relay.observe_stream_chunk(chunk)
-                            for event in self._drain_tool_events(tool_functions):
-                                yield event
-                            yield self.yield_static(chunk, content_type=self.OUTPUT_HANDLE_CONTENT)
-                        if last_chunk:
-                            if hook_relay is not None and hook_relay.collected_tool_calls:
-                                final_tool_calls = list(hook_relay.collected_tool_calls)
-                            else:
-                                final_tool_calls = getattr(last_chunk.choices[0].delta, 'tool_calls', []) or []
-                            # P1-NEW: _emit_llm_generation removed for HookRelay path — data parity confirmed
-                            if hook_relay is not None:
-                                for te in hook_relay.get_collected_tool_data_for_yield():
-                                    yield {
-                                        'type': 'debug',
-                                        'content': {
-                                            'event_type': 'TOOL_CALL' if te['type'] == 'tool_call' else 'TOOL_RESULT',
-                                            'node_id': self.node_id,
-                                            'data': te['data'],
-                                        }
-                                    }
-                    except Exception:
-                        for event in self._drain_tool_call_events(hook_relay):
-                            yield event
-                        # Account for child work even when a later provider call
-                        # or the parent execution budget fails. Do not yield on
-                        # GeneratorExit/CancelledError during stream closure.
-                        for event in self._drain_tool_events(tool_functions):
-                            yield event
-                        raise
+                        await stream.aclose()
                     finally:
-                        # Close the provider stream on early exit/cancellation.
-                        close_stream = getattr(sync_stream, 'close', None)
-                        if callable(close_stream):
-                            close_stream()
                         await hook_relay.flush_pending_hooks()
-                    for event in self._drain_tool_events(tool_functions):
-                        yield event
-                else:
-                    hook_relay = self._create_hook_relay(client=client)
-                    last_chunk = None
-                    stream = client.run_agent_stream_async(
-                        user_input=user_msg,
-                        system_prompt=sys_msg,
-                        tools=tools_schemas,
-                        tool_functions=tool_functions,
-                        hooks=hook_relay,
-                        task_executor=native_executor,
-                        extra_messages=extra_messages or None,
-                        **loop_options()
-                    )
-                    try:
-                        async for chunk in stream:
-                            self.generated += chunk.choices[0].delta.content or ''
-                            last_chunk = chunk
-                            hook_relay.observe_stream_chunk(chunk)
-                            for event in self._drain_tool_events(tool_functions):
-                                yield event
-                            yield self.yield_static(chunk, content_type=self.OUTPUT_HANDLE_CONTENT)
-                        # Capture tool_calls from the last chunk
-                        if last_chunk:
-                            if hook_relay is not None and hook_relay.collected_tool_calls:
-                                final_tool_calls = list(hook_relay.collected_tool_calls)
-                            else:
-                                final_tool_calls = getattr(last_chunk.choices[0].delta, 'tool_calls', []) or []
-                            # P1-NEW: _emit_llm_generation removed for HookRelay path — data parity confirmed
-                            if hook_relay is not None:
-                                for te in hook_relay.get_collected_tool_data_for_yield():
-                                    yield {
-                                        'type': 'debug',
-                                        'content': {
-                                            'event_type': 'TOOL_CALL' if te['type'] == 'tool_call' else 'TOOL_RESULT',
-                                            'node_id': self.node_id,
-                                            'data': te['data'],
-                                        }
-                                    }
-                    except Exception:
-                        for event in self._drain_tool_call_events(hook_relay):
-                            yield event
-                        # Account for child work even when a later provider call
-                        # or the parent execution budget fails. Do not yield on
-                        # GeneratorExit/CancelledError during stream closure.
-                        for event in self._drain_tool_events(tool_functions):
-                            yield event
-                        raise
-                    finally:
-                        try:
-                            await stream.aclose()
-                        finally:
-                            await hook_relay.flush_pending_hooks()
-                    for event in self._drain_tool_events(tool_functions):
-                        yield event
+                # What came after the last chunk: the executed calls (and
+                # results) of the turn the run stopped at for the caller's tools.
+                for event in self._drain_loop_events(hook_relay, tool_functions):
+                    yield event
+                self._reasoning_parts = list(hook_relay.reasoning_parts)
+                # The content output is the answer, as not streamed: the final
+                # turn's text (the last turn's at a stop for the caller's tools).
+                # The text of the turns before it was only for the stream.
+                answer = self._loop_answer(hook_relay)
+                if answer is not None:
+                    self.generated = answer
             elif tools_schemas:
                 # Schema-only tools with streaming
                 # === HOOK: on_llm_start (schema-only tools streaming path, Phase 0 R0.2) ===
@@ -1421,7 +1509,8 @@ class NodeLLM(Node):
                         self.generated += i.choices[0].delta.content or ''
                         last_chunk = i
                         self._accumulate_stream_tool_calls(stream_tool_calls, i)
-                        yield self.yield_static(i, content_type=self.OUTPUT_HANDLE_CONTENT)
+                        for frame in self._stream_frames(i):
+                            yield frame
                 if last_chunk:
                     # === HOOK: on_llm_end (schema-only tools streaming path, Phase 0 R0.2) ===
                     if _llm_ctx is not None:
@@ -1468,7 +1557,8 @@ class NodeLLM(Node):
                     async for i in native_source:
                         self.generated += i.choices[0].delta.content or ''
                         last_chunk = i
-                        yield self.yield_static(i, content_type=self.OUTPUT_HANDLE_CONTENT)
+                        for frame in self._stream_frames(i):
+                            yield frame
                 if last_chunk:
                     final_tool_calls = getattr(last_chunk.choices[0].delta, 'tool_calls', []) or []
                     # Phase 0: emit LLM_GENERATION for execution tree persistence
@@ -1504,81 +1594,171 @@ class NodeLLM(Node):
             self.generated = coordination.final_candidate(self.node_id)
             if self.generated is None:
                 raise RuntimeError("Coordinated loop did not retain a complete final candidate")
+        if self.stream and not agent_loop_required:
+            self._reasoning_parts = [self._streamed_reasoning] if self._streamed_reasoning else []
+
+        # Calls the caller runs: the run ended at a turn that made them (no
+        # final answer), with what to add to the history before their results.
+        client_messages = None
+        answer_pending = False
+        if schema_only_tools_present:
+            if pending_stop is not None:
+                final_tool_calls = hook_relay.pending_tool_calls(pending_stop.pending)
+                client_messages = hook_relay.client_messages()
+            elif agent_loop_required:
+                final_tool_calls = []  # Every call was executed; the loop answered.
+            else:
+                client_messages = ([_assistant_call_message(self.generated, final_tool_calls)]
+                                   if final_tool_calls else [])
+            answer_pending = bool(final_tool_calls)
 
         async for item in self._final_output_frames(final_tool_calls, tools_schemas, tool_functions,
-                                                   schema_only_tools_present, client.llm.model):
+                                                   schema_only_tools_present, client.llm.model,
+                                                   client_messages=client_messages, answer_pending=answer_pending):
             yield item
 
     async def _final_output_frames(self, final_tool_calls, tools_schemas, tool_functions,
-                                   schema_only_tools_present, model):
+                                   schema_only_tools_present, model, *, client_messages=None, answer_pending=False):
         """Format the completed native response on its configured output handles."""
-        if self.json_output:
-            logger.debug("NodeLLM:%s parsing JSON output", self.node_id)
-
-            # Extract JSON from markdown code blocks or plain text
-            json_content = None
-
-            # Try to find JSON in markdown code blocks (```json or ```)
-            json_pattern = r'```(?:json)?\s*(.*?)\s*```'
-            matches = re.findall(json_pattern, self.generated, re.DOTALL)
-
-            if matches:
-                # Use the first JSON block found
-                json_content = matches[0].strip()
-            else:
-                # If no code blocks found, try to extract JSON from the entire string
-                # Look for content that starts with { and ends with }
-                brace_pattern = r'\{.*\}'
-                match = re.search(brace_pattern, self.generated, re.DOTALL)
-                if match:
-                    json_content = match.group().strip()
-                else:
-                    json_content = self.generated.strip()
-            if json_content:
-                try:
-                    self.generated = json.loads(json_content)
-                    logger.debug("NodeLLM:%s JSON parsed successfully", self.node_id)
-                except json.JSONDecodeError as e:
-                    logger.error("NodeLLM:%s JSON parsing failed: %s", self.node_id, e)
-                    yield self.yield_debug_error(
-                        error_type="JSONParseError",
-                        error_message=f"Failed to parse JSON content: {str(e)}",
-                        context={
-                            "json_content_preview": json_content[:200] if len(json_content) > 200 else json_content,
-                            "full_generated_length": len(self.generated),
-                            "error_position": getattr(e, 'pos', None)
-                        }
-                    )
-                    return
-            else:
-                logger.error("NodeLLM:%s no JSON content found in generated output (%d chars)", self.node_id, len(self.generated))
-                yield self.yield_debug_error(
-                    error_type="JSONExtractionError",
-                    error_message="No JSON content found in generated output. The LLM did not produce valid JSON.",
-                    context={
-                        "generated_preview": self.generated[:500] if len(self.generated) > 500 else self.generated,
-                        "generated_length": len(self.generated),
-                        "json_output_required": self.json_output,
-                        "model": model
-                    }
-                )
-                return
-        # Yield tool calls on dedicated handle ONLY when tools are present (zero-regression for no-tool graphs)
-        if tools_schemas or tool_functions:
+        structured_request = self.extra_data.get('structured_output') or self._structured_fallback
+        structured = None
+        if structured_request is not None and not answer_pending:
+            from magic_llm import validate_structured_output
+            answer = self.generated if isinstance(self.generated, str) else json.dumps(self.generated)
+            if self._structured_fallback is not None:
+                # Plain JSON mode: the JSON in the reply (a code block, else the outermost braces).
+                answer = self._json_candidate(answer) or answer
+            # Raises StructuredOutputValidationError (STRUCTURED_OUTPUT_INVALID):
+            # nothing is delivered for a reply that breaks its schema.
+            structured = validate_structured_output(answer, structured_request['schema'])
+        yield self.yield_static('\n\n'.join(self._reasoning_parts), content_type=self.OUTPUT_HANDLE_REASONING)
+        if structured_request is not None:
+            # None when the run ended at a turn calling the caller's tools.
+            yield self.yield_static(structured, content_type=self.OUTPUT_HANDLE_STRUCTURED)
+        # The tool calls whenever the tools input is connected (an empty tools
+        # list included), so a consumer of tool_calls never waits for nothing.
+        # They come before the content, so a content failure never holds them back.
+        if tools_schemas or tool_functions or self._tools_connected():
             if schema_only_tools_present:
-                final_tool_calls = self._schema_only_tool_call_envelope(final_tool_calls)
+                final_tool_calls = self._schema_only_tool_call_envelope(final_tool_calls, client_messages)
                 if final_tool_calls["tool_calls"]:
                     yield self._emit_schema_only_tool_call_debug(final_tool_calls)
             yield self.yield_static(final_tool_calls, content_type=self.OUTPUT_HANDLE_TOOL_CALLS)
+        if self.json_output:
+            if answer_pending:
+                # The run ended at calls the caller runs: the text is not the answer.
+                self.generated = None
+            else:
+                self.generated = self._parse_json_output(self.generated)
         # Yield on the configured output handle
         yield self.yield_static(self.generated, content_type=self.OUTPUT_HANDLE_GENERATED)
 
-    def _native_content_frame(self, intention, model):
-        return self.yield_static(ChatCompletionModel(
-            id=getattr(intention, "id", None) or uuid.uuid4().hex,
-            model=getattr(intention, "model", None) or model,
-            choices=[ChoiceModel(delta=DeltaModel(content=intention.content or ''))],
-            usage=intention.usage), content_type=self.OUTPUT_HANDLE_CONTENT)
+    @staticmethod
+    def _json_candidate(text: str) -> str:
+        """The JSON text of a reply: the first fenced code block, else the outermost
+        ``{...}``, else the whole text (stripped)."""
+        matches = re.findall(r'```(?:json)?\s*(.*?)\s*```', text, re.DOTALL)
+        if matches:
+            return matches[0].strip()
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        return match.group().strip() if match else text.strip()
+
+    def _parse_json_output(self, text) -> Any:
+        """The JSON value of a json_output reply (see ``_json_candidate``). A reply with
+        no JSON, or one that does not parse, fails the node (``LLM_JSON_OUTPUT_INVALID``)."""
+        from magic_agents.hooks.invocation_control import OperationFailure
+        text = text if isinstance(text, str) else ''
+        candidate = self._json_candidate(text)
+        if not candidate:
+            raise OperationFailure(
+                LLM_JSON_OUTPUT_INVALID,
+                f"llm node '{self.node_id}': json_output is on and the reply has no JSON",
+                details={'reason': 'no_json', 'reply_length': len(text)})
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError as error:
+            raise OperationFailure(
+                LLM_JSON_OUTPUT_INVALID,
+                f"llm node '{self.node_id}': json_output is on and the reply is not valid JSON: {error.msg} "
+                f"(line {error.lineno}, column {error.colno})",
+                details={'reason': 'invalid_json', 'reply_length': len(text), 'position': error.pos}) from None
+
+    def _record_response(self, response) -> None:
+        """Keep the reasoning and provider records of one non-streamed response."""
+        reasoning = getattr(response, 'reasoning_content', None)
+        if isinstance(reasoning, str) and reasoning:
+            self._reasoning_parts.append(reasoning)
+        self._provider_extra = merge_provider_extra(self._provider_extra, getattr(response, 'provider_extra', None))
+
+    def _native_frames(self, intention, model):
+        """The stream frames of a non-streamed reply: its reasoning, then its content.
+
+        The content frame's ``extras`` carry the provider records of the
+        response(s) (``request_adjustments`` of every request); None when there
+        are none.
+        """
+        response_id = getattr(intention, "id", None) or uuid.uuid4().hex
+        response_model = getattr(intention, "model", None) or model
+        for reasoning in self._reasoning_parts:
+            yield self.yield_static(ChatCompletionModel(
+                id=response_id, model=response_model,
+                choices=[ChoiceModel(delta=DeltaModel(content=None, reasoning_content=reasoning))]),
+                content_type=self.OUTPUT_HANDLE_REASONING_STREAM)
+        # The provider's finish reason (stop, length, tool_calls, content_filter) and
+        # its own spelling, as magic-llm reports them on the response.
+        choices = getattr(intention, 'choices', None) or []
+        choice = choices[0] if choices else None
+        finish_reason = getattr(choice, 'finish_reason', None) if choice is not None else getattr(
+            intention, 'finish_reason', None)
+        yield self.yield_static(ChatCompletionModel(
+            id=response_id,
+            model=response_model,
+            choices=[ChoiceModel(delta=DeltaModel(content=intention.content or ''), finish_reason=finish_reason,
+                                 native_finish_reason=getattr(choice, 'native_finish_reason', None))],
+            usage=intention.usage, extras=self._content_extras(self._provider_extra)),
+            content_type=self.OUTPUT_HANDLE_CONTENT)
+
+    def _content_extras(self, extras) -> Optional[dict]:
+        """A content event's extras: the provider records, and (structured output on)
+        ``structured_output``: ``{"path": "native"}``, or ``{"path": "json_output",
+        "unsupported": {provider, feature}}`` when the reply was asked in plain JSON mode."""
+        merged = dict(extras) if isinstance(extras, dict) else ({'value': extras} if extras is not None else {})
+        if self._structured_record is not None:
+            merged['structured_output'] = dict(self._structured_record)
+        return merged or None
+
+    def _stream_frames(self, chunk):
+        """Route one streamed chunk: its reasoning to the reasoning stream, the rest to content.
+
+        A chunk without reasoning goes to content unchanged. A chunk with
+        reasoning is split; its content part is dropped when nothing is left
+        in it (no text, tool calls, finish reason, usage counts or extras).
+        """
+        choices = getattr(chunk, 'choices', None) or []
+        delta = getattr(choices[0], 'delta', None) if choices else None
+        if choices and choices[0].finish_reason and self._structured_record is not None:
+            # The chunk that ends a reply records the structured-output path.
+            chunk = chunk.model_copy(update={'extras': self._content_extras(chunk.extras)})
+        if not isinstance(delta, DeltaModel) or not (delta.reasoning_content or delta.reasoning
+                                                     or delta.reasoning_details):
+            yield self.yield_static(chunk, content_type=self.OUTPUT_HANDLE_CONTENT)
+            return
+        self._streamed_reasoning += delta.reasoning_content or ''
+        yield self.yield_static(ChatCompletionModel(
+            id=chunk.id, model=chunk.model, created=chunk.created,
+            choices=[ChoiceModel(index=choices[0].index, delta=DeltaModel(
+                content=None, reasoning_content=delta.reasoning_content, reasoning=delta.reasoning,
+                reasoning_details=delta.reasoning_details))]),
+            content_type=self.OUTPUT_HANDLE_REASONING_STREAM)
+        rest = delta.model_copy(update={'reasoning_content': None, 'reasoning': None, 'reasoning_details': None})
+        usage = getattr(chunk, 'usage', None)
+        counted = usage is not None and any(getattr(usage, name, 0) for name in
+                                            ('prompt_tokens', 'completion_tokens', 'total_tokens'))
+        if (rest.content or rest.tool_calls or rest.refusal or rest.annotations or choices[0].finish_reason
+                or counted or chunk.extras):
+            yield self.yield_static(chunk.model_copy(update={'choices': [
+                choices[0].model_copy(update={'delta': rest}), *choices[1:]]}),
+                content_type=self.OUTPUT_HANDLE_CONTENT)
 
     def _emit_llm_generation(self, intention, duration_ms: Optional[float] = None) -> dict:
         """Emit a structured LLM_GENERATION debug event for execution tree persistence.
@@ -1645,3 +1825,254 @@ class NodeLLM(Node):
         async with aclosing(super().__call__(chat_log, **kwargs)) as source:
             async for result in source:
                 yield result
+
+
+def _openai_tool_call(call: Any) -> dict:
+    """``{id, type, function: {name, arguments}}`` of a provider tool call (dict or model).
+
+    The call's ``extra_content`` (provider data it goes back with: Google's
+    ``{"google": {"thought_signature": ...}}``) stays on it, as received.
+    """
+    if hasattr(call, 'model_dump'):
+        call = call.model_dump(exclude_none=True)
+    call = call if isinstance(call, dict) else {}
+    function = call.get('function') if isinstance(call.get('function'), dict) else {}
+    arguments = function.get('arguments')
+    result = {'id': call.get('id'), 'type': 'function',
+              'function': {'name': function.get('name'),
+                           'arguments': arguments if isinstance(arguments, str) else json.dumps(arguments or {})}}
+    if isinstance(call.get('extra_content'), dict):
+        result['extra_content'] = copy.deepcopy(call['extra_content'])
+    return result
+
+
+def _assistant_call_message(text: Any, calls: list) -> dict:
+    """The assistant message of a turn that called tools, in OpenAI format."""
+    return {'role': 'assistant', 'content': text if isinstance(text, str) and text else None,
+            'tool_calls': [_openai_tool_call(call) for call in calls]}
+
+
+class ClientToolCallsPending(Exception):
+    """The model called tools the caller runs: the agent loop stops after this turn.
+
+    ``pending`` are those calls (magic-llm ``CanonicalToolCall``); ``results``
+    the results of the calls of the same turn the runtime executed.
+    """
+
+    def __init__(self, pending: list, results: list):
+        super().__init__(f"The model called {len(pending)} tool(s) the caller runs")
+        self.pending = pending
+        self.results = results
+
+
+class _ClientCallStop:
+    """Mixin over magic-llm's ToolExecutor: runs a turn's executed calls, then stops the loop.
+
+    A call to a schema-only tool is never executed here; it ends the run with
+    ``ClientToolCallsPending``. A schema-only call whose arguments are not
+    valid JSON gets the executor's own error result, so the model can retry.
+    """
+
+    _client_tool_names: frozenset = frozenset()
+
+    async def execute_parallel_async(self, tool_calls):
+        pending = [call for call in tool_calls if call.name in self._client_tool_names
+                   and getattr(call, 'arguments_error', None) is None]
+        if not pending:
+            return await super().execute_parallel_async(tool_calls)
+        executed = [call for call in tool_calls if all(call is not item for item in pending)]
+        results = await super().execute_parallel_async(executed) if executed else []
+        raise ClientToolCallsPending(pending, results)
+
+
+_CLIENT_STOP_CLASSES: dict = {}
+
+
+def _stop_on_client_calls(executor: Any, client: Any, names: frozenset, deduplicate: bool) -> Any:
+    """A tool executor for the agent loop that stops at calls to the tools in ``names``.
+
+    Keeps the executor the loop would use (the given one, else the client's
+    task executor, else a default ToolExecutor) and its class: forks it and
+    mixes in ``_ClientCallStop``.
+    """
+    from magic_llm.agent.tool_executor import ToolExecutor
+    if executor is None:
+        task_executor = getattr(client, '_task_executor', None)
+        executor = (task_executor.fork() if task_executor is not None
+                    else ToolExecutor(per_tool_timeout=30.0, enable_dedup=deduplicate))
+    else:
+        executor = executor.fork()
+    base = type(executor)
+    if not issubclass(base, _ClientCallStop):
+        stop_class = _CLIENT_STOP_CLASSES.get(base)
+        if stop_class is None:
+            stop_class = _CLIENT_STOP_CLASSES[base] = type(f'ClientCallStop{base.__name__}', (_ClientCallStop, base), {})
+        executor.__class__ = stop_class
+    executor._client_tool_names = frozenset(names)
+    return executor
+
+
+class _ApprovalGate:
+    """Mixin over magic-llm's ToolExecutor: calls of tools that declare approval wait for one.
+
+    A turn with a call that has no answer in the run's record runs nothing: it
+    records one ``approval`` request per such call and raises
+    ``InterruptPending``. A continuation replays the turn's confirmed response;
+    each approved call runs, each rejected call returns the person's message
+    (or the declared ``rejection``) as an error result, ``ToolCallRejected``.
+    """
+
+    _approvals: dict = {}
+    _approval_node_id: str = ''
+
+    async def execute_parallel_async(self, tool_calls):
+        from magic_llm.agent.types import ToolResult
+        from magic_agents.execution.interrupts import (InterruptError, InterruptPending, answer_schema, make_request,
+                                                       record_request, stored_answer)
+        from magic_agents.execution.recorder import current_node, current_scope
+        scope, invocation = current_scope(), current_node()
+        if scope is None or invocation is None:
+            raise InterruptError('interrupt_requires_execution_store',
+                                 f"NodeLLM:{self._approval_node_id} calls a tool that needs approval; the run "
+                                 f"must be recorded")
+        waiting, rejected = [], {}
+        for call in tool_calls:
+            approval = self._approvals.get(call.name)
+            if approval is None or getattr(call, 'arguments_error', None) is not None:
+                continue
+            request = make_request(scope, self._approval_node_id, invocation.execution_id, kind='approval',
+                                   message=approval.get('message'), schema=answer_schema('approval'),
+                                   payload={'tool': call.name, 'tool_call_id': call.id,
+                                            'arguments': call.arguments}, key=call.id)
+            found, answer = stored_answer(scope, request['interrupt_id'])
+            if not found:
+                waiting.append(request)
+            elif not answer['approved']:
+                rejected[call.id] = answer.get('message') or approval['rejection']
+        if waiting:
+            for request in waiting:
+                await record_request(scope, self._approval_node_id, request)
+            raise InterruptPending(waiting)
+        allowed = [call for call in tool_calls if call.id not in rejected]
+        results = iter(await super().execute_parallel_async(allowed) if allowed else [])
+        return [ToolResult(tool_call_id=call.id, name=call.name, content=rejected[call.id], is_error=True,
+                           error=rejected[call.id], error_type='ToolCallRejected')
+                if call.id in rejected else next(results) for call in tool_calls]
+
+
+_APPROVAL_GATE_CLASSES: dict = {}
+
+
+def _gate_approvals(executor: Any, client: Any, approvals: dict, node_id: str, deduplicate: bool) -> Any:
+    """A tool executor for the agent loop whose calls to ``approvals`` tools wait for one."""
+    from magic_llm.agent.tool_executor import ToolExecutor
+    if executor is None:
+        task_executor = getattr(client, '_task_executor', None)
+        executor = (task_executor.fork() if task_executor is not None
+                    else ToolExecutor(per_tool_timeout=30.0, enable_dedup=deduplicate))
+    else:
+        executor = executor.fork()
+    base = type(executor)
+    if not issubclass(base, _ApprovalGate):
+        gate_class = _APPROVAL_GATE_CLASSES.get(base)
+        if gate_class is None:
+            gate_class = _APPROVAL_GATE_CLASSES[base] = type(f'ApprovalGate{base.__name__}', (_ApprovalGate, base), {})
+        executor.__class__ = gate_class
+    executor._approvals = dict(approvals)
+    executor._approval_node_id = node_id
+    return executor
+
+
+def _llm_setting(handle: str, port: str, setting: str, description: str, rename=None, **kwargs) -> Port:
+    kwargs.setdefault('cardinality', 'one')  # a setting takes one value
+    return Port(handle, port, description, rename=rename or (setting,), setting=setting, name=setting, **kwargs)
+
+
+_LLM_RENAME_CONTENT = ('output_content', 'streaming')
+_LLM_RENAME_GENERATED = ('output_generated', 'generated')
+_LLM_RENAME_TOOL_CALLS = ('output_tool_calls',)
+
+
+def _llm_outputs(content_type: str, content_description: str) -> tuple:
+    """The llm's outputs; ``content`` has ``content_type`` (TEXT, or JSON with json_output)."""
+    return (
+        Port(NodeLLM.DEFAULT_OUTPUT_CONTENT, T.TEXT, "The reply as it streams (an agent loop: every turn's text, in order).",
+             stream=True,
+             rename=_LLM_RENAME_CONTENT, name='stream'),
+        Port(NodeLLM.DEFAULT_OUTPUT_GENERATED, content_type, content_description, rename=_LLM_RENAME_GENERATED,
+             name='content'),
+        Port(NodeLLM.DEFAULT_OUTPUT_TOOL_CALLS, T.JSON,
+             'Tool calls, when tools are connected. With schema-only tools: the calls the caller runs '
+             '(tool_calls) and the messages to add before their results (messages).',
+             rename=_LLM_RENAME_TOOL_CALLS, name='tool_calls'),
+        Port(NodeLLM.DEFAULT_OUTPUT_STRUCTURED, T.JSON,
+             'The reply parsed and validated against the schema (structured_output or the schema input); '
+             'null when the run ended at calls the caller runs.',
+             rename=('output_structured',), name='structured'),
+        Port(NodeLLM.DEFAULT_OUTPUT_REASONING, T.TEXT,
+             "The model's reasoning text: every response's, joined by a blank line; empty when there is none.",
+             rename=('output_reasoning',), name='reasoning'),
+        Port(NodeLLM.DEFAULT_OUTPUT_REASONING_STREAM, T.TEXT,
+             "The model's reasoning as it streams (the run's 'reasoning' events); never part of 'stream'.",
+             stream=True, rename=('output_reasoning_stream',), name='reasoning_stream'),
+    )
+
+
+register_node(NodeDefinition(
+    type='llm',
+    title='Model call',
+    category='model',
+    description=('Calls the model. With executable tools connected it runs the agent loop; a call to a '
+                 'schema-only tool ends the run with the pending calls on the tool-calls output.'),
+    node_class=NodeLLM,
+    config_model=LlmNodeModel,
+    inputs=(
+        Port(NodeLLM.DEFAULT_INPUT_CLIENT_PROVIDER, T.MODEL, 'The model client.', required=True,
+             cardinality='one', rename=('client_provider', 'client'), name='client'),
+        Port(NodeLLM.DEFAULT_INPUT_CHAT, T.MESSAGES,
+             "The conversation: a chat node's output, or a list of role/content messages (the chat input's "
+             "history, a MESSAGES input). A list is windowed by this node's max_messages and bounded by its "
+             "max_input_tokens; nothing is left out when they are unset. The message input is added as the "
+             "last user turn.", cardinality='one', rename=('chat',), name='chat'),
+        Port(NodeLLM.DEFAULT_INPUT_SYSTEM_CONTEXT, T.TEXT, 'System prompt.', cardinality='one',
+             rename=('system_context', 'system'), name='system'),
+        Port(NodeLLM.DEFAULT_INPUT_USER_MESSAGE, T.TEXT, 'User message.', cardinality='one',
+             rename=('user_message', 'message'), name='message'),
+        Port('handle-tool-definition', T.TOOL,
+             'Tools: each edge connects one tool provider (a node_tool, fetch, python_exec, inner or mcp '
+             'tool, or a TOOL graph input with a list of tool definitions).',
+             cardinality='many', merge_policy='collect', name='tools'),
+        Port(NodeLLM.DEFAULT_INPUT_SKILLS, T.SKILL, 'Skill catalogs.', cardinality='many', merge_policy='collect',
+             rename=('skills',), name='skills'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_TEMPERATURE, T.JSON, 'temperature', 'Temperature for this run.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_TOP_P, T.JSON, 'top_p', 'top_p for this run.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_MAX_TOKENS, T.JSON, 'max_tokens', 'Output token budget for this run.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_REASONING_EFFORT, T.TEXT, 'reasoning_effort',
+                     'Reasoning effort for this run.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_STREAM, T.JSON, 'stream', 'Whether to stream this run.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_ITERATE, T.JSON, 'iterate', 'Whether to re-run on each loop iteration.'),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_JSON_OUTPUT, T.JSON, 'json_output', 'Whether to parse the reply as JSON.',
+                     rename=('json_output', 'json_mode')),
+        Port(NodeLLM.DEFAULT_INPUT_SCHEMA, T.SCHEMA,
+             'JSON Schema of the reply for this run: turns structured output on and replaces '
+             'structured_output.schema.', cardinality='one', rename=('schema',), setting='structured_output',
+             name='schema'),
+    ),
+    input_families=(
+        # How build() implements the ``tools`` input: one numbered slot per edge.
+        PortFamily('tools', T.TOOL, 'Tool slots: build() names them handle-tool-definition-<n>.',
+                   prefix=NodeLLM.DEFAULT_INPUT_TOOL_PREFIX, rename_prefix='tool_prefix',
+                   generated_prefix=NodeLLM.DEFAULT_INPUT_TOOL_PREFIX + 'definition-',
+                   shares='handle-tool-definition', internal=True),
+    ),
+    outputs=_llm_outputs(T.TEXT, "The complete reply (an agent loop: its final turn's text)."),
+    modes=(
+        NodeMode('json_output',
+                 any_of(field_equals('json_output', True),
+                        all_of(field_equals('json_output', False, default=False), field_equals('json_mode', True))),
+                 'json_output (or json_mode): the complete reply is parsed as JSON.',
+                 outputs=_llm_outputs(T.JSON, "The reply, parsed as JSON (an agent loop: its final turn's).")),
+    ),
+    field_aliases={'json_mode': 'json_output', 'max_output_tokens': 'max_tokens'},
+    extra_data=True,
+))

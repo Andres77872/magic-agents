@@ -175,7 +175,7 @@ def test_build_retains_coordination_and_runtime_refuses_unavailable_service():
 @pytest.mark.asyncio
 async def test_direct_executor_cannot_silently_run_enabled_configuration():
     from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
-    from magic_agents.execution.reactive_executor import execute_graph_reactive, execute_graph_loop_reactive
+    from magic_agents.execution.reactive_executor import execute_graph_reactive
     from magic_agents.coordination.service import CoordinationError
 
     def built():
@@ -185,6 +185,3 @@ async def test_direct_executor_cannot_silently_run_enabled_configuration():
     with pytest.raises(CoordinationError, match="Participant registrations differ") as refused:
         await anext(execute_graph_reactive(built()))
     assert refused.value.code == "invalid_config"
-    # The loop executor has no invocation runtime and refuses up front.
-    with pytest.raises(CoordinationValidationError, match="unsupported_coordination_capability"):
-        await anext(execute_graph_loop_reactive(built()))
