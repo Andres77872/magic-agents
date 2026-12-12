@@ -181,8 +181,8 @@ async def test_callable_agent_loop_preserves_assembled_chat_history():
         {"role": "user", "content": "old question"},
         {"role": "assistant", "content": "old answer"},
     ]
-    assert call["system_prompt"].endswith("original system")
-    assert "## Available Tools" in call["system_prompt"]
+    # No tool manifest unless the node declares tool_manifest.
+    assert call["system_prompt"] == "original system"
     assert set(call["tool_functions"]) == {"echo"}
     assert generated_values(node, events) == ["agent complete"]
 
@@ -290,10 +290,11 @@ async def test_json_output_extracts_and_parses_the_json_object(provider_content)
 
 
 @pytest.mark.parametrize(
-    ("provider_content", "error_type"),
-    [("not valid json", "JSONParseError"), ('{"answer": 42', "JSONParseError"), ("", "JSONExtractionError")],
+    ("provider_content", "reason"),
+    [("not valid json", "invalid_json"), ('{"answer": 42', "invalid_json"), ("", "no_json")],
 )
-async def test_unparseable_json_output_is_a_diagnostic_without_generated_result(provider_content, error_type):
+async def test_unparseable_json_output_fails_the_node_with_a_typed_code(provider_content, reason):
+    from magic_agents.hooks.invocation_control import OperationFailure
     client = LocalClient(LocalProvider(responses=[response(provider_content)]))
     node = make_node(json_output=True)
     node.inputs = {
@@ -301,12 +302,13 @@ async def test_unparseable_json_output_is_a_diagnostic_without_generated_result(
         node.INPUT_HANDLER_USER_MESSAGE: "return json",
     }
 
-    events = await collect(node)
+    with pytest.raises(OperationFailure) as failure:
+        await collect(node)
 
-    error_types = [e["content"].get("error_type") for e in events
-                   if e.get("type") == "debug" and isinstance(e.get("content"), dict) and e["content"].get("error_type")]
-    assert error_types == [error_type]
-    assert generated_values(node, events) == []
+    error = failure.value.outcome["error"]
+    assert error["code"] == "LLM_JSON_OUTPUT_INVALID"
+    assert error["details"]["reason"] == reason
+    assert node.outputs.get(node.OUTPUT_HANDLE_GENERATED) is None
 
 
 @pytest.mark.asyncio

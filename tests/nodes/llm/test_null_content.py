@@ -51,6 +51,8 @@ async def test_null_content_becomes_empty_text(monkeypatch, json_output):
     assert 'TypeError' not in error_types
     assert built.nodes['llm'].generated == ''
     if json_output:
-        assert 'JSONExtractionError' in error_types
+        codes = [e['content'].get('error_code') for e in events
+                 if e.get('type') == 'debug' and isinstance(e.get('content'), dict)]
+        assert 'LLM_JSON_OUTPUT_INVALID' in codes
     else:
         assert built.nodes['llm'].outputs['handle_generated_content']['content'] == ''

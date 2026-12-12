@@ -1,13 +1,10 @@
 """Focused tests: ObserverRegistry create() gate chain.
 
-This proves that:
-1. DebugConfig(enabled=False) object passed as graph_debug_config correctly
-   produces a NullObserver (is_active=False).  This was the bug: when
-   AgentFlowModel.resolved_debug_config returns a DebugConfig object,
-   ObserverRegistry.create() received it and DebugConfig.from_dict() silently
-   created a default config with enabled=True.
-2. Legacy _start_debug_tracking is skipped when observer is provided to
-   Node.__call__().
+This proves that a DebugConfig(enabled=False) object passed as
+graph_debug_config correctly produces a NullObserver (is_active=False).  This
+was the bug: when AgentFlowModel.resolved_debug_config returns a DebugConfig
+object, ObserverRegistry.create() received it and DebugConfig.from_dict()
+silently created a default config with enabled=True.
 """
 
 

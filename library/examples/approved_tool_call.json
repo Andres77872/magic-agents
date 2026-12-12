@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Human approval before a tool",
+    "description": "An llm with web_read as its tool, where every call waits for a person's approval (data.approval on the tool): the run stops before the call with an approval interrupt whose payload is the call (tool, tool_call_id, arguments). Approved, the page is read; rejected, the model reads the person's message or the declared rejection. The run must be recorded (an execution store). Model role: assistant."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "read", "type": "inner", "data": {"ref": "web_read", "tool_mode": true, "approval": {
+      "message": "Read this page?",
+      "rejection": "The user did not allow reading this page. Answer without it."}}},
+    {"id": "model", "type": "client", "data": {"ref": "assistant"}},
+    {"id": "assistant", "type": "llm", "data": {"stream": true}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}}
+  ],
+  "edges": [
+    {"id": "tool-read", "source": "read", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "assistant", "targetHandle": "client"},
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "assistant", "targetHandle": "message"},
+    {"id": "answer", "source": "assistant", "sourceHandle": "content", "target": "reply", "targetHandle": "input"}
+  ]
+}

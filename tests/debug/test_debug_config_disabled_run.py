@@ -1,10 +1,9 @@
 """A graph with ``debug_config: {"enabled": false}`` must still run.
 
 That config keeps ``graph.debug`` True but disables the observer registry, so
-every node takes the legacy ``_start_debug_tracking()`` path. The void node
-``build()`` adds used to receive ``inputs[None]`` from the END -> void edges,
-failing NodeDebugInfo validation outside the node's try block, which failed
-the node and with it the whole run.
+every node runs without a debug observer. The void node ``build()`` adds used
+to receive ``inputs[None]`` from the END -> void edges, which once failed the
+node's debug bookkeeping and with it the whole run.
 """
 
 import pytest

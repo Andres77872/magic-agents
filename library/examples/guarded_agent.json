@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Guarded agent",
+    "description": "Custom nodes used as nodes: guardrail_llm checks the user's message against a policy; a conditional routes on its structured decision; an allowed message goes to agent_loop with the conversation so far (its history input never makes it run on its own), a blocked one gets a refusal. Model roles: guardrail, agent."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "policy", "type": "user_input", "data": {
+      "input": "policy", "port": "TEXT",
+      "default": "No requests for personal data about other people.",
+      "description": "The rules a message must follow."}},
+    {"id": "guard", "type": "inner", "data": {"ref": "guardrail_llm"}},
+    {"id": "gate", "type": "conditional", "data": {
+      "condition": "{{ 'allowed' if value.allowed else 'blocked' }}",
+      "output_handles": ["allowed", "blocked"]}},
+    {"id": "ask", "type": "parser", "data": {"text": "{{ route.message }}"}},
+    {"id": "agent", "type": "inner", "data": {"ref": "agent_loop"}},
+    {"id": "refuse", "type": "parser", "data": {"text": "I can't help with that: {{ route.value.reason }}"}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}},
+    {"id": "decision", "type": "end", "data": {"output": "decision"}}
+  ],
+  "edges": [
+    {"id": "check-text", "source": "in", "sourceHandle": "message", "target": "guard", "targetHandle": "text"},
+    {"id": "check-policy", "source": "policy", "sourceHandle": "value", "target": "guard", "targetHandle": "policy"},
+    {"id": "route-decision", "source": "guard", "sourceHandle": "decision", "target": "gate", "targetHandle": "input"},
+    {"id": "route-message", "source": "in", "sourceHandle": "message", "target": "gate", "targetHandle": "message"},
+    {"id": "allowed", "source": "gate", "sourceHandle": "allowed", "target": "ask", "targetHandle": "route"},
+    {"id": "blocked", "source": "gate", "sourceHandle": "blocked", "target": "refuse", "targetHandle": "route"},
+    {"id": "answer", "source": "ask", "sourceHandle": "text", "target": "agent", "targetHandle": "message"},
+    {"id": "converse", "source": "in", "sourceHandle": "history", "target": "agent", "targetHandle": "history"},
+    {"id": "answered", "source": "agent", "sourceHandle": "reply", "target": "reply", "targetHandle": "input"},
+    {"id": "refused", "source": "refuse", "sourceHandle": "text", "target": "reply", "targetHandle": "input"},
+    {"id": "report", "source": "guard", "sourceHandle": "decision", "target": "decision", "targetHandle": "input"}
+  ]
+}

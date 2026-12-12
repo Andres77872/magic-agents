@@ -30,10 +30,14 @@ def _redact(value):
         return value
     return value
 
-from magic_llm.model.ModelChatStream import ChatCompletionModel, ChoiceModel
-
 
 def magic_telemetry(func):
+    """Log a node's ``process`` start, duration and (in debug) redacted I/O.
+
+    Only logs: node timings never enter the event stream as content. Consumers
+    read them from the lifecycle hooks (``on_node_end``/``on_node_error``
+    ``duration_ms``) or, with debug on, the observer's NODE_END events.
+    """
     qualname = func.__qualname__.split('.')[0]
     if not inspect.isasyncgenfunction(func):
         raise TypeError(f"Function {qualname} is not an async generator. "
@@ -46,55 +50,13 @@ def magic_telemetry(func):
         logger.info(f"Executing {qualname}:{self.node_id}...")
         if debug:
             logger.debug("Node %s:%s inputs: %s", qualname, self.node_id, _redact(getattr(self, 'inputs', {})))
-        e_intput = {
-            'meta': {
-                'node_id': self.node_id,
-                'node_type': self.extra_params['node_type'],
-                'node_class': qualname,
-                'start_time': start_time,
-                'end_time': 0,
-                'execution_time': 0,
-            }
-        }
-        yield {
-            'type': 'content',
-            'content': {
-                "node": qualname,
-                "content": ChatCompletionModel(id='',
-                                               model='',
-                                               choices=[ChoiceModel()],
-                                               extras=e_intput),
-            }
-        }
 
         async with aclosing(func(self, chat_log, *args, **kwargs)) as source:
             async for i in source:
                 yield i
-        end_time = time.monotonic()
-        execution_time = end_time - start_time
+        execution_time = time.monotonic() - start_time
         logger.info(f"{qualname}:{self.node_id} execution time: {execution_time:.4f} seconds")
         if debug:
             logger.debug("Node %s:%s outputs: %s", qualname, self.node_id, _redact(getattr(self, 'response', None)))
-
-        e_intput = {
-            'meta': {
-                'node_id': self.node_id,
-                'node_type': self.extra_params['node_type'],
-                'node_class': qualname,
-                'start_time': start_time,
-                'end_time': end_time,
-                'execution_time': execution_time,
-            }
-        }
-        yield {
-            'type': 'content',
-            'content': {
-                "node": qualname,
-                "content": ChatCompletionModel(id='',
-                                               model='',
-                                               choices=[ChoiceModel()],
-                                               extras=e_intput),
-            }
-        }
 
     return wrapper

@@ -2,7 +2,6 @@
 RuntimeConfig for application-level hook configuration.
 
 Injected at execution time for global hook registration.
-Replaces module-level CallbackEmitter pattern with clean injection.
 """
 
 from __future__ import annotations
@@ -41,7 +40,6 @@ class RuntimeConfig:
     HookRegistry is instance-level (execution-scoped). This prevents:
     - Memory leaks from long-running applications
     - Test pollution from cross-test hook leakage
-    - CallbackEmitter singleton issues
     """
     
     # Class-level storage for application-scoped global hooks
@@ -104,12 +102,14 @@ class RuntimeConfig:
     
     def __init__(self, graph_hooks: Optional[List[FlowHooks]] = None, *, coordination=None,
                  execution_store=None, execution_snapshot=None, execution_restore=None,
-                 execution_stop_requested=None, execution_before_complete=None):
+                 execution_stop_requested=None, execution_before_complete=None, execution_resume=None):
         """Initialize RuntimeConfig with optional graph-level hooks.
         
         Args:
             graph_hooks: Graph-level hooks for this configuration instance.
                         These hooks apply only when this config is used.
+            execution_resume: Answers to the interrupts of ``execution_restore``
+                        ({interrupt_id: answer}); see docs/wiki/RESUMABLE_RUNS.md.
         """
         self._graph_hooks: List[FlowHooks] = list(graph_hooks or [])
         self.coordination = coordination  # trusted execution-owned context, never a global hook
@@ -118,6 +118,7 @@ class RuntimeConfig:
         self.execution_restore = execution_restore
         self.execution_stop_requested = execution_stop_requested
         self.execution_before_complete = execution_before_complete
+        self.execution_resume = execution_resume
         
         # Persistence configuration (P1-3)
         # Default: True — no-op without sink (build_persistence_hook returns None)

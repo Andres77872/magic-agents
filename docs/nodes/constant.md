@@ -9,6 +9,20 @@ Yield a typed primitive value (`int`, `bool`, `str`, `float`) into the graph.
 - `NodeConstant`
 - model: `ConstantNodeModel` with `value_type` and `value` fields
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| out | `value` | TEXT |  |
+
+Mode `number_or_bool` (value_type int, float or bool: the value is a JSON number or boolean) replaces the outputs:
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| out | `value` | JSON |  |
+
 ## Model fields
 
 | Field | Type | Required | Default |

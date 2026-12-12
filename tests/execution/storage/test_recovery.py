@@ -200,12 +200,12 @@ async def test_real_loop_restores_cursor_without_repeating_committed_parsers(cut
     saved = store.record
     inspection = inspect_recovery(saved)
     assert inspection.recoverable, inspection
-    original_loop = next(iter(saved.state.checkpoint['graphs'].values()))['loop']
+    original_loop = next(iter(saved.state.checkpoint['graphs'].values()))['loops']['loop']
     runtime.execution_restore = saved
     restored_graph = graph()
     async for _ in execute_graph_reactive(restored_graph, runtime_config=runtime):
         pass
-    loop = next(iter(store.record.state.checkpoint['graphs'].values()))['loop']
+    loop = next(iter(store.record.state.checkpoint['graphs'].values()))['loops']['loop']
     assert loop['next_index'] == 3 and loop['lifecycle'] == 'ended'
     assert (loop['start_time'], loop['started_at'], loop['execution_id']) == (
         original_loop['start_time'], original_loop['started_at'], original_loop['execution_id'])

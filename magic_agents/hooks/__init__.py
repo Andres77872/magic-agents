@@ -31,9 +31,6 @@ Usage:
     
     # Pass to executor
     await execute_graph_reactive(graph, hooks=registry)
-
-Note: Node-specific context extensions (NodeLLMHookContext, etc.) are
-available via flow_hooks module for specialized use cases.
 """
 
 # Core exports - no circular dependencies
@@ -94,7 +91,3 @@ __all__ = [
     "contracts",
     "HookContextFactory",
 ]
-
-
-# Package version
-__version__ = "0.1.0"

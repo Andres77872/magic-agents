@@ -60,6 +60,7 @@ async def test_user_input_emits_message_files_images_extras_and_sets_session():
             images=["image.png"],
             extras={"locale": "en"},
             session_id="thread-1",
+            history_messages=[{"role": "user", "content": "earlier"}],
         ),
         node_id="input-1",
     )
@@ -73,6 +74,7 @@ async def test_user_input_emits_message_files_images_extras_and_sets_session():
         ("handle_user_files", ["file.txt"]),
         ("handle_user_images", ["image.png"]),
         ("handle_client_extras", {"locale": "en"}),
+        ("handle_user_history", [{"role": "user", "content": "earlier"}]),
     ]
 
 
@@ -95,6 +97,8 @@ async def test_user_input_normalizes_scalar_files_and_images_before_emitting():
         ("handle_user_images", [{"url": "image.png"}]),
         # No extras in the request and no default: Extras still fires, with {}.
         ("handle_client_extras", {}),
+        # No conversation given to build(): History still fires, with [].
+        ("handle_user_history", []),
     ]
 
 
@@ -166,6 +170,7 @@ async def test_user_input_text_aliases_emit_the_aliased_value(alias):
         ("handle_user_files", None),
         ("handle_user_images", None),
         ("handle_client_extras", {}),
+        ("handle_user_history", []),
     ]
 
 
@@ -183,6 +188,7 @@ async def test_user_input_without_text_emits_none_and_empty_extras():
         ("handle_user_files", None),
         ("handle_user_images", None),
         ("handle_client_extras", {}),
+        ("handle_user_history", []),
     ]
 
 
@@ -202,6 +208,7 @@ async def test_user_input_custom_handles_are_used_for_each_output():
                     "user_files": "custom-files",
                     "user_images": "custom-images",
                     "client_extras": "custom-extras",
+                    "history": "custom-history",
                 },
             },
         },
@@ -215,13 +222,14 @@ async def test_user_input_custom_handles_are_used_for_each_output():
         ("custom-files", ["file.txt"]),
         ("custom-images", ["image.png"]),
         ("custom-extras", {"locale": "en"}),
+        ("custom-history", []),
     ]
 
 
 @pytest.mark.asyncio
-async def test_parser_node_parses_json_input_before_rendering_template():
+async def test_parser_node_parses_a_listed_variable_before_rendering_template():
     node = NodeParser(
-        data=ParserNodeModel(text="Name={{ handle_parser_input.name }}"),
+        data=ParserNodeModel(text="Name={{ handle_parser_input.name }}", parse_json=["handle_parser_input"]),
         node_id="parser-1",
     )
     node.inputs["handle_parser_input"] = '{"name": "Ada"}'
@@ -243,7 +251,7 @@ async def test_parser_template_aliases_render_routed_input(alias):
         {
             "id": f"parser-{alias}",
             "type": ModelAgentFlowTypesModel.PARSER,
-            "data": {alias: "Name={{ arbitrary_input.name }}"},
+            "data": {alias: "Name={{ arbitrary_input.name }}", "parse_json": ["arbitrary_input"]},
         },
         load_chat=None,
     )
@@ -257,6 +265,16 @@ async def test_parser_template_aliases_render_routed_input(alias):
             "content": {"node": "NodeParser", "content": "Name=Ada"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_parser_uses_a_text_variable_as_text():
+    node = NodeParser(data=ParserNodeModel(text="{{ v | tojson }}|{{ n + 1 if n is number else n }}"), node_id="p")
+    node.inputs.update({"v": '{"name": "Ada"}', "n": "41"})
+
+    events = await collect_business_events(node)
+
+    assert events[0]["content"]["content"] == '"{\\"name\\": \\"Ada\\"}"|41'
 
 
 @pytest.mark.asyncio

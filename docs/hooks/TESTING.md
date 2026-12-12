@@ -12,7 +12,7 @@ Describes the hook tests and where to find each category. All files are under
 |----------|----------|---------------|
 | Edge hooks | `tests/hooks/edge/test_edge_hook_ordering.py`, `test_edge_hook_execution.py` | Edge Hooks finish and emit before the original input reaches its target, including cancellation of a running Hook; bypassed and unselected edges |
 | Nested edge hooks | `tests/hooks/edge/test_nested_edge_hook_ordering.py` | Nested edge Hooks gate delivery; skipped Hook routes preserve convergence |
-| Lifecycle hooks | `tests/hooks/lifecycle/test_fallback.py` | `onStart`/`onError`/`onFinish`/`onCancel`/`onDeliver` through the real graph, Fetch HTTP and the LLM agent loop, including the Studio provider-fallback catalog graph (`tests/fixtures/graphs/browsing_provider_fallback.json`) |
+| Lifecycle hooks | `tests/hooks/lifecycle/test_fallback.py` | `onStart`/`onError`/`onFinish`/`onCancel`/`onDeliver` through the real graph, Fetch HTTP and the LLM agent loop, including the Studio provider-fallback catalog graph (`tests/fixtures/graphs/v1/browsing_provider_fallback.json`, version 1 like the Studio catalog) |
 | Lifecycle boundaries | `tests/hooks/lifecycle/test_boundaries.py` | Reliability boundaries on the real executor and node classes |
 | Lifecycle composition | `tests/hooks/lifecycle/test_composition.py` | Hook child operations and isolated terminal edge deliveries (a suppressed delivery releases downstream nodes immediately) |
 | Build validation | `tests/hooks/lifecycle/test_validation.py` | Build-time lifecycle checks, without executing templates |

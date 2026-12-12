@@ -2,6 +2,7 @@ from typing import Any
 
 from magic_agents.models.factory.Nodes.ToolNodeModel import ToolNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 
 class NodeTool(Node):
@@ -21,3 +22,18 @@ class NodeTool(Node):
 
     async def process(self, chat_log):
         yield self.yield_static(self.tool, content_type=self.OUTPUT_HANDLE_TOOL_DEFINITION)
+
+
+register_node(NodeDefinition(
+    type='node_tool',
+    title='Client tool',
+    category='capabilities',
+    description=('A function tool schema for an llm node. The runtime does not execute it: the call '
+                 'returns to the caller on the llm tool-calls output.'),
+    node_class=NodeTool,
+    config_model=ToolNodeModel,
+    constant='TOOL',
+    outputs=(
+        Port(NodeTool.DEFAULT_OUTPUT_HANDLE, T.TOOL, 'The tool schema.', rename=('output',), name='tool'),
+    ),
+))

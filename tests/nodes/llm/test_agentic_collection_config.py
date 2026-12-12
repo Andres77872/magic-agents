@@ -11,7 +11,6 @@ from magic_agents.models.factory.Nodes.LlmNodeModel import LlmNodeModel
 from magic_agents.node_system.NodeLLM import NodeLLM
 from magic_agents.mcp.errors import ToolNameCollisionError
 from magic_agents.mcp.bundle import MCPToolBundle
-from magic_agents.node_system.utils import apply_windowing
 from magic_llm import MagicLLM
 from magic_llm.agent.types import AgentBudgetExceeded
 from magic_llm.model.ModelChatResponse import Choice, Message, ModelChatResponse, UsageModel
@@ -81,17 +80,20 @@ async def test_unsupported_tool_payload_is_not_silently_ignored(value):
 
 
 @pytest.mark.asyncio
-async def test_provider_without_executor_remains_schema_only_and_cannot_mix():
+async def test_provider_without_executor_stays_schema_only_beside_an_executed_tool():
     schema_only = Provider('client_only')
     schema_only.tool_callable = None
-    with pytest.raises(ValueError, match='mixed callable and schema-only'):
-        await node({'handle-tool-0':[schema_only,Provider('server')]})._collect_tools()
+    collected = node({'handle-tool-0':[schema_only,Provider('server')]})
+    schemas, functions, _ = await collected._collect_tools()
+    assert [s['function']['name'] for s in schemas] == ['client_only', 'server']
+    assert list(functions) == ['server']
+    assert collected._schema_only_names(schemas, functions) == {'client_only'}
 
 
 @pytest.mark.parametrize('config', [
     {'max_iterations':0}, {'max_iterations':True}, {'max_iterations':1.5},
     {'wall_clock_timeout':0}, {'per_tool_timeout':-1}, {'per_tool_timeout':float('inf')},
-    {'max_parallel_tools':0}, {'max_output_chars':0}, {'deduplicate':'false'}, {'typo':3},
+    {'max_parallel_tools':0}, {'max_output_chars':0}, {'max_output_chars':69}, {'deduplicate':'false'}, {'typo':3},
 ])
 def test_agent_config_rejects_invalid_limits(config):
     with pytest.raises(ValidationError):
@@ -245,7 +247,7 @@ async def test_real_node_configuration_changes_executor_behavior(monkeypatch,str
             if kind=='timeout':
                 try: await asyncio.sleep(10)
                 finally: state['cancelled']=True
-            if kind=='truncate': return 'x'*200
+            if kind=='truncate': return 'x'*1000
             state['active']+=1
             state['peak']=max(state['peak'],state['active'])
             await asyncio.sleep(.003)
@@ -255,17 +257,25 @@ async def test_real_node_configuration_changes_executor_behavior(monkeypatch,str
     tool_calls=[call('first',3),call('second',3)]
     engine=Engine([response(calls=tool_calls),response('done')])
     # Only the timeout case should hit the per-tool limit; the others get room for a loaded CI.
-    config={'per_tool_timeout':.05 if kind=='timeout' else 2,'max_output_chars':30,'deduplicate':kind=='dedup','max_parallel_tools':1}
+    config={'per_tool_timeout':.05 if kind=='timeout' else 2,'max_output_chars':600,'deduplicate':kind=='dedup','max_parallel_tools':1}
     result=await prepared_node(monkeypatch,engine,provider,stream=stream,agent_config=config)
-    async for _ in result.process(None): pass
+    events=[e async for e in result.process(None)]
     outputs=[m for m in engine.requests[1][0] if m['role']=='tool']
     assert [m['tool_call_id'] for m in outputs]==['first','second']
     if kind=='timeout':
         assert state['cancelled']
         assert all(json.loads(m['content'])['type']=='TimeoutError' for m in outputs)
     elif kind=='truncate':
-        assert all(m['content'].endswith('[TRUNCATED]') for m in outputs)
-        assert all(len(m['content'])==30+len('[TRUNCATED]') for m in outputs)
+        # An output over max_output_chars is never cut: the model gets the limit error with the sizes.
+        sent=[json.loads(m['content']) for m in outputs]
+        assert all(item['type']=='ToolOutputLimitError' for item in sent)
+        assert all((item['output_chars'],item['limit_chars'])==(1002,600) for item in sent)
+        assert all('x'*20 not in m['content'] for m in outputs)
+        # The caller sees it on the TOOL_RESULT frames.
+        results=[e['content']['data'] for e in events if e.get('type')=='debug'
+                 and e['content'].get('event_type')=='TOOL_RESULT']
+        assert [(r['tool_call_id'],r['output_limit_exceeded'],r['output_chars'],r['output_limit_chars'])
+                for r in results]==[('first',True,1002,600),('second',True,1002,600)]
     elif kind=='dedup':
         assert provider.calls==[3]
         assert all(json.loads(m['content'])==6 for m in outputs)
@@ -287,19 +297,6 @@ async def test_real_node_wall_deadline_cancels_provider(monkeypatch,stream):
     with pytest.raises(AgentBudgetExceeded,match='wall_clock_timeout'):
         async for _ in result.process(None): pass
     assert cancelled.is_set()
-
-
-def test_history_window_keeps_retained_chronology_without_mutating_input():
-    history=[{'role':'user','content':'old'},{'role':'assistant','content':'old answer'},
-             {'role':'user','content':'current'},
-             {'role':'assistant','content':None,'tool_calls':[call('existing',5)]},
-             {'role':'tool','tool_call_id':'existing','content':'10'}]
-    original=copy.deepcopy(history)
-    kept=apply_windowing(history,max_messages=3)
-    assert [m['role'] for m in kept]==['user','assistant','tool']
-    assert kept[0]['content']=='current'
-    assert kept[1]['tool_calls'][0]['id']==kept[2]['tool_call_id']=='existing'
-    assert history==original
 
 
 @pytest.mark.asyncio

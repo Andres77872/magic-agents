@@ -2,6 +2,7 @@
 from magic_agents.models.factory.Nodes.SkillsNodeModel import SkillsNodeModel
 from magic_agents.skills import SkillPromptBundle
 from .Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 
 class NodeSkills(Node):
@@ -19,3 +20,27 @@ class NodeSkills(Node):
 
     def _capture_internal_state(self):
         return {**super()._capture_internal_state(), 'skills': self._bundle.safe_summary()}
+
+
+def _create_skills(data, extra, context):
+    try:
+        validated = SkillsNodeModel(**data)
+    except (TypeError, ValueError):  # pydantic's ValidationError is a ValueError
+        # Skill definitions are private configuration: the error must not echo them.
+        raise ValueError('SKILL_PROMPT_INVALID: invalid embedded skill configuration') from None
+    return NodeSkills(**extra, data=validated)
+
+
+register_node(NodeDefinition(
+    type='skills',
+    title='Skills',
+    category='capabilities',
+    description='Embedded skills offered to an llm node.',
+    node_class=NodeSkills,
+    config_model=SkillsNodeModel,
+    factory=_create_skills,
+    hook_target=False,
+    outputs=(
+        Port(NodeSkills.DEFAULT_OUTPUT_HANDLE, T.SKILL, 'The skill catalog.', rename=('output',), name='skills'),
+    ),
+))

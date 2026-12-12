@@ -1,0 +1,225 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Make and edit images",
+    "description": "image_generate_hosted and image_edit_hosted as llm tools: generate_image makes an image on a queue (fal.ai's protocol) and edit_image changes one, each published to a file host (the provider's URL when that fails). Both return an object the model reads (url, prompt, width, height, media_type, duration_ms; the edit also source_image_url and provider_url); a failed job is the typed error the model reads ({\"error\", \"type\": \"ImageGenError\"}). Model role: assistant."
+  },
+  "nodes": [
+    {
+      "id": "in",
+      "type": "user_input"
+    },
+    {
+      "id": "models",
+      "type": "user_input",
+      "data": {
+        "input": "models",
+        "port": "JSON",
+        "default": {
+          "general": "openai/gpt-image-2.5/flare/text-to-image"
+        },
+        "description": "generate_image's models by name ({name: the queue's model id}); the first one the model may name is general."
+      }
+    },
+    {
+      "id": "edit_model",
+      "type": "user_input",
+      "data": {
+        "input": "edit_model",
+        "port": "TEXT",
+        "default": "openai/gpt-image-2.5/flare/edit",
+        "description": "edit_image's model id on the queue."
+      }
+    },
+    {
+      "id": "queue",
+      "type": "user_input",
+      "data": {
+        "input": "queue_endpoint",
+        "port": "TEXT",
+        "default": "https://queue.fal.run",
+        "description": "The image queue (fal.ai's; the key: FAL_AI_API_KEY, by env reference in the nodes' own headers)."
+      }
+    },
+    {
+      "id": "host",
+      "type": "user_input",
+      "data": {
+        "input": "upload_endpoint",
+        "port": "TEXT",
+        "default": "https://shr.arz.ai/file",
+        "description": "The file host the images are published to."
+      }
+    },
+    {
+      "id": "generate",
+      "type": "inner",
+      "data": {
+        "ref": "image_generate_hosted",
+        "tool_mode": true,
+        "tool_name": "generate_image",
+        "tool_description": "Make an image from a prompt. Returns its URL and size.",
+        "tool_parameters": {
+          "type": "object",
+          "required": [
+            "prompt"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string",
+              "description": "What the image shows, in English."
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "edit",
+      "type": "inner",
+      "data": {
+        "ref": "image_edit_hosted",
+        "tool_mode": true,
+        "tool_name": "edit_image",
+        "tool_description": "Change an image. Returns the new image's URL and size.",
+        "tool_parameters": {
+          "type": "object",
+          "required": [
+            "prompt",
+            "image_url"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string",
+              "description": "The change to make, in English."
+            },
+            "image_url": {
+              "type": "string",
+              "description": "The exact URL a tool returned."
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "model",
+      "type": "client",
+      "data": {
+        "ref": "assistant"
+      }
+    },
+    {
+      "id": "instructions",
+      "type": "text",
+      "data": {
+        "text": "Make the images the person asks for with generate_image, and change one with edit_image (the exact URL a tool returned). Reply with a short caption."
+      }
+    },
+    {
+      "id": "assistant",
+      "type": "llm",
+      "data": {
+        "stream": true
+      }
+    },
+    {
+      "id": "reply",
+      "type": "end",
+      "data": {
+        "output": "reply"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "use-model",
+      "source": "model",
+      "sourceHandle": "client",
+      "target": "assistant",
+      "targetHandle": "client"
+    },
+    {
+      "id": "instruct",
+      "source": "instructions",
+      "sourceHandle": "text",
+      "target": "assistant",
+      "targetHandle": "system"
+    },
+    {
+      "id": "ask",
+      "source": "in",
+      "sourceHandle": "message",
+      "target": "assistant",
+      "targetHandle": "message"
+    },
+    {
+      "id": "converse",
+      "source": "in",
+      "sourceHandle": "history",
+      "target": "assistant",
+      "targetHandle": "chat"
+    },
+    {
+      "id": "answer",
+      "source": "assistant",
+      "sourceHandle": "content",
+      "target": "reply",
+      "targetHandle": "input"
+    },
+    {
+      "id": "fix-models",
+      "source": "models",
+      "sourceHandle": "value",
+      "target": "generate",
+      "targetHandle": "models"
+    },
+    {
+      "id": "fix-edit-model",
+      "source": "edit_model",
+      "sourceHandle": "value",
+      "target": "edit",
+      "targetHandle": "model"
+    },
+    {
+      "id": "fix-queue-generate",
+      "source": "queue",
+      "sourceHandle": "value",
+      "target": "generate",
+      "targetHandle": "queue_endpoint"
+    },
+    {
+      "id": "fix-queue-edit",
+      "source": "queue",
+      "sourceHandle": "value",
+      "target": "edit",
+      "targetHandle": "queue_endpoint"
+    },
+    {
+      "id": "fix-host-generate",
+      "source": "host",
+      "sourceHandle": "value",
+      "target": "generate",
+      "targetHandle": "upload_endpoint"
+    },
+    {
+      "id": "fix-host-edit",
+      "source": "host",
+      "sourceHandle": "value",
+      "target": "edit",
+      "targetHandle": "upload_endpoint"
+    },
+    {
+      "id": "tool-generate",
+      "source": "generate",
+      "sourceHandle": "tool",
+      "target": "assistant",
+      "targetHandle": "tools"
+    },
+    {
+      "id": "tool-edit",
+      "source": "edit",
+      "sourceHandle": "tool",
+      "target": "assistant",
+      "targetHandle": "tools"
+    }
+  ]
+}

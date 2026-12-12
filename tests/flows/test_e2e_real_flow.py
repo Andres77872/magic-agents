@@ -320,7 +320,7 @@ class TestContractModeE2E:
                         "source": "input",
                         "target": "parser",
                         "sourceHandle": "handle_user_message",
-                        # Deliberately opaque so the mode has a diagnostic to handle.
+                        # A parser variable: a member of its variables port family.
                         "targetHandle": "legacy_input",
                     },
                     {
@@ -336,41 +336,15 @@ class TestContractModeE2E:
         )
 
     @pytest.mark.asyncio
-    async def test_warn_mode_attaches_and_surfaces_diagnostic_then_executes(self, caplog):
-        graph = self.build_graph("warn")
+    @pytest.mark.parametrize("mode", ["warn", "shadow", "off", "strict"])
+    async def test_version_1_contract_mode_is_dropped_and_the_graph_executes(self, mode, caplog):
+        # Graph JSON version 2 has no contract_config: validation always blocks
+        # at build, and the report keeps the remaining diagnostics. A version 1
+        # graph's mode is dropped by the migration.
+        graph = self.build_graph(mode)
 
         assert graph.contract_report.mode == "warn"
-        assert [d["code"] for d in graph.contract_report.diagnostics] == [
-            "PORT_TARGET_HANDLE_LEGACY"
-        ]
-        assert any("legacy_input" in record.message for record in caplog.records)
-
-        await collect_run_agent_results(graph)
-
-        assert graph.nodes["parser"].response == "mode=test"
-        assert graph.nodes["end"].response is not None
-    
-    @pytest.mark.asyncio
-    async def test_shadow_mode_attaches_without_logging_then_executes(self, caplog):
-        graph = self.build_graph("shadow")
-
-        assert graph.contract_report.mode == "shadow"
-        assert [d["code"] for d in graph.contract_report.diagnostics] == [
-            "PORT_TARGET_HANDLE_LEGACY"
-        ]
-        assert not any("legacy_input" in record.message for record in caplog.records)
-
-        await collect_run_agent_results(graph)
-
-        assert graph.nodes["parser"].response == "mode=test"
-        assert graph.nodes["end"].response is not None
-    
-    @pytest.mark.asyncio
-    async def test_off_mode_skips_diagnostics_then_executes(self, caplog):
-        graph = self.build_graph("off")
-
-        assert graph.contract_report.mode == "off"
-        assert graph.contract_report.diagnostics == []
+        assert [d["code"] for d in graph.contract_report.diagnostics] == ["GRAPH_FORMAT_V1_DEPRECATED"]
         assert not any("legacy_input" in record.message for record in caplog.records)
 
         await collect_run_agent_results(graph)

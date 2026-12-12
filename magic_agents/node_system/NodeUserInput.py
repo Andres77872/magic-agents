@@ -1,8 +1,10 @@
+import copy
 import logging
 from typing import Optional
 
 from magic_agents.models.factory.Nodes import UserInputNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, NodeMode, Port, PortType as T, field_nonblank, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,8 @@ class NodeUserInput(Node):
     DEFAULT_OUTPUT_USER_FILES = 'handle_user_files'
     DEFAULT_OUTPUT_USER_IMAGES = 'handle_user_images'
     DEFAULT_OUTPUT_CLIENT_EXTRAS = 'handle_client_extras'  # Client extras output handle
+    DEFAULT_OUTPUT_HISTORY = 'handle_user_history'  # The conversation before this turn
+    DEFAULT_OUTPUT_VALUE = 'handle_input_value'  # A named graph input's value
 
     def __init__(self, data: UserInputNodeModel, handles: Optional[dict] = None, **kwargs) -> None:
         """
@@ -35,6 +39,13 @@ class NodeUserInput(Node):
         self.files = data.files
         self.images = data.images
         self._extras = data.extras  # Client-provided extras
+        # The conversation before this turn (build(..., history_messages=...), or
+        # the inner node's history input); emitted on the history port.
+        self._history = list(data.history_messages or [])
+        # A named graph input emits only its value (build() resolved it).
+        self._input_name = data.input
+        self._input_port = data.port
+        self._value = data.value
         
         # Session configuration from validated model
         self._session_id = data.session_id
@@ -46,6 +57,7 @@ class NodeUserInput(Node):
         self.HANDLER_USER_FILES = handles.get('user_files', handles.get('files', self.DEFAULT_OUTPUT_USER_FILES))
         self.HANDLER_USER_IMAGES = handles.get('user_images', handles.get('images', self.DEFAULT_OUTPUT_USER_IMAGES))
         self.HANDLER_CLIENT_EXTRAS = handles.get('client_extras', self.DEFAULT_OUTPUT_CLIENT_EXTRAS)
+        self.HANDLER_HISTORY = handles.get('history', self.DEFAULT_OUTPUT_HISTORY)
 
     async def process(self, chat_log):
         """
@@ -60,6 +72,10 @@ class NodeUserInput(Node):
         Args:
             chat_log: ModelAgentRunLog with id_chat for session context
         """
+        if self._input_name is not None:
+            logger.info("NodeUserInput:%s emitting named input '%s'", self.node_id, self._input_name)
+            yield self.yield_static(self._value, content_type=self.DEFAULT_OUTPUT_VALUE)
+            return
         # Use external session_id from configuration if provided
         if self._session_id:
             chat_log.id_chat = self._session_id
@@ -93,6 +109,9 @@ class NodeUserInput(Node):
         # Always yield client extras: a request without extras (and no default)
         # gives {}, so nodes wired to this output never wait for the input timeout.
         yield self.yield_static(self._extras if self._extras is not None else {}, content_type=self.HANDLER_CLIENT_EXTRAS)
+        # The conversation before this turn, always ([] without one): a node
+        # wired to it never waits. A copy, so a consumer cannot change it.
+        yield self.yield_static(copy.deepcopy(self._history), content_type=self.HANDLER_HISTORY)
 
     def _capture_internal_state(self):
         """Capture UserInput-specific internal state for debugging."""
@@ -109,3 +128,39 @@ class NodeUserInput(Node):
         state['session_required'] = self._session_required
         
         return state
+
+register_node(NodeDefinition(
+    type='user_input',
+    title='User input',
+    category='input_output',
+    description="Entry point of the graph: emits the request's message, files, images and client extras.",
+    node_class=NodeUserInput,
+    config_model=UserInputNodeModel,
+    outputs=(
+        Port(NodeUserInput.DEFAULT_OUTPUT_USER_MESSAGE, T.TEXT, 'The request message.',
+             rename=('user_message', 'message'), name='message'),
+        Port(NodeUserInput.DEFAULT_OUTPUT_USER_FILES, T.FILE, 'File descriptors sent with the request.',
+             rename=('user_files', 'files'), name='files'),
+        Port(NodeUserInput.DEFAULT_OUTPUT_USER_IMAGES, T.IMAGE, 'Images sent with the request.',
+             rename=('user_images', 'images'), name='images'),
+        Port(NodeUserInput.DEFAULT_OUTPUT_CLIENT_EXTRAS, T.JSON, 'Client extras ({} when none were sent).',
+             rename=('client_extras',), name='extras'),
+        Port(NodeUserInput.DEFAULT_OUTPUT_HISTORY, T.MESSAGES,
+             "The conversation before this turn, as role/content messages ([] when there is none): "
+             "build(..., history_messages=...) for the top graph, the inner node's history input for a "
+             "subgraph. Connect it to an llm's chat input for a multi-turn model or a tool continuation.",
+             rename=('history',), name='history'),
+    ),
+    modes=(
+        NodeMode('named', field_nonblank('input'),
+                 'input: a named graph input. It emits the value passed as build(..., inputs={name: value}), '
+                 'or its default, typed by port.',
+                 outputs=(
+                     Port(NodeUserInput.DEFAULT_OUTPUT_VALUE, T.ANY, "The input's value, of the declared type.",
+                          name='value', type_field='port'),
+                 )),
+    ),
+    field_aliases={'content': 'text', 'message': 'text'},
+    # build() sets images, value and history_messages from the request; template was never read.
+    v1_only_fields=('images', 'template', 'value', 'history_messages'),
+))

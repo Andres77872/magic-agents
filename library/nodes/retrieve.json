@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "metadata": {
+      "id": "retrieve",
+      "title": "Retrieve",
+      "description": "Find the stored passages closest to a query: embed the query with an OpenAI-compatible embeddings endpoint, then query a Qdrant collection (its points/query endpoint) with that vector and return the store's answer (result.points: id, score, payload)."
+  },
+  "nodes": [
+    {"id": "query", "type": "user_input", "data": {"input": "query", "port": "TEXT", "description": "What to look for."}},
+    {"id": "embedding_endpoint", "type": "user_input", "data": {"input": "embedding_endpoint", "port": "TEXT", "description": "The embeddings endpoint URL (OpenAI-compatible, for example .../v1/embeddings)."}},
+    {"id": "embedding_model", "type": "user_input", "data": {"input": "embedding_model", "port": "TEXT", "description": "The embedding model: the one the collection's vectors were made with."}},
+    {"id": "embedding_headers", "type": "user_input", "data": {"input": "embedding_headers", "port": "JSON", "default": {}, "description": "HTTP headers for the embeddings endpoint (for example Authorization). Optional."}},
+    {"id": "search_endpoint", "type": "user_input", "data": {"input": "search_endpoint", "port": "TEXT", "description": "The collection's points query URL (Qdrant: .../collections/<name>/points/query)."}},
+    {"id": "search_headers", "type": "user_input", "data": {"input": "search_headers", "port": "JSON", "default": {}, "description": "HTTP headers for the store (for example Qdrant's api-key). Optional."}},
+    {"id": "limit", "type": "user_input", "data": {"input": "limit", "port": "JSON", "default": 5, "description": "How many passages to return. Default 5."}},
+    {"id": "vector_name", "type": "user_input", "data": {"input": "vector_name", "port": "TEXT", "required": false, "description": "The named vector to search (Qdrant's using), for a collection with several. Optional."}},
+    {"id": "filter", "type": "user_input", "data": {"input": "filter", "port": "JSON", "required": false, "description": "A Qdrant filter on the payload (must / should / must_not conditions). Optional."}},
+    {"id": "embed-request", "type": "parser", "data": {"text": "{\"model\": {{ model | tojson }}, \"input\": {{ query | tojson }}}"}},
+    {"id": "embed", "type": "fetch", "data": {"method": "POST"}},
+    {"id": "search-request", "type": "parser", "data": {"text": "{\"query\": {{ embedded.data[0].embedding | tojson }}, \"limit\": {{ limit | tojson }}, \"with_payload\": true{% if vector_name %}, \"using\": {{ vector_name | tojson }}{% endif %}{% if where %}, \"filter\": {{ where | tojson }}{% endif %}}"}},
+    {"id": "search", "type": "fetch", "data": {"method": "POST"}},
+    {"id": "results", "type": "end", "data": {"output": "results"}}
+  ],
+  "edges": [
+    {"id": "embed-model", "source": "embedding_model", "sourceHandle": "value", "target": "embed-request", "targetHandle": "model"},
+    {"id": "embed-query", "source": "query", "sourceHandle": "value", "target": "embed-request", "targetHandle": "query"},
+    {"id": "embed-to", "source": "embedding_endpoint", "sourceHandle": "value", "target": "embed", "targetHandle": "url"},
+    {"id": "embed-headers", "source": "embedding_headers", "sourceHandle": "value", "target": "embed", "targetHandle": "headers"},
+    {"id": "embed-body", "source": "embed-request", "sourceHandle": "text", "target": "embed", "targetHandle": "json_data"},
+    {"id": "vector", "source": "embed", "sourceHandle": "response", "target": "search-request", "targetHandle": "embedded"},
+    {"id": "search-limit", "source": "limit", "sourceHandle": "value", "target": "search-request", "targetHandle": "limit"},
+    {"id": "search-vector-name", "source": "vector_name", "sourceHandle": "value", "target": "search-request", "targetHandle": "vector_name"},
+    {"id": "search-filter", "source": "filter", "sourceHandle": "value", "target": "search-request", "targetHandle": "where"},
+    {"id": "search-to", "source": "search_endpoint", "sourceHandle": "value", "target": "search", "targetHandle": "url"},
+    {"id": "search-headers", "source": "search_headers", "sourceHandle": "value", "target": "search", "targetHandle": "headers"},
+    {"id": "search-body", "source": "search-request", "sourceHandle": "text", "target": "search", "targetHandle": "json_data"},
+    {"id": "found", "source": "search", "sourceHandle": "response", "target": "results", "targetHandle": "input"}
+  ]
+}

@@ -92,15 +92,15 @@ class MCPServerConfig(BaseModel):
 
 class McpNodeModel(BaseNodeModel):
     """MCP node configuration for graph JSON.
-    
-    Each MCP node connects to one MCP server and exposes discovered tools
-    to downstream LLM nodes via MCPToolBundle.
-    
-    In v1, the servers list should have exactly one item (single server per node).
+
+    An MCP node connects to exactly one MCP server and exposes its discovered
+    tools to downstream LLM nodes via MCPToolBundle. ``servers`` is a list of
+    one: ``validate_spec`` refuses another count (``MCP_SERVER_COUNT``; a
+    version 1 graph keeps building and the node fails when it runs).
     """
-    
-    servers: list[MCPServerConfig] = Field(..., min_length=1)
-    
+
+    servers: list[MCPServerConfig] = Field(..., min_length=1, json_schema_extra={'maxItems': 1})
+
     @model_validator(mode='before')
     @classmethod
     def validate_servers_not_empty(cls, data: Any) -> Any:
@@ -110,5 +110,5 @@ class McpNodeModel(BaseNodeModel):
             if servers is None or (isinstance(servers, list) and len(servers) == 0):
                 raise ValueError("servers list must contain at least one server configuration")
         return data
-    
+
     # Note: server.instructions from MCP init response are ignored (deferred)

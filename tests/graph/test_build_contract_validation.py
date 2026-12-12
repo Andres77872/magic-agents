@@ -105,8 +105,10 @@ class TestContractConfigModeDrivesValidation:
         # Note: In warn mode, opaque handles pass with warning
         assert len(graph.contract_report.diagnostics) > 0
 
-    def test_shadow_mode_computes_no_surface(self):
-        """shadow mode must compute diagnostics but not surface them."""
+    @pytest.mark.parametrize('mode', ['shadow', 'off', 'strict'])
+    def test_version_1_contract_mode_is_dropped(self, mode):
+        """Graph JSON version 2 has no contract_config (validation always runs and
+        blocks a version 2 graph); the migration drops a version 1 graph's mode."""
         graph_json = {
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
@@ -115,36 +117,14 @@ class TestContractConfigModeDrivesValidation:
             'edges': [
                 {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'unknown_xyz'},
             ],
-            'contract_config': {'mode': 'shadow'},
+            'contract_config': {'mode': mode},
         }
-        
-        graph = build(graph_json, message="test")
-        
-        # Should have contract_report
-        assert graph.contract_report is not None
-        assert graph.contract_report.mode == "shadow"
-        # Diagnostics should be computed (attached to report)
-        # but not surfaced as warnings
 
-    def test_off_mode_skips_validation(self):
-        """off mode must skip all contract validation."""
-        graph_json = {
-            'nodes': [
-                {'id': 'input', 'type': 'user_input', 'data': {}},
-                {'id': 'llm', 'type': 'llm', 'data': {}},
-            ],
-            'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'any_random_handle'},
-            ],
-            'contract_config': {'mode': 'off'},
-        }
-        
         graph = build(graph_json, message="test")
-        
-        # Should have contract_report with empty diagnostics
-        assert graph.contract_report is not None
-        assert graph.contract_report.mode == "off"
-        assert len(graph.contract_report.diagnostics) == 0
+
+        assert graph.contract_report.mode == "warn"
+        codes = [d.get('code') for d in graph.contract_report.diagnostics]
+        assert 'PORT_TARGET_HANDLE_UNKNOWN' in codes and codes[-1] == 'GRAPH_FORMAT_V1_DEPRECATED'
 
 
 class TestRunAllValidationsIncludesTargetFanIn:
@@ -439,8 +419,8 @@ class TestBackwardCompatibility:
         assert graph is not None
         # Original: 4 nodes (input, client, llm, end) + void node = 5
         assert len(graph.nodes) == 5
-        # Original: 3 edges + void edge = 4
-        assert len(graph.edges) == 4
+        # Original: 3 edges + the migrated input.history -> llm.chat edge + void edge = 5
+        assert len(graph.edges) == 5
         
         # Must have contract report
         assert graph.contract_report is not None

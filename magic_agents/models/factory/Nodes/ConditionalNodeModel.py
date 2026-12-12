@@ -12,6 +12,7 @@ from typing import Annotated, Optional, Dict, List, Literal, Union
 import jinja2
 from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict, JsonValue
 from magic_agents.util.env_resolver import ENV_PLACEHOLDER_PATTERN
+from magic_agents.models.factory.Nodes.NodePolicy import NodePolicy
 
 
 Description = Union[str, Dict[str, JsonValue], List[JsonValue]]
@@ -118,6 +119,7 @@ class ConditionalNodeModel(BaseModel):
     """
     model_config = ConfigDict(extra='forbid')  # Reject unknown fields - strict validation
 
+    policy: Optional[NodePolicy] = None  # timeout, retry, on_error (NodePolicy.py)
     evaluation_mode: Literal['jinja', 'llm', 'jev'] = Field(
         default='jinja', description='Exact routing, or Jev-compatible typed judgments followed by deterministic routing'
     )

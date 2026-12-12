@@ -1,0 +1,293 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "page_read",
+    "title": "Read a scraped page",
+    "description": "Read the pages web_scrape saved in this conversation (store node, \"page/\" keys); never downloads. With a url: its text from offset, at most limit characters (max_chars at most), or with a query the passages around each match. Without a url: the saved pages, or with a query the matches in all of them. Returns one JSON text: ok, url, content (wrapped as untrusted web content), offset, limit, returned_chars, total_chars, next_offset and is_truncated, snippets, resources; a page not scraped is error_code resource_not_scraped_in_session with next_action call_scrape. Needs a store backend (build(..., store=...))."
+  },
+  "nodes": [
+    {
+      "id": "url",
+      "type": "user_input",
+      "data": {
+        "input": "url",
+        "port": "JSON",
+        "required": false,
+        "description": "Optional URL already scraped in this conversation; without it, read lists or searches every saved page."
+      }
+    },
+    {
+      "id": "limit",
+      "type": "user_input",
+      "data": {
+        "input": "limit",
+        "port": "JSON",
+        "required": false,
+        "description": "Optional character limit for output (at most max_chars); with a query, the most snippets."
+      }
+    },
+    {
+      "id": "offset",
+      "type": "user_input",
+      "data": {
+        "input": "offset",
+        "port": "JSON",
+        "default": 0,
+        "description": "Unicode character offset; defaults to 0."
+      }
+    },
+    {
+      "id": "query",
+      "type": "user_input",
+      "data": {
+        "input": "query",
+        "port": "JSON",
+        "required": false,
+        "description": "Optional search over saved extracted text only."
+      }
+    },
+    {
+      "id": "max_chars",
+      "type": "user_input",
+      "data": {
+        "input": "max_chars",
+        "port": "JSON",
+        "default": 12000,
+        "description": "The most characters one read returns (the reader model's context): a longer read returns this many and says next_offset. Default 12000."
+      }
+    },
+    {
+      "id": "plan",
+      "type": "parser",
+      "data": {
+        "text": "{%- set limit_ok = limit is none or (limit is number and limit is not boolean and limit == limit | int and limit >= 1) -%}{%- set offset_ok = offset is number and offset is not boolean and offset == offset | int and offset >= 0 -%}{%- if not (limit_ok and offset_ok and (query is none or query is string) and (url is none or url is string)) -%}{{ {'route': 'bad', 'url': url} | tojson }}{%- else -%}{%- set most = max_chars | int -%}{%- set lim = most if limit is none else [limit | int, most] | min -%}{%- set q = query.strip() if query is string and query.strip() else none -%}{%- if url -%}{%- set u = url -%}{%- set c = namespace(state='invalid', url=none, hash=none) -%}{%- set parts = u | urlsplit if u is string else none -%}{%- if u is string and u and not (u | regex_findall('[\\x00-\\x1f\\x7f]')) and parts and parts.scheme in ['http', 'https'] and parts.netloc and parts.hostname -%}{%- set info = parts.netloc.rpartition('@')[0] -%}{%- set host = parts.hostname.rstrip('.') -%}{%- set labels = host.split('.') -%}{%- if info.partition(':')[0] or info.partition(':')[2] or '@' in info -%}{%- set c.state = 'blocked' -%}{%- elif not host or not host.isascii() or ('' not in labels and (labels | map('length') | max) < 64) -%}{%- set name = host.lower() if host.isascii() else host.encode('idna').decode('ascii').lower() -%}{%- set netloc = name if parts.port in [none, (443 if parts.scheme == 'https' else 80)] else name ~ ':' ~ parts.port -%}{%- set decoded = (parts.path or '/') | urlunquote -%}{%- set p = namespace(segments=[]) -%}{%- for segment in decoded.split('/') -%}{%- if segment == '..' -%}{%- set p.segments = p.segments[:-1] -%}{%- elif segment not in ['', '.'] -%}{%- set p.segments = p.segments + [segment] -%}{%- endif -%}{%- endfor -%}{%- set path = ('//' if decoded.startswith('//') and not decoded.startswith('///') else '/') ~ (p.segments | join('/')) -%}{%- if decoded.endswith('/') and not path.endswith('/') -%}{%- set path = path ~ '/' -%}{%- endif -%}{%- set c.url = parts.scheme ~ '://' ~ netloc ~ (path | urlquote('/%:@')) ~ ('?' ~ parts.query if parts.query else '') -%}{%- set c.hash = c.url | sha256 -%}{%- set c.state = 'ok' -%}{%- endif -%}{%- endif -%}{%- if c.state != 'ok' -%}{{ {'route': 'bad_url', 'state': c.state, 'url': url} | tojson }}{%- else -%}{{ {'route': 'url', 'url': url, 'key': 'page/' ~ c.hash, 'limit': lim, 'offset': offset | int, 'query': q} | tojson }}{%- endif -%}{%- elif q -%}{{ {'route': 'search', 'limit': lim, 'query': q} | tojson }}{%- else -%}{{ {'route': 'list', 'limit': lim} | tojson }}{%- endif -%}{%- endif -%}"
+      }
+    },
+    {
+      "id": "route",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "url",
+          "search",
+          "list",
+          "bad",
+          "bad_url"
+        ]
+      }
+    },
+    {
+      "id": "page_key",
+      "type": "parser",
+      "data": {
+        "text": "{{ args.key }}"
+      }
+    },
+    {
+      "id": "page",
+      "type": "store",
+      "data": {
+        "operation": "get"
+      }
+    },
+    {
+      "id": "by_url",
+      "type": "parser",
+      "data": {
+        "text": "{%- set _ = missing -%}{%- set record = (page | fromjson) if page is string else none -%}{%- if record is not mapping -%}{%- set out = {'ok': false, 'url': args.url, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'error_code': 'resource_not_scraped_in_session', 'message': 'This URL has not been downloaded in this chat session. Call scrape with this URL first, then call read.', 'next_action': 'call_scrape'} -%}{%- else -%}{%- set text = record.text -%}{%- set where = record.url or record.canonical_url or record.requested_url or args.url -%}{%- if args.query -%}{%- set q = args.query -%}{%- set most = args.limit -%}{%- set f = namespace(at=0, out=[]) -%}{%- set needle = q.lower() -%}{%- for part in text.lower().split(needle)[:-1] -%}{%- set found = f.at + part | length -%}{%- if f.out | length < most -%}{%- set start = [0, found - 80] | max -%}{%- set end = [text | length, found + q | length + 80] | min -%}{%- set f.out = f.out + [{'url': where, 'title': record.title, 'char_start': start, 'char_end': end, 'text': text[start:end]}] -%}{%- endif -%}{%- set f.at = found + needle | length -%}{%- endfor -%}{%- if f.out -%}{%- set out = {'ok': true, 'url': where, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'snippets': f.out, 'limit': args.limit, 'total_chars': text | length} -%}{%- else -%}{%- set out = {'ok': false, 'url': args.url, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'error_code': 'no_matches', 'message': \"No matches were found in the current chat session's downloaded resources.\"} -%}{%- endif -%}{%- else -%}{%- set content = text[args.offset:args.offset + args.limit] -%}{%- set following = args.offset + content | length -%}{%- set out = {'ok': true, 'url': where, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'content': '--- BEGIN UNTRUSTED WEB CONTENT ---\\n' ~ content ~ '\\n--- END UNTRUSTED WEB CONTENT ---', 'offset': args.offset, 'limit': args.limit, 'returned_chars': content | length, 'total_chars': text | length, 'is_truncated': following < text | length} -%}{%- if following < text | length -%}{%- set _ = out.update({'next_offset': following}) -%}{%- endif -%}{%- endif -%}{%- endif -%}{{ out | tojson(sort_keys=true, ensure_ascii=false) }}"
+      }
+    },
+    {
+      "id": "prefix",
+      "type": "parser",
+      "data": {
+        "text": "{%- set _ = args -%}page/"
+      }
+    },
+    {
+      "id": "saved",
+      "type": "store",
+      "data": {
+        "operation": "entries"
+      }
+    },
+    {
+      "id": "over_pages",
+      "type": "parser",
+      "data": {
+        "text": "{%- set records = entries.values() | map('fromjson') | select('mapping') | sort(attribute='scraped_at') | list -%}{%- set listed = [] -%}{%- for record in records -%}{%- set _ = listed.append({'url': record.url or record.canonical_url or record.requested_url, 'title': record.title, 'status': record.status, 'char_length': record.char_length, 'content_key': record.content_key}) -%}{%- endfor -%}{%- if args.route == 'list' -%}{%- set out = {'ok': true, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'resources': listed[:args.limit], 'limit': args.limit} -%}{%- else -%}{%- set q = args.query -%}{%- set g = namespace(out=[]) -%}{%- for record in records -%}{%- if g.out | length < args.limit and record.status in ['ready', 'cache_hit', 'already_registered'] and record.text -%}{%- set text = record.text -%}{%- set where = record.url or record.canonical_url or record.requested_url -%}{%- set most = [1, args.limit - g.out | length] | max -%}{%- set f = namespace(at=0, out=[]) -%}{%- set needle = q.lower() -%}{%- for part in text.lower().split(needle)[:-1] -%}{%- set found = f.at + part | length -%}{%- if f.out | length < most -%}{%- set start = [0, found - 80] | max -%}{%- set end = [text | length, found + q | length + 80] | min -%}{%- set f.out = f.out + [{'url': where, 'title': record.title, 'char_start': start, 'char_end': end, 'text': text[start:end]}] -%}{%- endif -%}{%- set f.at = found + needle | length -%}{%- endfor -%}{%- set g.out = g.out + f.out -%}{%- endif -%}{%- endfor -%}{%- if g.out -%}{%- set out = {'ok': true, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'snippets': g.out[:args.limit], 'limit': args.limit} -%}{%- else -%}{%- set out = {'ok': false, 'resources': [], 'snippets': [], 'offset': 0, 'returned_chars': 0, 'total_chars': 0, 'is_truncated': false, 'retryable': false, 'resources': listed[:args.limit], 'limit': args.limit, 'error_code': 'no_matches', 'message': \"No matches were found in the current chat session's downloaded resources.\"} -%}{%- endif -%}{%- endif -%}{{ out | tojson(sort_keys=true, ensure_ascii=false) }}"
+      }
+    },
+    {
+      "id": "render",
+      "type": "parser",
+      "data": {
+        "text": "{%- if by_url is string -%}{{ by_url }}{%- elif pages is string -%}{{ pages }}{%- elif early.route == 'bad' -%}{%- set out = {'ok': false, 'error_code': 'BROWSING_INTERNAL_ERROR', 'message': 'Browsing failed with an internal error.', 'retryable': false} -%}{%- if early.url is not none -%}{%- set _ = out.update({'url': early.url}) -%}{%- endif -%}{{ out | tojson(sort_keys=true, ensure_ascii=false) }}{%- elif early.state == 'blocked' -%}{{ {'ok': false, 'error_code': 'BROWSING_URL_BLOCKED', 'message': 'The URL was blocked by browsing safety policy.', 'retryable': false, 'url': early.url} | tojson(sort_keys=true, ensure_ascii=false) }}{%- else -%}{{ {'ok': false, 'error_code': 'BROWSING_INVALID_URL', 'message': 'The URL is invalid for browsing.', 'retryable': false, 'url': early.url} | tojson(sort_keys=true, ensure_ascii=false) }}{%- endif -%}"
+      }
+    },
+    {
+      "id": "result",
+      "type": "end",
+      "data": {
+        "output": "result"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "plan-url",
+      "source": "url",
+      "sourceHandle": "value",
+      "target": "plan",
+      "targetHandle": "url"
+    },
+    {
+      "id": "plan-limit",
+      "source": "limit",
+      "sourceHandle": "value",
+      "target": "plan",
+      "targetHandle": "limit"
+    },
+    {
+      "id": "plan-offset",
+      "source": "offset",
+      "sourceHandle": "value",
+      "target": "plan",
+      "targetHandle": "offset"
+    },
+    {
+      "id": "plan-query",
+      "source": "query",
+      "sourceHandle": "value",
+      "target": "plan",
+      "targetHandle": "query"
+    },
+    {
+      "id": "plan-max",
+      "source": "max_chars",
+      "sourceHandle": "value",
+      "target": "plan",
+      "targetHandle": "max_chars"
+    },
+    {
+      "id": "planned",
+      "source": "plan",
+      "sourceHandle": "text",
+      "target": "route",
+      "targetHandle": "input"
+    },
+    {
+      "id": "url-key",
+      "source": "route",
+      "sourceHandle": "url",
+      "target": "page_key",
+      "targetHandle": "args"
+    },
+    {
+      "id": "lookup",
+      "source": "page_key",
+      "sourceHandle": "text",
+      "target": "page",
+      "targetHandle": "key"
+    },
+    {
+      "id": "url-args",
+      "source": "route",
+      "sourceHandle": "url",
+      "target": "by_url",
+      "targetHandle": "args"
+    },
+    {
+      "id": "url-page",
+      "source": "page",
+      "sourceHandle": "value",
+      "target": "by_url",
+      "targetHandle": "page"
+    },
+    {
+      "id": "url-missing",
+      "source": "page",
+      "sourceHandle": "missing",
+      "target": "by_url",
+      "targetHandle": "missing"
+    },
+    {
+      "id": "search-prefix",
+      "source": "route",
+      "sourceHandle": "search",
+      "target": "prefix",
+      "targetHandle": "args"
+    },
+    {
+      "id": "list-prefix",
+      "source": "route",
+      "sourceHandle": "list",
+      "target": "prefix",
+      "targetHandle": "args"
+    },
+    {
+      "id": "pages-prefix",
+      "source": "prefix",
+      "sourceHandle": "text",
+      "target": "saved",
+      "targetHandle": "prefix"
+    },
+    {
+      "id": "search-args",
+      "source": "route",
+      "sourceHandle": "search",
+      "target": "over_pages",
+      "targetHandle": "args"
+    },
+    {
+      "id": "list-args",
+      "source": "route",
+      "sourceHandle": "list",
+      "target": "over_pages",
+      "targetHandle": "args"
+    },
+    {
+      "id": "pages-entries",
+      "source": "saved",
+      "sourceHandle": "entries",
+      "target": "over_pages",
+      "targetHandle": "entries"
+    },
+    {
+      "id": "render-url",
+      "source": "by_url",
+      "sourceHandle": "text",
+      "target": "render",
+      "targetHandle": "by_url"
+    },
+    {
+      "id": "render-pages",
+      "source": "over_pages",
+      "sourceHandle": "text",
+      "target": "render",
+      "targetHandle": "pages"
+    },
+    {
+      "id": "render-bad",
+      "source": "route",
+      "sourceHandle": "bad",
+      "target": "render",
+      "targetHandle": "early"
+    },
+    {
+      "id": "render-bad-url",
+      "source": "route",
+      "sourceHandle": "bad_url",
+      "target": "render",
+      "targetHandle": "early"
+    },
+    {
+      "id": "rendered",
+      "source": "render",
+      "sourceHandle": "text",
+      "target": "result",
+      "targetHandle": "input"
+    }
+  ]
+}

@@ -28,7 +28,6 @@ import pytest
 
 from magic_agents.models.factory.Nodes.ChatNodeModel import ChatNodeModel
 from magic_agents.node_system.NodeChat import NodeChat
-from magic_agents.node_system.utils import estimate_tokens
 
 
 class MockChatLog:
@@ -511,14 +510,13 @@ class TestPersistedHistoryArchitectureAsync:
 
 @pytest.mark.asyncio
 class TestChatWindowingIntegration:
-    """Integration tests for STM windowing in full NodeChat pipeline.
+    """The message window of a chat node, through the full NodeChat pipeline.
 
-    Verifies that ``apply_windowing()`` is correctly invoked between the
-    5-slot merge and the yield in ``NodeChat.process()``.  These tests
-    exercise the full pipeline: Slot 1 (history) → Slot 2 (runtime) →
-    Slot 3 (custom) → Slot 4 (system) → Slot 5 (user) → Windowing.
-
-    See spec X5 and tasks 6.2 for the complete scenario list.
+    Slot 1 (history) → Slot 2 (runtime) → Slot 3 (custom) → Slot 4 (system)
+    → Slot 5 (user). The chat keeps every message and carries ``max_messages``;
+    magic-llm's ModelChat applies it when the request is sent
+    (``get_messages()``): whole older turns left out, system messages and the
+    current turn always sent, the current user message counted.
     """
 
     # ------------------------------------------------------------------
@@ -538,11 +536,7 @@ class TestChatWindowingIntegration:
     # ------------------------------------------------------------------
 
     async def test_full_pipeline_windowing(self):
-        """50 msgs │ max_messages=10 → ≤10 non-system msgs.
-
-        Post-merge windowing reduces yielded message count to the
-        configured max_messages limit. (N1, X5)
-        """
+        """50 msgs │ max_messages=10 → the request carries 10 non-system msgs, whole turns."""
         history: list[dict] = []
         for i in range(25):
             history.append({"role": "user", "content": f"History message {i}"})
@@ -563,12 +557,14 @@ class TestChatWindowingIntegration:
         chat = self._extract_chat(outputs)
         assert chat is not None, "No ModelChat output found"
 
-        messages = chat.messages
+        assert chat.max_messages == 10
+        assert len(chat.messages) == 51  # the chat keeps every message
+        messages = chat.get_messages()
         non_system = [m for m in messages if m.get("role") != "system"]
 
-        # The newest 9 history messages plus the current turn.
-        assert len(non_system) == 10
-        assert non_system[0]["content"] == "History response 20"
+        # The current turn and the newest whole turns that fit: 1 + 4 x 2.
+        assert len(non_system) == 9
+        assert non_system[0]["content"] == "History message 21"
 
         # Last message must be the user's current turn (Slot 5)
         assert messages[-1]["role"] == "user"
@@ -603,7 +599,7 @@ class TestChatWindowingIntegration:
         chat = self._extract_chat(outputs)
         assert chat is not None, "No ModelChat output found"
 
-        messages = chat.messages
+        messages = chat.get_messages()
 
         # System message MUST be present (W2)
         system_msgs = [m for m in messages if m.get("role") == "system"]
@@ -663,7 +659,13 @@ class TestChatWindowingIntegration:
         chat = self._extract_chat(outputs)
         assert chat is not None, "No ModelChat output found"
 
-        messages = chat.messages
+        # Three: the weather turn (three messages) does not fit beside the
+        # current turn and the "Thanks!" turn, so it is left out whole.
+        assert [m["content"] for m in chat.get_messages()] == ["Thanks!", "Current question"]
+
+        # Five: it fits, whole.
+        chat.max_messages = 5
+        messages = chat.get_messages()
         tool_calls_msgs = [m for m in messages if m.get("tool_calls")]
         tool_result_msgs = [m for m in messages if m.get("role") == "tool"]
 
@@ -697,30 +699,15 @@ class TestChatWindowingIntegration:
         messages = chat.messages
         assert [m["content"] for m in messages] == [f"M{i}" for i in range(50)] + ["More data?"]
 
-    async def test_max_input_tokens_applied(self, monkeypatch):
-        """Token budget enforced post-merge.
-
-        When max_input_tokens is below total, output must fit
-        within budget. (W5, X5, N1)
-        """
-        class LocalEncoding:
-            def encode(self, value):
-                return str(value).split()
-
-        monkeypatch.setattr(
-            "magic_agents.node_system.utils._get_encoding",
-            lambda: LocalEncoding(),
-        )
+    async def test_max_input_tokens_travels_with_the_chat_and_is_applied_when_sent(self):
+        """The chat keeps every message and carries the token budget; ModelChat
+        applies it when the request is sent, leaving out whole older turns."""
         history = [{"role": "user", "content": f"M{i}"} for i in range(50)]
-
-        full_list = history + [{"role": "user", "content": "Latest"}]
-        total_tokens = estimate_tokens(full_list)
-        budget = total_tokens // 4
 
         model = ChatNodeModel(
             history_messages=history,
             messages_append_mode=True,
-            max_input_tokens=budget,
+            max_input_tokens=60,
         )
         node = NodeChat(data=model)
         node.inputs[node.INPUT_HANDLER_USER_MESSAGE] = "Latest"
@@ -731,15 +718,13 @@ class TestChatWindowingIntegration:
 
         chat = self._extract_chat(outputs)
         assert chat is not None, "No ModelChat output found"
+        assert chat.max_input_tokens == 60
+        assert [m["content"] for m in chat.messages] == [f"M{i}" for i in range(50)] + ["Latest"]
 
-        messages = chat.messages
-        output_tokens = estimate_tokens(messages)
-
-        assert output_tokens <= budget, (
-            f"Expected ≤{budget} tokens, got {output_tokens}"
-        )
-        assert messages[-1]["role"] == "user"
-        assert "Latest" in str(messages[-1].get("content", ""))
+        sent = [m["content"] for m in chat.get_messages()]
+        assert 1 < len(sent) < 51
+        # The newest whole messages, unchanged, ending with the current turn.
+        assert sent == ([f"M{i}" for i in range(50)] + ["Latest"])[-len(sent):]
 
     async def test_messages_append_mode_with_windowing(self):
         """APPEND mode with runtime messages + windowing.
@@ -765,24 +750,17 @@ class TestChatWindowingIntegration:
         chat = self._extract_chat(outputs)
         assert chat is not None, "No ModelChat output found"
 
-        messages = chat.messages
+        messages = chat.get_messages()
         non_system = [m for m in messages if m.get("role") != "system"]
 
-        assert len(non_system) <= 5, (
-            f"Expected ≤5 non-system messages, got {len(non_system)}"
-        )
-        assert "Final" in str(messages[-1].get("content", ""))
+        assert [m["content"] for m in non_system] == ["NEW11", "NEW12", "NEW13", "NEW14", "Final"]
 
     # ------------------------------------------------------------------
     # Diagnostics verification
     # ------------------------------------------------------------------
 
     async def test_diagnostics_after_windowing(self):
-        """_capture_internal_state reports correct windowing stats.
-
-        After process() with max_messages=10 on 50 history msgs,
-        diagnostics show accurate counts.  (N3)
-        """
+        """_capture_internal_state reports the window the chat carries."""
         history = [{"role": "user", "content": f"M{i}"} for i in range(50)]
 
         model = ChatNodeModel(
@@ -802,18 +780,11 @@ class TestChatWindowingIntegration:
         assert state["max_messages"] == 10
         assert state["max_input_tokens"] is None
         assert state["truncation_strategy"] == "tail"
-        assert state["windowing_applied"] is True
-        assert state["messages_before_windowing"] == 51  # 50 history + 1 user
-        assert state["messages_after_windowing"] == 10
-        assert state["messages_discarded"] == 41
-        assert state["total_tokens_estimated"] is None
+        assert state["message_window"] == 10
+        assert state["messages_count"] == 51  # 50 history + 1 user, all kept by the chat
 
     async def test_diagnostics_defaults_no_windowing(self):
-        """Diagnostics show None/False when windowing not configured.
-
-        Nodes with all-default STM fields report
-        windowing_applied=False.  (N3)
-        """
+        """Diagnostics show no window when none is configured."""
         model = ChatNodeModel(
             history_messages=[{"role": "user", "content": "Hello"}],
             messages_append_mode=True,
@@ -830,7 +801,4 @@ class TestChatWindowingIntegration:
         assert state["max_messages"] is None
         assert state["max_input_tokens"] is None
         assert state["truncation_strategy"] == "tail"
-        assert state["windowing_applied"] is False
-        assert state["messages_before_windowing"] == 0
-        assert state["messages_discarded"] == 0
-        assert state["total_tokens_estimated"] is None
+        assert state["message_window"] is None

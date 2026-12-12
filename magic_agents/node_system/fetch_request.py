@@ -11,6 +11,9 @@ Trust model:
 * Values that arrive at runtime (input handles, Hook content, model tool
   arguments, upstream node output, web content) are data. They are inserted
   into the rendered request as values and are never compiled or env-resolved.
+  The one exception is an env reference (``EnvReference``: a named input's
+  graph-authored ``default`` holding ``{{env.NAME}}``) that reaches a request
+  field on an input handle unchanged: it is resolved there.
 
 Body fields (``json_data``, ``data``, ``params``) are rendered per string leaf
 in a JSON string context: the result of every expression is JSON-escaped, the
@@ -27,6 +30,8 @@ info or response headers.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import copy
 import math
 import http
@@ -37,7 +42,7 @@ import re
 import uuid
 from functools import lru_cache
 from typing import Any, Optional
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_to_bytes, urlsplit
 
 import aiohttp
 import jinja2
@@ -47,7 +52,7 @@ from jinja2.sandbox import SandboxedEnvironment
 from markupsafe import Markup
 
 from magic_agents.util import template_parser
-from magic_agents.util.env_resolver import resolve_env_string
+from magic_agents.util.env_resolver import resolve_env_references, resolve_env_string
 
 logger = logging.getLogger(__name__)
 
@@ -228,8 +233,8 @@ class _JsonText(Markup):
     """
 
 
-def _tojson(value, indent=None):
-    text = _JsonText(template_parser.tojson(value, indent=indent))
+def _tojson(value, indent=None, sort_keys=False, ensure_ascii=True):
+    text = _JsonText(template_parser.tojson(value, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii))
     text.document = True
     return text
 
@@ -326,6 +331,11 @@ def _build_environment() -> SandboxedEnvironment:
     environment.filters["regex_replace"] = template_parser.regex_replace
     environment.filters["regex_findall"] = template_parser.regex_findall
     environment.filters["tojson"] = _tojson
+    environment.filters["sha256"] = template_parser.sha256
+    environment.filters["urlsplit"] = template_parser.urlsplit
+    environment.filters["urlquote"] = template_parser.urlquote
+    environment.filters["urlunquote"] = template_parser.urlunquote
+    environment.globals["now"] = template_parser.now
     environment.filters[_ESCAPE_FILTER] = _json_escape
     environment.filters[_SLOT_FILTER] = _json_slot
     return environment
@@ -478,6 +488,17 @@ class FetchRenderer:
         except Exception as exc:  # jinja2 errors, sandbox SecurityError, filter errors
             raise self._fail(field, exc) from None
 
+    def literal(self, value: Any, field: str) -> Any:
+        """A request field that arrived on an input handle: data, sent as it is.
+
+        Only the env references in it (graph-authored ``{{env.NAME}}`` text
+        that reached the field unchanged, see ``EnvReference``) are resolved.
+        """
+        try:
+            return resolve_env_references(value, self.secrets.add)
+        except Exception as exc:  # a reserved name
+            raise self._fail(field, exc) from None
+
     def text(self, source: Any, field: str) -> Any:
         """Plain text (URL, header value, method): values inserted as text."""
         if not has_template_syntax(source):
@@ -531,6 +552,14 @@ class FetchRenderer:
         except json.JSONDecodeError as exc:
             raise self._fail(field, ValueError(
                 f"rendered text is not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})")) from None
+
+    def render_text_leaves(self, value: Any, field: str) -> Any:
+        """A static binary field: a string, or each string of an object, rendered as text."""
+        if isinstance(value, str):
+            return self.text(value, field)
+        if isinstance(value, dict):
+            return {key: self.text(item, field) if isinstance(item, str) else item for key, item in value.items()}
+        return value
 
     def body(self, value: Any, field: str) -> Any:
         """``json_data``/``params`` (JSON) or ``data`` (raw text or form)."""
@@ -589,6 +618,89 @@ def check_method(method: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Bytes: the binary value and data: URIs
+# ---------------------------------------------------------------------------
+
+# Media types of text that is not ``text/*``. A response of any other declared
+# type that is not JSON (and has no charset) is bytes: it becomes a binary value.
+_TEXT_APPLICATION_TYPES = frozenset({
+    'application/xml', 'application/javascript', 'application/ecmascript', 'application/x-www-form-urlencoded',
+    'application/x-ndjson', 'application/yaml', 'application/x-yaml', 'application/toml', 'application/graphql',
+    'application/sql',
+})
+
+
+def binary_value(data: bytes, content_type: str) -> dict:
+    """Bytes as a JSON value: ``{"content_type": ..., "base64": ...}`` (standard base64, padded)."""
+    return {'content_type': content_type, 'base64': base64.b64encode(data).decode('ascii')}
+
+
+def binary_type(content_type: Optional[str]) -> Optional[str]:
+    """The declared type of a response whose body is bytes; None for JSON, text or no declared type."""
+    if not isinstance(content_type, str) or not content_type.strip():
+        return None
+    mimetype, _, parameters = content_type.partition(';')
+    mimetype = mimetype.strip().lower()
+    if (not mimetype or 'charset=' in parameters.lower() or mimetype.startswith('text/')
+            or mimetype == 'application/json' or mimetype.endswith(('+json', '+xml', '+yaml'))
+            or mimetype in _TEXT_APPLICATION_TYPES):
+        return None
+    return content_type.strip()
+
+
+def _line_free(value: Any) -> bool:
+    return isinstance(value, str) and '\r' not in value and '\n' not in value
+
+
+def _base64_bytes(text: str, field: str, context: dict) -> bytes:
+    try:
+        return base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise TemplateError(f"Request {field} is not valid base64", context=context) from None
+
+
+def decode_binary(value: Any, field: str, base_context: Optional[dict] = None) -> tuple[bytes, str, Optional[str]]:
+    """``(bytes, content type, filename)`` of a binary value, a ``data:`` URI (RFC 2397) or a file descriptor.
+
+    A binary value is ``{"content_type": ..., "base64": ..., "filename"?: ...}``
+    (what a fetch returns for a binary response). A file descriptor is the chat
+    attachment shape ``{"name": ..., "mime_type"?: ..., "data": <data: URI>}``.
+    Anything else, a bare base64 string included, raises ``TemplateError``:
+    text is never guessed to be bytes.
+    """
+    context = {**(base_context or {}), 'field': field}
+    if isinstance(value, dict) and isinstance(value.get('data'), str) and 'base64' not in value:
+        data, content_type, _ = decode_binary(value['data'], field, base_context)
+        name = value.get('name')
+        if name is not None and not _line_free(name):
+            raise TemplateError(f"Request {field} needs a one-line name (a string)", context=context)
+        mime = value.get('mime_type')
+        if mime is not None and not _line_free(mime):
+            raise TemplateError(f"Request {field} has a line break in its content type", context=context)
+        return data, mime or content_type, name
+    if isinstance(value, str) and value[:5].lower() == 'data:':
+        header, comma, payload = value[5:].partition(',')
+        if not comma:
+            raise TemplateError(f"Request {field} is not a valid data: URI (it has no comma)", context=context)
+        encoded = header.lower().endswith(';base64')
+        media = header[:-len(';base64')] if encoded else header
+        content_type = media.strip() or 'text/plain;charset=US-ASCII'
+        if not _line_free(content_type):
+            raise TemplateError(f"Request {field} has a line break in its content type", context=context)
+        data = (_base64_bytes(unquote(payload), field, context) if encoded else unquote_to_bytes(payload))
+        return data, content_type, None
+    if isinstance(value, dict) and isinstance(value.get('base64'), str):
+        content_type = value.get('content_type') or 'application/octet-stream'
+        filename = value.get('filename')
+        if not _line_free(content_type) or (filename is not None and not _line_free(filename)):
+            raise TemplateError(f"Request {field} needs a one-line content_type and filename (strings)",
+                                context=context)
+        return _base64_bytes(value['base64'], field, context), content_type, filename
+    raise TemplateError(f"Request {field} must be a binary value {{content_type, base64}} or a data: URI, "
+                        f"got {type(value).__name__}", context=context)
+
+
+# ---------------------------------------------------------------------------
 # The prepared request and the step-mode HTTP core
 # ---------------------------------------------------------------------------
 
@@ -598,6 +710,8 @@ class FetchRequest:
 
     def __init__(self, method: str, url: str, headers: dict, *, params: Any = None,
                  json_body: Any = None, data_body: Any = None,
+                 binary_body: Optional[tuple[bytes, str]] = None,
+                 files: Optional[list[tuple[str, bytes, str, str]]] = None,
                  secrets: Optional[FetchSecrets] = None):
         self.method = method
         self.url = url
@@ -605,11 +719,16 @@ class FetchRequest:
         self.params = params
         self.json_body = json_body
         self.data_body = data_body
+        # Raw bytes and their content type, or multipart file parts
+        # (field name, bytes, content type, filename) sent with ``data`` as text fields.
+        self.binary_body = binary_body
+        self.files = files
         self.secrets = secrets or FetchSecrets()
 
     @property
     def has_body(self) -> bool:
-        return self.json_body is not None or self.data_body is not None
+        return (self.json_body is not None or self.data_body is not None or self.binary_body is not None
+                or self.files is not None)
 
     @property
     def safe_url(self) -> str:
@@ -622,11 +741,72 @@ class FetchRequest:
         kwargs: dict[str, Any] = {"method": self.method, "url": self.url, "headers": self.headers}
         if self.params is not None:
             kwargs["params"] = self.params
-        if self.json_body is not None:
+        if self.binary_body is not None:
+            data, content_type = self.binary_body
+            kwargs["data"] = data
+            if not any(str(key).lower() == "content-type" for key in self.headers):
+                kwargs["headers"] = {**self.headers, "Content-Type": content_type}
+        elif self.files is not None:
+            # A new form for every send: aiohttp consumes it (a policy retry sends again).
+            form = aiohttp.FormData()
+            for name, value in (self.data_body or {}).items():
+                form.add_field(str(name), value if isinstance(value, str) else json.dumps(value))
+            for name, data, content_type, filename in self.files:
+                form.add_field(name, data, content_type=content_type, filename=filename)
+            kwargs["data"] = form
+        elif self.json_body is not None:
             kwargs["json"] = self.json_body
         elif self.data_body is not None:
             kwargs["data"] = self.data_body
         return kwargs
+
+
+def binary_request_body(renderer: 'FetchRenderer', binary: Any, files: Any, *, literal: frozenset,
+                        json_body: Any, data_body: Any) -> dict:
+    """The ``binary_body`` / ``files`` of a request, checked against its other body fields.
+
+    Static fields are templates (each string rendered as text, so
+    ``"data:image/png;base64,{{ b64 }}"`` works); a field from an input handle
+    is data. A request has one body: ``binary`` excludes every other body
+    field, ``files`` excludes ``json_data`` and takes ``data`` as its text fields
+    (from an input, an object or its JSON text, as a parser renders it; the
+    result's ``data_body`` is then that object).
+    """
+    context = dict(renderer.base_context)
+    if binary is None and files is None:
+        return {}
+    if binary is not None and (json_body is not None or data_body is not None or files is not None):
+        raise TemplateError("A request has one body: binary cannot be combined with json_data, data or files",
+                            context={**context, "field": "binary"})
+    if binary is not None:
+        if 'binary' not in literal:
+            binary = renderer.render_text_leaves(binary, 'binary')
+        data, content_type, _ = decode_binary(binary, 'binary', context)
+        return {'binary_body': (data, content_type)}
+    if json_body is not None:
+        raise TemplateError("A request has one body: files (multipart/form-data) cannot be combined with json_data",
+                            context={**context, "field": "files"})
+    if 'data' in literal and isinstance(data_body, str):
+        data_body = parse_json_input(data_body, 'data', context)
+    if data_body is not None and not isinstance(data_body, dict):
+        raise TemplateError("With files, data must be an object of form fields (multipart/form-data), "
+                            f"got {'text' if isinstance(data_body, str) else type(data_body).__name__}",
+                            context={**context, "field": "data"})
+    if 'files' in literal:
+        files = parse_json_input(files, 'files', context)
+    if not isinstance(files, dict):
+        raise TemplateError(f"Request files must be an object of file parts (field name: binary value, data: URI "
+                            f"or file descriptor), got {type(files).__name__}", context={**context, "field": "files"})
+    parts = []
+    for name, value in files.items():
+        if not _line_free(name):
+            raise TemplateError("Request files has a field name with a line break",
+                                context={**context, "field": "files"})
+        if 'files' not in literal:
+            value = renderer.render_text_leaves(value, 'files')
+        data, content_type, filename = decode_binary(value, 'files', context)
+        parts.append((name, data, content_type, filename or name))
+    return {'files': parts, 'data_body': data_body}
 
 
 async def _read_text(response) -> Optional[str]:
@@ -684,7 +864,8 @@ async def send_step_request(request: FetchRequest) -> Any:
     """Send one request with step-mode semantics and return the parsed body.
 
     JSON content types are decoded (a malformed JSON body raises
-    ``UnexpectedError``); every other content type is returned as text.
+    ``UnexpectedError``); a binary content type (``binary_type``) is returned
+    as a binary value; every other content type is returned as text.
     Status 4xx/5xx raises ``HTTPError``.
     """
     try:
@@ -694,11 +875,15 @@ async def send_step_request(request: FetchRequest) -> Any:
                 if isinstance(status, int) and status >= 400:
                     raise http_error(request, status, response.reason, await _read_text(response))
                 response.raise_for_status()
+                declared = binary_type(response.headers.get("Content-Type"))
+                if declared is not None:
+                    # Bytes stay bytes: never decoded as text.
+                    return binary_value(await response.read(), declared)
                 try:
                     return await response.json()
                 except aiohttp.ContentTypeError:
                     # Documentation endpoints such as llms.txt return text/plain.
-                    return await response.text()
+                    return await text_or_bytes(response)
                 except ValueError as exc:
                     raise UnexpectedError(
                         f"Response body is not valid JSON: {getattr(exc, 'msg', None) or type(exc).__name__}",
@@ -719,9 +904,22 @@ async def send_step_request(request: FetchRequest) -> Any:
             context=request.context(exception_type=kind), exception_type=kind) from None
 
 
+async def text_or_bytes(response) -> Any:
+    """A body that is not JSON: its text, or a binary value when it has no declared type and is not UTF-8."""
+    try:
+        return await response.text()
+    except UnicodeDecodeError:
+        if response.headers.get("Content-Type"):
+            raise  # a declared text type that does not decode: UnexpectedError
+        return binary_value(await response.read(), "application/octet-stream")
+
+
 def admitted_http_options(request: FetchRequest):
     """Freeze and bound the actual request before host admission or transport."""
     from magic_agents.coordination.service import CoordinationError
+    if request.binary_body is not None or request.files is not None:
+        raise CoordinationError('external_request_limit',
+                                'Controlled HTTP supports text or JSON bodies; a binary or multipart body is not admitted')
     kwargs = copy.deepcopy(request.aiohttp_kwargs())
     try:
         # aiohttp's default JSON serializer uses ASCII escaping. Quote its
@@ -759,10 +957,14 @@ async def send_admitted_request(request: FetchRequest, *, timeout: float, max_re
         async with session.request(**kwargs) as response:
             from magic_llm.util.http import read_bounded_response, HttpError
             try:
-                body = (await read_bounded_response(response, max_response_bytes)).decode('utf-8')
+                raw = await read_bounded_response(response, max_response_bytes)
             except HttpError as error:
                 from magic_agents.coordination.service import CoordinationError
                 raise CoordinationError('external_response_limit', 'HTTP response violated its admitted transport bounds') from error
+            declared = binary_type(response.headers.get('Content-Type'))
+            if declared is not None and 200 <= response.status < 300 and not strict_json:
+                return binary_value(raw, declared)
+            body = raw.decode('utf-8')
             if not 200 <= response.status < 300:
                 raise http_error(request, response.status, response.reason, body)
             if strict_json:

@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "compact_history",
+    "title": "Compact history",
+    "description": "Summarize a conversation into a short text that keeps its facts, decisions and open questions, to replace older messages."
+  },
+  "nodes": [
+    {"id": "messages", "type": "user_input", "data": {
+      "input": "messages", "port": "MESSAGES",
+      "description": "The conversation to compact: a list of messages with role and content."}},
+    {"id": "instructions", "type": "user_input", "data": {
+      "input": "instructions", "port": "TEXT",
+      "default": "Summarize the conversation below so it can replace it. Keep every fact, name, number, decision and open question; drop greetings and repetition. Write it as notes, in the conversation's language.",
+      "description": "How to summarize. Optional."}},
+    {"id": "transcript", "type": "parser", "data": {
+      "text": "{% for m in messages %}{{ m.role }}{% if m.name %} ({{ m.name }}){% endif %}: {% if m.content is string %}{{ m.content }}{% elif m.content is not none %}{{ m.content | tojson }}{% endif %}{% if m.tool_calls %} [tool calls: {{ m.tool_calls | tojson }}]{% endif %}\n{% endfor %}"}},
+    {"id": "model", "type": "client", "data": {"ref": "summarizer"}},
+    {"id": "summarize", "type": "llm", "data": {}},
+    {"id": "summary", "type": "end", "data": {"output": "summary"}}
+  ],
+  "edges": [
+    {"id": "fill", "source": "messages", "sourceHandle": "value", "target": "transcript", "targetHandle": "messages"},
+    {"id": "instruct", "source": "instructions", "sourceHandle": "value", "target": "summarize", "targetHandle": "system"},
+    {"id": "ask", "source": "transcript", "sourceHandle": "text", "target": "summarize", "targetHandle": "message"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "summarize", "targetHandle": "client"},
+    {"id": "done", "source": "summarize", "sourceHandle": "content", "target": "summary", "targetHandle": "input"}
+  ]
+}

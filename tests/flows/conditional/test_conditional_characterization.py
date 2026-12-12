@@ -15,10 +15,7 @@ Slices covered:
 import pytest
 from unittest.mock import MagicMock
 
-from magic_agents.execution.reactive_executor import (
-    execute_graph_reactive,
-    execute_graph_loop_reactive,
-)
+from magic_agents.execution.reactive_executor import execute_graph_reactive
 from magic_agents.execution.event_dispatcher import GraphEventDispatcher, NodeState
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
@@ -367,8 +364,6 @@ class TestDispatcherConditionalBypass:
                     self.outputs = {}
                     self._response = None
                     self.generated = ""
-                def mark_bypassed(self):
-                    pass
             nodes[nid] = MockNode()
         return nodes
 
@@ -501,7 +496,7 @@ class TestExecutorLoopConditionalStaticPhase:
         ]
 
         graph = _make_graph(nodes, edges, debug=False)
-        await _collect_all(execute_graph_loop_reactive(graph))
+        await _collect_all(execute_graph_reactive(graph))
 
         # Conditional should have been executed during iteration (not static phase)
         # After full execution, it should have a selected_handle
@@ -516,18 +511,13 @@ class TestExecutorLoopConditionalStaticPhase:
 class TestExecutorLoopConditionalIterationPhase:
     """Slice 0c: Characterize executor loop conditional iteration-phase behavior."""
 
-        # NOTE: parser_no may or may not execute depending on topological order.
-        # The current topological_sort_iteration doesn't include conditional branch
-        # edges in in-degree calculation, so parser_no might execute before cond.
-        # This is existing behavior — the bypass only affects nodes AFTER cond in order.
-        # We verify the conditional executed and selected the right handle.
 
     @pytest.mark.asyncio
     async def test_conditional_iteration_bypassed_set_updated(self):
         """Inside an iteration, the non-selected branch and everything below it never run.
 
-        Conditional branch edges are part of the iteration's topological order, so
-        the conditional always executes before either branch.
+        Branch nodes wait for the conditional like any node, so the
+        conditional always executes before either branch.
         """
         from magic_agents.node_system import NodeLoop, NodeEND
 
@@ -563,7 +553,7 @@ class TestExecutorLoopConditionalIterationPhase:
         ]
 
         graph = _make_graph(nodes, edges, debug=False)
-        await _collect_all(execute_graph_loop_reactive(graph))
+        await _collect_all(execute_graph_reactive(graph))
 
         assert cond.selected_handle == "handle_yes"
         assert parser_yes.execute_count == 1

@@ -74,12 +74,17 @@ def inspect_recovery(record, *, now_ms=None):
             and effect.cause.node_path[:-1] in db_paths | lost_paths) for effect in state.effects):
         return RecoveryInspection(False, 'external_effect_unresolved', bool(lost_paths))
     for graph in graph_values:
-        loop = graph.get('loop')
-        if loop is not None and (loop.get('schema_version') != 1 or loop.get('lifecycle_pending') is not None):
+        if graph.get('superseded'):
+            continue  # a failed attempt's subgraph: the continuation never enters it
+        # One cursor per loop run (``loops``); ``loop``: one, recorded before per-loop cursors.
+        cursors = [*(graph.get('loops') or {}).values(), *([graph['loop']] if graph.get('loop') else [])]
+        if any(cursor.get('schema_version') != 1 or cursor.get('lifecycle_pending') is not None for cursor in cursors):
             return RecoveryInspection(False, 'loop_lifecycle_unresolved', bool(lost_paths))
         for node in graph.get('nodes', {}).values():
             if 'node_start' not in node or 'node_end' in node:
                 continue
+            if (node.get('retry') or {}).get('state') == 'waiting':
+                continue  # between two attempts: no operation of the node is in flight
             kind = node['node_start'].get('node_type')
             if kind == 'NodeLLM':
                 if set(node.get('provider_attempts', {})) - set(node.get('confirmed_attempts', {})):
@@ -87,10 +92,10 @@ def inspect_recovery(record, *, now_ms=None):
                 if 'llm_response' not in node and 'llm_checkpoint' not in node:
                     return RecoveryInspection(False, 'llm_checkpoint_unavailable', False)
             elif kind == 'NodeLoop':
-                if loop is None or loop.get('execution_id') != node['node_start'].get('execution_id'):
+                if not any(cursor.get('execution_id') == node['node_start'].get('execution_id') for cursor in cursors):
                     return RecoveryInspection(False, 'loop_checkpoint_unavailable', bool(lost_paths))
             elif kind not in {'NodeUserInput', 'NodeSystemContext', 'NodeParser', 'NodeEND',
-                               'NodeClientLLM', 'NodeSkills', 'NodeTool', 'NodeInner'}:
+                               'NodeClientLLM', 'NodeSkills', 'NodeTool', 'NodeInner', 'NodeInterrupt', 'NodeStore'}:
                 return RecoveryInspection(False, 'node_recovery_unqualified', False)
     return RecoveryInspection(True, 'coordination_state_lost' if lost_paths else None, bool(lost_paths))
 
@@ -117,6 +122,9 @@ def equivalent_encoded_inputs(left, right):
 def decode_value(value, scope):
     kind = value['type']
     if kind == 'value': return value['value']
+    if kind == 'env_reference':
+        from magic_agents.util.env_resolver import EnvReference
+        return EnvReference(value['value'])
     if kind == 'dict': return {key: decode_value(item, scope) for key, item in value['items']}
     if kind in ('list', 'tuple'):
         result = [decode_value(item, scope) for item in value['items']]
@@ -153,6 +161,10 @@ def decode_value(value, scope):
         ref = value['reference']
         if tuple(ref['node_path'][:-1]) != scope.path:
             raise ExecutionStorageError('execution_resource_unavailable', 'Retained resource belongs to another graph scope')
+        # A resource this continuation already rebuilt (a tool provider's tool).
+        adopted = next((value for value, reference in scope.recorder.resources.values() if reference == ref), None)
+        if adopted is not None:
+            return adopted
         node = scope.graph.nodes[ref['node_path'][-1]]
         # These are already-built passive resources. Never call Node.process,
         # Node.__call__, a lifecycle Hook or a provider/tool during rehydration.
@@ -169,6 +181,36 @@ def decode_value(value, scope):
         scope.recorder.resources[id(result)] = (result, ref)
         return result
     raise ExecutionStorageError('execution_value_unsupported', 'Unsupported native value codec')
+
+
+def adopt_resources(encoded, value, scope):
+    """Take ``value`` (rebuilt by its node) for the recorded ``encoded`` outputs.
+
+    Each resource reference of the record is bound to the rebuilt object at
+    the same place, so later encodings name it as before. Anything else must
+    be equal to what was recorded.
+    """
+    kind = encoded['type']
+    if kind == 'resource':
+        if value is None:
+            raise ExecutionStorageError('execution_resource_unavailable', 'Rebuilt node did not produce its resource')
+        scope.recorder.resources[id(value)] = (value, encoded['reference'])
+        return
+    if kind == 'dict':
+        if type(value) is not dict or set(value) != {key for key, _ in encoded['items']}:
+            raise ExecutionStorageError('execution_resource_unavailable', 'Rebuilt node outputs differ from the record')
+        for key, item in encoded['items']:
+            adopt_resources(item, value[key], scope)
+        return
+    if kind in ('list', 'tuple'):
+        if not isinstance(value, (list, tuple)) or len(value) != len(encoded['items']):
+            raise ExecutionStorageError('execution_resource_unavailable', 'Rebuilt node outputs differ from the record')
+        for item, rebuilt in zip(encoded['items'], value):
+            adopt_resources(item, rebuilt, scope)
+        return
+    from .storage import canonical_bytes
+    if canonical_bytes(scope.recorder.encode(value)) != canonical_bytes(encoded):
+        raise ExecutionStorageError('execution_resource_unavailable', 'Rebuilt node outputs differ from the record')
 
 
 def has_resource(value):

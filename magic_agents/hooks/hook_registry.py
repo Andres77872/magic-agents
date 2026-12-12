@@ -21,7 +21,7 @@ class HookRegistry:
     """3-tier hook registry with async-safe dispatch.
     
     Execution-scoped: passed to executor, dies with execution.
-    No module-level global state (avoids CallbackEmitter pattern issues).
+    No module-level global state.
     
     Execution order: Node → Graph → Global (innermost-first).
     All hooks execute regardless of failures (asyncio.gather with return_exceptions).

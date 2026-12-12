@@ -90,14 +90,6 @@ BypassReason = Literal["upstream_error", "condition", "not_ready"]
 | `"condition"` | Node's condition evaluated to false (static or iteration) |
 | `"not_ready"` | Node inputs were not ready for execution (single-node bypass) |
 
-## Deprecated Context Subclasses
+## Removed Context Subclasses
 
-**File**: `magic_agents/hooks/flow_hooks.py`
-
-**Status**: ⚠️ Deprecated. Use `HookContext` with `metadata` fields instead.
-
-| Subclass | Fields | Replacement |
-|----------|--------|-------------|
-| `NodeLLMHookContext` | model, provider, streaming, token_count, tool_calls, chunk_index | `HookContext.metadata` |
-| `NodeMcpHookContext` | session_id, tools_discovered, bundle | `HookContext.metadata` |
-| `NodeLoopHookContext` | items_count, item_index, aggregated_result | `HookContext.metadata` |
+`NodeLLMHookContext`, `NodeMcpHookContext` and `NodeLoopHookContext` were removed. Node-specific fields go in `HookContext.metadata`; see [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md), section 3.

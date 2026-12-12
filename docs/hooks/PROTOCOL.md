@@ -29,8 +29,8 @@ class FlowHooks(Protocol):
 
 | Method | Signature | Invoked |
 |--------|-----------|---------|
-| `on_node_start` | `(self, context: HookContext) -> None` | Before `_start_debug_tracking()` and `process()` (`Node.py`) |
-| `on_node_end` | `(self, context: HookContext) -> None` | After `process()` yields outputs and `_end_debug_tracking()` |
+| `on_node_start` | `(self, context: HookContext) -> None` | Before the debug observer's `on_node_start` and `process()` (`Node.py`) |
+| `on_node_end` | `(self, context: HookContext) -> None` | After `process()` yields outputs and the debug observer's `on_node_end` |
 | `on_node_error` | `(self, context: HookContext, error: Exception) -> None` | In exception catch block, BEFORE `yield_debug_error()` |
 | `on_node_bypass` | `(self, context: HookContext, reason: str) -> None` | When bypass signal propagates (`reactive_executor.py`) |
 

@@ -30,6 +30,10 @@ PROPS_PRIVATE = 'PRIVATE_SKILL_PROPERTY'
 LOG = ModelAgentRunLog(run_id='test')
 
 
+
+# About 9000 tokens for magic-llm's estimator (one digit and one space per token), in 9000 characters.
+LARGE_PROMPT=' '.join(str(index % 10) for index in range(4500))
+
 def entry(identifier='release-notes', **updates):
     return {'id': identifier, 'name': identifier, 'description': 'Write clear release notes',
             'prompt': PRIVATE, 'props': {'nested': [{'value': PROPS_PRIVATE}]}, **updates}
@@ -310,14 +314,14 @@ async def test_chat_strips_before_windowing_and_llm_strips_after_source_removal(
 @pytest.mark.asyncio
 async def test_context_overflow_after_loading_is_terminal_before_second_request():
     client,wire=client_with_wire_responses([[selected(['release-notes'])],None])
-    node=llm_node(client,bundle(entry(prompt='x'*9000)),max_input_tokens=7000)
+    node=llm_node(client,bundle(entry(prompt=LARGE_PROMPT)),max_input_tokens=7000)
     events=[]
     with pytest.raises(Exception) as failure:
         async for item in node.process(LOG): events.append(item)
     assert error_code(failure.value)=='SKILLS_CONTEXT_LIMIT'
     assert len(wire)==1
     results=[e for e in events if e['type']=='debug' and e['content'].get('event_type')=='TOOL_RESULT']
-    assert len(results)==1 and 'x'*9000 not in str(results)
+    assert len(results)==1 and LARGE_PROMPT not in str(results)
 
 
 def test_final_wire_budget_includes_adapter_expansion():
@@ -326,7 +330,7 @@ def test_final_wire_budget_includes_adapter_expansion():
     create_request_guard(2000)(context)
     assert chat.complete_context_required
     with pytest.raises(Exception) as failure:
-        chat.validate_provider_payload({'messages':chat.messages,'native_schema':'x'*2000})
+        chat.validate_provider_payload({'messages':chat.messages,'native_schema':' '.join(f'field{i}' for i in range(2000))})
     assert error_code(failure.value)=='SKILLS_CONTEXT_LIMIT'
 
 
@@ -358,7 +362,7 @@ async def test_streamed_selection_replays_full_result_and_budget_failure(overflo
     client.llm.async_stream_generate=stream
     node=NodeLLM(LlmNodeModel(stream=True,json_output=False,max_input_tokens=7000 if overflow else None),node_id='writer')
     node.inputs.update({node.INPUT_HANDLER_CLIENT_PROVIDER:client,node.INPUT_HANDLER_USER_MESSAGE:'Write release',
-        node.INPUT_HANDLER_SKILLS:bundle(entry(prompt='x'*9000 if overflow else PRIVATE))})
+        node.INPUT_HANDLER_SKILLS:bundle(entry(prompt=LARGE_PROMPT if overflow else PRIVATE))})
     events=[]
     if overflow:
         with pytest.raises(Exception) as failure:
@@ -489,7 +493,7 @@ async def test_real_provider_callback_and_debug_observe_only_projected_history(m
     assert PRIVATE not in caplog.text and PROPS_PRIVATE not in caplog.text
 
 
-@pytest.mark.parametrize('client_options',[{'api_info':{'private_key':'dummy','tool_choice':'none'}}, {'api_info':{'private_key':'dummy'},'extra_data':{'tool_choice':'required'}}])
+@pytest.mark.parametrize('client_options',[{'api_info':{'private_key':'dummy','tool_choice':'none'}}, {'api_info':{'private_key':'dummy'},'extra_data':{'tool_choice':{'type':'function','function':{'name':'other'}}}}])
 def test_client_json_hidden_tool_choice_cannot_disable_skills(client_options):
     from magic_agents.node_system.NodeClientLLM import NodeClientLLM
     from magic_agents.models.factory.Nodes.ClientNodeModel import ClientNodeModel
@@ -521,3 +525,15 @@ def test_callback_projection_handles_reused_historical_id_by_invocation_boundary
     assert projected.messages==initial
     assert PRIVATE not in json.dumps(projected.messages) and PROPS_PRIVATE not in json.dumps(projected.messages)
     assert projected.extra_args['skills']['loaded_call_count']==1
+
+
+def test_without_a_declared_input_budget_no_budget_is_checked():
+    """No hidden default: an llm that declares no max_input_tokens sends its complete skill context."""
+    chat=ModelChat();chat.add_user_message(' '.join(str(index % 10) for index in range(40000)))
+    context=AgentRequestContext(chat=chat,tools=[],tool_choice=None,provider='openai',model='fake',generation_options={'max_tokens':8000})
+    create_request_guard(None)(context)
+    assert chat.complete_context_required
+    chat.validate_provider_payload({'messages':chat.messages,'max_tokens':8000})
+    with pytest.raises(OperationFailure) as failure:
+        create_request_guard(30000)(context)
+    assert error_code(failure.value)=='SKILLS_CONTEXT_LIMIT' and '30000' in str(failure.value)

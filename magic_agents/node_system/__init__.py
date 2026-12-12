@@ -1,6 +1,6 @@
 import sys
 from types import ModuleType
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Optional, Any
 
 import networkx as nx
 
@@ -71,6 +71,7 @@ from magic_agents.node_system.NodeInner import NodeInner
 from magic_agents.node_system.NodeParser import NodeParser
 from magic_agents.node_system.NodeSendMessage import NodeSendMessage
 from magic_agents.node_system.NodeText import NodeText
+from magic_agents.node_system.NodeUniqueId import NodeUniqueId
 from magic_agents.node_system.NodeUserInput import NodeUserInput
 from magic_agents.node_system.NodePythonExec import NodePythonExec
 from magic_agents.node_system.NodeTool import NodeTool
@@ -78,6 +79,10 @@ from magic_agents.node_system.NodeHook import NodeHook
 from magic_agents.node_system.NodeCodex import NodeCodex
 from magic_agents.node_system.NodeMemory import NodeMemory
 from magic_agents.node_system.NodeSkills import NodeSkills
+from magic_agents.node_system.NodeInterrupt import NodeInterrupt
+from magic_agents.node_system.NodeStore import NodeStore
+from magic_agents.models.factory.Nodes.McpNodeModel import McpNodeModel
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 _NodeMcp_class = None
 
@@ -103,6 +108,21 @@ class NodeMcpProxy(metaclass=_NodeMcpProxyMeta):
         return get_node_mcp()(*args, **kwargs)
 
 NodeMcp = NodeMcpProxy
+
+# The MCP definition lives here, beside the lazy proxy: NodeMcp's own module
+# imports the MCP stack, which loads only when an mcp node is built.
+register_node(NodeDefinition(
+    type='mcp',
+    title='MCP server',
+    category='capabilities',
+    description="Tools of an MCP server, offered to an llm node with the server's instructions.",
+    node_class=NodeMcpProxy,
+    config_model=McpNodeModel,
+    outputs=(
+        Port('handle-tool-definition', T.TOOL, "The server's tools, as one bundle.", rename=('output',),
+             name='tool'),
+    ),
+))
 
 
 class _NodeSystemModule(type(sys.modules[__name__])):
@@ -132,15 +152,6 @@ def build_graph(edges: List[Dict]) -> nx.DiGraph:
     return graph
 
 
-def detect_cycles(graph: nx.DiGraph):
-    """Detects cycles and raises an exception if found."""
-    try:
-        cycle = nx.find_cycle(graph)
-        raise ValueError(f"Cycle detected in the graph: {cycle}")
-    except nx.NetworkXNoCycle:
-        pass  # no cycle detected
-
-
 def perform_topological_sort(graph: nx.DiGraph) -> List[str]:
     """Performs topological sort using networkx."""
     try:
@@ -155,36 +166,6 @@ def sort_edges_by_nodes_order(edges: List[Dict], sorted_node_ids: List[str]) -> 
     """Sort edges according to sorted node order (based on source node)."""
     node_order = {node_id: index for index, node_id in enumerate(sorted_node_ids)}
     return sorted(edges, key=lambda edge: node_order[edge['source']])
-
-
-def assign_node_positions(nodes: List[Dict], graph: nx.DiGraph, sorted_nodes: List[str]) -> List[Dict]:
-    """Assign x,y positions to nodes based on topological ordering and node level (distance from starting node)."""
-    x_spacing = 300
-    y_spacing = 100
-
-    # Compute levels using longest path length from sources
-    levels = {}
-    for node in sorted_nodes:
-        preds = list(graph.predecessors(node))
-        if not preds:
-            levels[node] = 0
-        else:
-            levels[node] = 1 + max(levels.get(pred, 0) for pred in preds)
-
-    node_positions = {
-        node_id: {
-            'x': index * x_spacing,
-            'y': levels[node_id] * y_spacing
-        }
-        for index, node_id in enumerate(sorted_nodes)
-    }
-
-    node_dict = {node['id']: node for node in nodes}
-    for node_id, pos in node_positions.items():
-        if 'position' not in node_dict[node_id] or node_dict[node_id]['position'] == {'x': 0, 'y': 0}:
-            node_dict[node_id]['position'] = pos
-
-    return list(node_dict.values())
 
 
 def arrange_with_sizes(
@@ -356,15 +337,17 @@ def arrange_with_sizes(
     return positions
 
 
-def sort_nodes(nodes: List[Dict], edges: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
-    """Main function to sort nodes ensuring correct execution order and positioning."""
-    graph = build_graph(edges)
-    sorted_node_ids = perform_topological_sort(graph)
-    sorted_edges = sort_edges_by_nodes_order(edges, sorted_node_ids)
-    sorted_nodes_with_positions = assign_node_positions(nodes, graph, sorted_node_ids)
+def sort_edges(edges: List[Dict]) -> List[Dict]:
+    """The edges in the topological order of their source nodes (the order build() registers them).
 
-    return sorted_nodes_with_positions, sorted_edges
+    Layout (node positions) is editor work: ``arrange_with_sizes`` computes it
+    on request; build() never assigns positions.
+    """
+    return sort_edges_by_nodes_order(edges, perform_topological_sort(build_graph(edges)))
 
+
+# Every built-in node module above has registered its definition.
+BUILTIN_NODES_REGISTERED = True
 
 # Expose only the main node classes and utilities
 __all__ = [
@@ -379,6 +362,7 @@ __all__ = [
     "NodeParser",
     "NodeSendMessage",
     "NodeText",
+    "NodeUniqueId",
     "NodeUserInput",
     "NodeLoop",
     "NodeInner",
@@ -388,12 +372,12 @@ __all__ = [
     "NodeMemory",
     "NodeSkills",
     "NodeHook",
+    "NodeInterrupt",
+    "NodeStore",
     "build_graph",
-    "detect_cycles",
     "perform_topological_sort",
     "sort_edges_by_nodes_order",
-    "assign_node_positions",
-    "sort_nodes",
+    "sort_edges",
     "arrange_with_sizes",
     "LAYOUT_PRESETS",
     "ALLOWED_PRESETS",

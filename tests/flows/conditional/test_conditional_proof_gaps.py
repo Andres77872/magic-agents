@@ -5,16 +5,13 @@ Tests for:
 - Slice 5a: Concurrent conditionals
 - Slice 5b: Custom handle overrides
 - Slice 5c: _capture_internal_state()
-- Issue proofs: default_handle fallback bug, topological sort ordering
+- Issue proofs: default_handle fallback bug
 """
 
 import pytest
 from unittest.mock import MagicMock
 
-from magic_agents.execution.reactive_executor import (
-    execute_graph_reactive,
-    topological_sort_iteration,
-)
+from magic_agents.execution.reactive_executor import execute_graph_reactive
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
 from magic_agents.node_system import NodeConditional
@@ -381,48 +378,3 @@ class TestDefaultHandleFallbackBug:
         # cond should have executed and set selected_handle
         assert hasattr(cond, 'selected_handle')
         assert cond.selected_handle == "handle_unknown"
-
-# ============================================================================
-# Issue Proof 2: Topological sort missing conditional edges
-# ============================================================================
-
-class TestTopologicalSortConditionalEdges:
-    """Prove/disprove the topological sort missing conditional edges issue.
-    
-    Issue: topological_sort_iteration doesn't include conditional branch edges in
-    in-degree calculation. Nodes on non-selected branches may execute before the
-    conditional can bypass them.
-    """
-
-    def test_topo_sort_orders_conditional_before_branches_with_loop_edges(self):
-        """Conditional branch edges participate in iteration ordering.
-
-        The loop entry and feedback edges must not obscure the two internal
-        conditional dependencies: both branch parsers execute after ``cond``.
-        """
-        # Simulate iteration subgraph with conditional
-        iteration_nodes = {"cond", "parser_yes", "parser_no"}
-
-        # item_edges: from loop to conditional
-        item_edges = [
-            EdgeNodeModel(id="e1", source="loop", target="cond", sourceHandle="handle_item", targetHandle="handle_input"),
-        ]
-        # loop_back_edges: from parser_yes back to loop
-        loop_back_edges = [
-            EdgeNodeModel(id="e2", source="parser_yes", target="loop", sourceHandle="output", targetHandle="handle_loop"),
-        ]
-        # all_edges: includes conditional branch edges
-        all_edges = [
-            EdgeNodeModel(id="e1", source="loop", target="cond", sourceHandle="handle_item", targetHandle="handle_input"),
-            EdgeNodeModel(id="e3", source="cond", target="parser_yes", sourceHandle="handle_yes", targetHandle="input"),
-            EdgeNodeModel(id="e4", source="cond", target="parser_no", sourceHandle="handle_no", targetHandle="input"),
-            EdgeNodeModel(id="e2", source="parser_yes", target="loop", sourceHandle="output", targetHandle="handle_loop"),
-        ]
-
-        order = topological_sort_iteration(iteration_nodes, item_edges, loop_back_edges, all_edges)
-
-        assert set(order) == iteration_nodes
-        cond_idx = order.index("cond")
-        assert cond_idx < order.index("parser_yes"), order
-        assert cond_idx < order.index("parser_no"), order
-

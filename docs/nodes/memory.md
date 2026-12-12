@@ -14,6 +14,16 @@ NodeMemory is a **new first-class node** (`memory` type), **not** an upgrade to 
 - model: `MemoryNodeModel`
 - protocol: `VectorDB` (structural subtyping via `typing.Protocol`)
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `input` | TEXT | one edge |
+| in | `client` | MODEL |  |
+| out | `output` | TEXT |  |
+
 ## Default handles
 
 | Direction | Handle | Purpose | Mandatory |
@@ -63,7 +73,7 @@ NodeMemory currently executes six logical phases with fail-open behavior:
 | Phase | Operation | Fail-open behavior |
 |-------|-----------|-------------------|
 | **1 - Input** | Get user message from `handle_memory_input` and optional MagicLLM client from `handle-client-provider`. If no message is present, yield an empty passthrough. | N/A |
-| **2 - Background extraction** | If `instructions` and a MagicLLM client are available, start `asyncio.create_task(...)` for extraction. The prompt includes the system instructions, up to `context_messages_count` injected history messages, and the current message. | Log warning in the background task; current invocation continues. |
+| **2 - Background extraction** | If `instructions` and a MagicLLM client are available, start `asyncio.create_task(...)` for extraction. The prompt includes the system instructions, up to `context_messages_count` injected history messages, and the current message. `developer` messages are sent as system messages. Tool messages cannot be sent without the assistant turn that called them, so they are left out and a warning names how many. | Log warning in the background task; current invocation continues. |
 | **3 - Background embedding + upsert** | The background task embeds extracted memories with injected `embedding_client.llm.async_embedding(...)` and upserts them into the vector DB with a UUID4 `doc_id` stored in metadata. | Log warning and skip that memory/batch. |
 | **4 - Vector search** | If an injected `embedding_client` is available, embed the current message and call `vector_db.search(..., top_k=top_k, filter_scope={"session_id": str(chat_log.id_chat) or "", "node_id": <scope node id>})`. | Log warning and use the original message unchanged. |
 | **5 - Injection** | Sort returned matches by `created_at` ascending, wrap each as `<memory_content>{content}</memory_content>`, and prepend them to the current user message. | Use the original message unchanged. |

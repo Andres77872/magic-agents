@@ -5,69 +5,26 @@ This module provides the core execution engine for agent flow graphs.
 Uses a reactive event-based execution model for automatic parallel execution.
 """
 
+import asyncio
 import copy
 import logging
+import time
 import uuid
 from contextlib import aclosing
 from typing import Callable, Dict, Any, AsyncGenerator, Optional, Union
-from datetime import datetime
 
 from magic_llm.model.ModelChatStream import ChatCompletionModel
 
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
-from magic_agents.models.factory.Nodes import (
-    ModelAgentFlowTypesModel,
-    LlmNodeModel,
-    TextNodeModel,
-    ConstantNodeModel,
-    UserInputNodeModel,
-    ParserNodeModel,
-    FetchNodeModel,
-    ClientNodeModel,
-    SendMessageNodeModel,
-    LoopNodeModel,
-    BaseNodeModel,
-    InnerNodeModel,
-    ConditionalNodeModel,
-    PythonExecNodeModel,
-    McpNodeModel,
-    ToolNodeModel,
-    ChatNodeModel,
-    HookNodeModel,
-    CodexNodeModel,
-    MemoryNodeModel,
-    SkillsNodeModel,
-)
-from magic_agents.models.model_agent_run_log import ModelAgentRunLog
-from magic_agents.node_system import (
-    NodeChat,
-    NodeLLM,
-    NodeEND,
-    NodeVoid,
-    NodeText,
-    NodeConstant,
-    NodeUserInput,
-    NodeFetch,
-    NodeClientLLM,
-    NodeSendMessage,
-    NodeParser,
-    NodeLoop,
-    NodeInner,
-    NodeConditional,
-    NodePythonExec,
-    NodeMcp,
-    NodeTool,
-    NodeHook,
-    NodeCodex,
-    NodeMemory,
-    NodeSkills,
-    sort_nodes,
-)
-from magic_agents.execution import (
-    execute_graph_reactive,
-    execute_graph_loop_reactive,
-)
+from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
+from magic_agents.node_system import NodeEND, NodeInner, sort_edges
+from magic_agents.node_system.NodeInner import _copy_value, set_subgraph_conversation
+from magic_agents.registry import get_definition, node_types, port_type_diagnostics
+from magic_agents.execution import execute_graph_reactive
+from magic_agents.spec import GraphValidationError, is_v2, lower_spec, migrate_v1_to_v2
+from magic_agents.spec.validate import validate_with_refs
+from magic_agents.spec.tools import TOOL_CAPABLE_TYPES, tool_edge_output, tool_slot_family
 from magic_agents.util.const import HANDLE_VOID
 from magic_agents.util.env_resolver import resolve_connection_placeholders
 from magic_agents.util.lifecycle_hook_validation import validate_lifecycle_hooks
@@ -86,53 +43,30 @@ from magic_agents.models.factory.AgentFlowModel import (
 
 logger = logging.getLogger(__name__)
 
-# Node types that can provide tools to LLM nodes
-_TOOL_CAPABLE_TYPES = {
-    ModelAgentFlowTypesModel.INNER,
-    ModelAgentFlowTypesModel.FETCH,
-    ModelAgentFlowTypesModel.PYTHON_EXEC,
-    ModelAgentFlowTypesModel.MCP,
-    ModelAgentFlowTypesModel.TOOL,
-}
+# Node types that can provide tools to LLM nodes (registry: a TOOL output in any mode).
+_TOOL_CAPABLE_TYPES = TOOL_CAPABLE_TYPES
 
-
-# ─── Phase 0 Execution Tree Persistence Callback ────────────────────────────
-#
-# CallbackEmitter: a module-level registry for api.magic_llm to register
-# a persistence callback that receives structured debug events during graph
-# execution (GRAPH_START, NODE_START, LLM_GENERATION, ITERATION_START/END,
-# SUBGRAPH_START/END, GRAPH_END).
-#
-# This is strictly additive — existing debug event infrastructure is unchanged.
-# The callback is invoked from execute_graph_reactive / execute_graph_loop_reactive
-# after each debug event is yielded.
-#
-
-class CallbackEmitter:
-    """Module-level registry for execution tree persistence callbacks."""
-    
-    _callbacks: list = []
-    
-    @classmethod
-    def register(cls, callback) -> None:
-        """Register a callback that receives (event_type, payload, chat_log)."""
-        if callback not in cls._callbacks:
-            cls._callbacks.append(callback)
-    
-    @classmethod
-    def unregister(cls, callback) -> None:
-        """Unregister a previously registered callback."""
-        if callback in cls._callbacks:
-            cls._callbacks.remove(callback)
-    
-    @classmethod
-    def emit(cls, event: dict, chat_log: Optional['ModelAgentRunLog'] = None) -> None:
-        """Emit an event to all registered callbacks. Non-blocking, exceptions logged."""
-        for cb in cls._callbacks:
-            try:
-                cb(event, chat_log)
-            except Exception as exc:
-                logger.warning("CallbackEmitter: callback %s raised %s", cb, exc)
+# Contract-report code of the diagnostic build() adds when it migrated a
+# version 1 graph (see _as_v2).
+GRAPH_FORMAT_V1_DEPRECATED = 'GRAPH_FORMAT_V1_DEPRECATED'
+# build() got a history that ends with tool results, and no node of the graph
+# takes the conversation: the results could reach no model.
+HISTORY_NOT_CONNECTED = 'HISTORY_NOT_CONNECTED'
+# build() got no message (and the chat input has no text of its own) while the
+# chat input's message is wired to an llm's message, and the history is not a
+# tool continuation: that llm would have nothing to answer.
+MESSAGE_NOT_GIVEN = 'MESSAGE_NOT_GIVEN'
+# A store node (its own graph or a subgraph's) and no key-value store backend
+# given to build(..., store=...).
+STORE_UNBOUND = 'STORE_UNBOUND'
+# Validation errors version 1 build() did not block on (it dropped the edge,
+# warned, or failed at run time); so is a malformed inner flow (GRAPH_INVALID
+# with a path). A migrated version 1 graph still builds with them; its
+# deprecation diagnostic lists them. A version 2 graph never does.
+V1_TOLERATED_ERRORS = frozenset({
+    'EDGE_UNKNOWN_NODE', 'UNKNOWN_PORT', 'PORT_TYPE_MISMATCH', 'REQUIRED_INPUT', 'CARDINALITY',
+    'DUPLICATE_NODE_ID', 'DUPLICATE_EDGE_ID', 'SELF_LOOP', 'INNER_FLOW_MISSING', 'MCP_SERVER_COUNT',
+})
 
 
 # ─── Task Subagents Integration ─────────────────────────────────────────────
@@ -209,57 +143,33 @@ def _assign_tool_handles(nodes: list[dict], edges: list[dict]) -> None:
     for edge in edges:
         target_node = node_map.get(edge.get('target'))
         source_node = node_map.get(edge.get('source'))
-        if not (target_node and target_node.get('type') == ModelAgentFlowTypesModel.LLM):
+        if not target_node or not source_node:
             continue
-        if not source_node:
+        # Targets: node types with a numbered TOOL input family (llm). The
+        # source must be a tool provider in tool mode; node-mode python_exec
+        # (code without tool_mode: true) is a graph step (see tool_edge_output).
+        tool_family = tool_slot_family(target_node)
+        tool_output = tool_edge_output(source_node, target_node)
+        if tool_output is None:
             continue
-
-        source_type = source_node.get('type')
-        if source_type not in _TOOL_CAPABLE_TYPES:
-            continue
-
         source_data = source_node.get('data', {})
 
-        # For fetch nodes, only assign tool handles when tool_mode is true
-        if source_type in {ModelAgentFlowTypesModel.FETCH, ModelAgentFlowTypesModel.INNER}:
-            if not source_data.get('tool_mode', False):
-                continue
-
-        # For python_exec nodes in node mode (data.code is set), skip tool
-        # handle assignment entirely. Node-mode python_exec edges route from
-        # handle-python_exec-result to downstream graph nodes, NOT to LLM tools.
-        if source_type == ModelAgentFlowTypesModel.PYTHON_EXEC:
-            if source_data.get('tool_mode') is False or (source_data.get('code') and source_data.get('tool_mode') is not True):
-                # Node-mode python_exec: preserve original handles, don't assign tool handles
-                continue
-
-        # Resolve the source node's output handle and backfill sourceHandle
-        # (always done for tool-capable edges, preserving existing values)
-        handles = source_data.get('handles', {})
-        if source_type == ModelAgentFlowTypesModel.FETCH:
-            # Fetch: output → response → default
-            resolved_handle = handles.get('output', handles.get('response', 'handle_fetch_output'))
-        elif source_type == ModelAgentFlowTypesModel.INNER:
-            resolved_handle = handles.get('tool', 'handle-tool-definition')
-        elif source_type == ModelAgentFlowTypesModel.MCP:
-            # MCP: output → default (handle-tool-definition)
-            resolved_handle = handles.get('output', 'handle-tool-definition')
-        elif source_type == ModelAgentFlowTypesModel.TOOL:
-            resolved_handle = handles.get('output', 'handle-tool-definition')
-        else:
-            # python_exec: output → default
-            resolved_handle = handles.get('output', 'handle-tool-definition')
-        edge['sourceHandle'] = resolved_handle
+        # Resolve the source node's output handle (data.handles renames it)
+        # and backfill sourceHandle. Backend is authoritative: always overwrite.
+        edge['sourceHandle'] = tool_output.resolve(source_data.get('handles', {}))
 
         # Only auto-assign targetHandle when not already explicit
         if not edge.get('targetHandle'):
             llm_id = edge['target']
             idx = tool_counters.get(llm_id, 0)
-            prefix = (target_node.get('data', {}).get('handles') or {}).get('tool_prefix', 'handle-tool-')
+            # data.handles may rename the family prefix ('handle-tool-' by default);
+            # generated names keep the rest ('definition-<n>').
+            prefix = tool_family.resolve_prefix(target_node.get('data', {}).get('handles') or {})
+            suffix = tool_family.generated_prefix[len(tool_family.prefix or ''):]
             occupied = {e.get('targetHandle') for e in edges if e.get('target') == llm_id}
-            while f'{prefix}definition-{idx}' in occupied:
+            while f'{prefix}{suffix}{idx}' in occupied:
                 idx += 1
-            edge['targetHandle'] = f'{prefix}definition-{idx}'
+            edge['targetHandle'] = f'{prefix}{suffix}{idx}'
             tool_counters[llm_id] = idx + 1
 
 
@@ -282,87 +192,19 @@ def create_node(node: dict, load_chat: Callable, debug: bool = False, deps: Opti
     Returns:
         Any: Node instance.
     """
-    extra = {'debug': debug, 'node_id': node['id'], 'node_type': node['type']}
     node_type = node['type']
-    # Keep authored handle aliases intact for fresh invocation factories.
-    node_data = dict(node.get('data', {}))
-    
-    # Extract handles from JSON data - this allows JSON to override default handle names
-    handles = node_data.pop('handles', None)
-    if handles:
-        extra['handles'] = handles
-    
-    # Debug - log the raw node definition before instantiation
-    logger.debug("Creating node %s of type %s (data keys: %s)", node['id'], node_type, list(node_data))
-    
-    # Mapping of node types to (constructor, model)
-    node_map = {
-        ModelAgentFlowTypesModel.CHAT: (NodeChat, ChatNodeModel),
-        ModelAgentFlowTypesModel.LLM: (NodeLLM, LlmNodeModel),
-        ModelAgentFlowTypesModel.END: (NodeEND, None),
-        ModelAgentFlowTypesModel.TEXT: (NodeText, TextNodeModel),
-        ModelAgentFlowTypesModel.CONSTANT: (NodeConstant, ConstantNodeModel),
-        ModelAgentFlowTypesModel.USER_INPUT: (NodeUserInput, UserInputNodeModel),
-        ModelAgentFlowTypesModel.PARSER: (NodeParser, ParserNodeModel),
-        ModelAgentFlowTypesModel.FETCH: (NodeFetch, FetchNodeModel),
-        ModelAgentFlowTypesModel.CLIENT: (NodeClientLLM, ClientNodeModel),
-        ModelAgentFlowTypesModel.SEND_MESSAGE: (NodeSendMessage, SendMessageNodeModel),
-        ModelAgentFlowTypesModel.LOOP: (NodeLoop, LoopNodeModel),
-        ModelAgentFlowTypesModel.CONDITIONAL: (NodeConditional, ConditionalNodeModel),
-        ModelAgentFlowTypesModel.INNER: (NodeInner, InnerNodeModel),
-        ModelAgentFlowTypesModel.VOID: (NodeVoid, None),
-        ModelAgentFlowTypesModel.PYTHON_EXEC: (NodePythonExec, PythonExecNodeModel),
-        ModelAgentFlowTypesModel.MCP: (NodeMcp, McpNodeModel),
-        ModelAgentFlowTypesModel.TOOL: (NodeTool, ToolNodeModel),
-        ModelAgentFlowTypesModel.HOOK: (NodeHook, HookNodeModel),
-        ModelAgentFlowTypesModel.CODEX: (NodeCodex, CodexNodeModel),
-        ModelAgentFlowTypesModel.MEMORY: (NodeMemory, MemoryNodeModel),
-        ModelAgentFlowTypesModel.SKILLS: (NodeSkills, SkillsNodeModel),
-    }
-    
-    if node_type not in node_map:
-        available_types = sorted(node_map)
+    definition = get_definition(node_type)
+    if definition is None:
         error_msg = (
             f"Unsupported node type: {node_type}. "
-            f"Available types: {available_types}"
+            f"Available types: {sorted(node_types())}"
         )
         logger.error("create_node: %s (node_id=%s)", error_msg, node['id'])
         # Hard-fail: unknown node types must not silently become stubs.
         raise ValueError(error_msg)
-    
-    constructor, model_cls = node_map[node_type]
-    
-    if node_type == ModelAgentFlowTypesModel.CONDITIONAL:
-        # Validate conditional config using Pydantic model
-        validated = ConditionalNodeModel(**node_data)
-        # Pass validated data to constructor
-        return constructor(**extra, **validated.model_dump(exclude_none=True))
-    elif node_type == ModelAgentFlowTypesModel.LOOP:
-        # Validate like every other node (unknown fields fail); handles were
-        # already moved to ``extra``.
-        validated = LoopNodeModel(**node_data)
-        return constructor(**extra, max_iterations=validated.max_iterations)
-    elif node_type == ModelAgentFlowTypesModel.INNER:
-        # Validate inner config using Pydantic model
-        validated = InnerNodeModel(**node_data)
-        return constructor(load_chat=load_chat, **extra, data=validated)
-    elif node_type == ModelAgentFlowTypesModel.MEMORY:
-        validated = MemoryNodeModel(**node_data)
-        node_deps = (deps or {}).get(node['id'], {})
-        return NodeMemory(**extra, data=validated, **node_deps)
-    elif node_type == ModelAgentFlowTypesModel.SKILLS:
-        from pydantic import ValidationError
-        try:
-            validated = SkillsNodeModel(**node_data)
-        except (ValidationError, TypeError, ValueError):
-            raise ValueError('SKILL_PROMPT_INVALID: invalid embedded skill configuration') from None
-        return constructor(**extra, data=validated)
-    elif model_cls:
-        # Validate node config using Pydantic model (strict validation)
-        validated = model_cls(**node_data)
-        return constructor(**extra, data=validated)
-    else:
-        return constructor(**extra)
+    # The definition validates data with the type's config model (unknown
+    # fields fail), moves data.handles to the constructor and builds the node.
+    return definition.create(node, load_chat=load_chat, debug=debug, deps=deps)
 
 
 async def execute_graph(
@@ -376,6 +218,8 @@ async def execute_graph(
     parent_run_id: Optional[str] = None,  # Phase 0: parent run identity
     hooks: Optional[RuntimeConfig] = None,  # Phase 8.3: hook runtime config
     debug_callback=None,  # Phase 1: optional async callback for debug events
+    lifecycle_events: bool = False,
+    result: Optional[dict[str, Any]] = None,
 ) -> AsyncGenerator[ChatCompletionModel, None]:
     """
     Execute the agent flow graph asynchronously using reactive event-based model.
@@ -393,6 +237,8 @@ async def execute_graph(
         run_id (Optional[str]): Phase 0 execution tree run identity. Defaults to None.
         parent_run_id (Optional[str]): Phase 0 parent run identity. Defaults to None.
         hooks (Optional[RuntimeConfig]): Phase 8.3 hook runtime config.
+        lifecycle_events (bool): Also yield the run.* and node.* events (magic_agents.events). Defaults to False.
+        result (Optional[dict]): Filled when the run ends: has_errors, failed_nodes, summary, node_errors.
 
     Yields:
         AsyncGenerator[ChatCompletionModel, None]: ChatCompletionModel results.
@@ -402,6 +248,21 @@ async def execute_graph(
     #   1. RuntimeConfig hooks (global + graph) — full priority
     #   2. AgentFlowModel.hooks (graph-level) — fallback
     #   3. No hooks — backward compatible
+    if lifecycle_events:
+        async with aclosing(_with_run_events(graph, run_id, result, lambda sink: _execute_graph(
+                graph, id_chat, id_thread, id_user, extras, flow_state, run_id, parent_run_id, hooks,
+                debug_callback, sink, True))) as events:
+            async for event in events:
+                yield event
+        return
+    async with aclosing(_execute_graph(graph, id_chat, id_thread, id_user, extras, flow_state, run_id,
+                                       parent_run_id, hooks, debug_callback, result, False)) as events:
+        async for event in events:
+            yield event
+
+
+async def _execute_graph(graph, id_chat, id_thread, id_user, extras, flow_state, run_id, parent_run_id, hooks,
+                         debug_callback, result, node_events):
     _registry = None
     if hooks is not None and hooks.has_configured_hooks():
         _registry = hooks.create_registry()
@@ -425,68 +286,46 @@ async def execute_graph(
         hooks=_registry,
         runtime_config=hooks,
         debug_callback=debug_callback,
+        result=result,
+        lifecycle_events=node_events,
     )) as events:
         async for result in events:
             yield result
 
 
-async def execute_graph_loop(
-    graph: AgentFlowModel,
-    id_chat: Optional[Union[int, str]] = None,
-    id_thread: Optional[Union[int, str]] = None,
-    id_user: Optional[Union[int, str]] = None,
-    extras: Optional[dict[str, Any]] = None,
-    flow_state: Optional[dict[str, Any]] = None,
-    run_id: Optional[str] = None,         # Phase 0
-    parent_run_id: Optional[str] = None,   # Phase 0
-    hooks: Optional[RuntimeConfig] = None,  # Phase 8.3: hook runtime config
-    debug_callback=None,                   # Phase 1: optional async callback for debug events
-) -> AsyncGenerator[ChatCompletionModel, None]:
-    """
-    Execute an agent flow graph that contains a Loop node using reactive model.
-    
-    This is now a thin wrapper around the reactive loop executor.
+async def _with_run_events(graph: AgentFlowModel, run_id: Optional[str], result: Optional[dict], run):
+    """The run's events between ``run.started`` and its terminal ``run.*`` event (magic_agents.events)."""
+    from magic_agents.events import timestamp
+    from magic_agents.hooks.invocation_control import error_code
+    result = {} if result is None else result
+    started = time.monotonic()
 
-    Args:
-        graph (AgentFlowModel): Agent flow graph.
-        id_chat (Optional[Union[int, str]]): Chat ID. Defaults to None.
-        id_thread (Optional[Union[int, str]]): Thread ID. Defaults to None.
-        id_user (Optional[Union[int, str]]): User ID. Defaults to None.
-        extras (Optional[dict[str, Any]]): Client-provided contextual data. Defaults to None.
-        flow_state (Optional[dict[str, Any]]): Per-flow volatile state. Defaults to None.
-        run_id (Optional[str]): Phase 0 run identity. Defaults to None.
-        parent_run_id (Optional[str]): Phase 0 parent run identity. Defaults to None.
-        hooks (Optional[RuntimeConfig]): Phase 8.3 hook runtime config.
+    def ended(kind: str, **fields) -> dict:
+        return {'type': kind, 'content': {'run_id': run_id, 'duration_ms': round((time.monotonic() - started) * 1000, 3),
+                                          'timestamp': timestamp(), **fields}}
 
-    Yields:
-        AsyncGenerator[ChatCompletionModel, None]: ChatCompletionModel results.
-    """
-    # Phase 8.3: Create hook registry from runtime config
-    _registry = None
-    if hooks is not None and hooks.has_configured_hooks():
-        _registry = hooks.create_registry()
-        if graph.hooks is not None:
-            _registry.register_graph(graph.hooks)
-    elif graph.hooks is not None:
-        from magic_agents.hooks.hook_registry import HookRegistry
-        _registry = HookRegistry()
-        _registry.register_graph(graph.hooks)
-
-    async with aclosing(execute_graph_loop_reactive(
-        graph=graph,
-        id_chat=id_chat,
-        id_thread=id_thread,
-        id_user=id_user,
-        extras=extras,
-        flow_state=flow_state,
-        run_id=run_id,
-        parent_run_id=parent_run_id,
-        hooks=_registry,
-        runtime_config=hooks,
-        debug_callback=debug_callback,
-    )) as _relayed:
-        async for result in _relayed:
-            yield result
+    yield {'type': 'run.started', 'content': {'run_id': run_id, 'graph_type': getattr(graph, 'type', None),
+                                              'timestamp': timestamp()}}
+    try:
+        async with aclosing(run(result)) as events:
+            async for event in events:
+                yield event
+    except asyncio.CancelledError as error:
+        if asyncio.current_task().cancelling() == 0:
+            # Stopped from inside (a node's work was cancelled), not by this run's consumer.
+            yield ended('run.interrupted', error_type=type(error).__name__)
+        raise
+    except Exception as error:
+        yield ended('run.failed', failed_nodes=list(result.get('failed_nodes') or []), error_type=type(error).__name__,
+                    error_code=getattr(error, 'code', None) or error_code(error), error_message=str(error))
+        raise
+    if result.get('has_errors'):
+        yield ended('run.failed', failed_nodes=list(result.get('failed_nodes') or []))
+    elif result.get('interrupts'):
+        # The run waits for answers (interrupts): it ends here, its record blocked.
+        yield ended('run.interrupted', error_type='InterruptPending', interrupts=list(result['interrupts']))
+    else:
+        yield ended('run.completed')
 
 
 def validate_graph(nodes: list[dict], edges: list[dict]) -> dict:
@@ -503,9 +342,14 @@ def validate_graph(nodes: list[dict], edges: list[dict]) -> dict:
     from magic_agents.util.fetch_template_validation import validate_fetch_templates
     errors = validate_fetch_templates(nodes)
     
-    # Validation 1: Only ONE NodeUserInput (start node) is allowed
-    user_input_nodes = [node for node in nodes if node['type'] == ModelAgentFlowTypesModel.USER_INPUT]
-    if len(user_input_nodes) == 0:
+    # Validation 1: Only ONE NodeUserInput (start node) is allowed. Named
+    # inputs (data.input) are user_input nodes too, but not the chat input; a
+    # graph of named inputs only needs no chat input.
+    all_user_inputs = [node for node in nodes if node['type'] == ModelAgentFlowTypesModel.USER_INPUT]
+    user_input_nodes = [node for node in all_user_inputs if (node.get('data') or {}).get('input') is None]
+    if len(user_input_nodes) == 0 and all_user_inputs:
+        logger.info("Validation passed: the graph starts from %d named input(s)", len(all_user_inputs))
+    elif len(user_input_nodes) == 0:
         errors.append({
             "error_type": "GraphValidationError",
             "error_message": "Graph must contain exactly one USER_INPUT node (start node). Found: 0",
@@ -683,57 +527,197 @@ def validate_graph(nodes: list[dict], edges: list[dict]) -> dict:
     }
 
 
-def build(agt_data, message: str, images: list[str] = None, load_chat=None, extras: Optional[dict[str, Any]] = None, history_messages: Optional[list[dict[str, Any]]] = None, deps: Optional[dict[str, Any]] = None, _node_path: tuple[str, ...] = (), files: Optional[list[Any]] = None) -> AgentFlowModel:
+def _as_v2(agt_data: Any) -> tuple[Any, bool]:
+    """The version 2 form of a graph, and whether it was migrated from version 1.
+
+    This is the bridge for version 1 graphs and the only call site of
+    ``migrate_v1_to_v2``. Removing version 1 support is removing this function
+    and the ``migrated`` branches of build() (V1_TOLERATED_ERRORS, the
+    deprecation diagnostic and ``keep_v1_handles``).
     """
-    Prepare and build the agent flow graph from input data and message.
-    
-    CRITICAL FIX: Ensures all edges have unique edge.id for fan-in tracking.
-    Edge IDs are assigned before tracker construction.
-
-    Args:
-        agt_data: Agent data. Can be either:
-            - Flat structure: {'nodes': [...], 'edges': [...], ...}
-            - Nested structure: {'content': {'nodes': [...], 'edges': [...]}, ...}
-        message (str): Message.
-        images (list[str]): Images. Defaults to None.
-        files (Optional[list[Any]]): Real file descriptors routed via UserInput. None preserves graph defaults.
-        load_chat: Load chat function. Defaults to None. (DEPRECATED - backend-authoritative)
-        extras (Optional[dict[str, Any]]): Client-provided contextual data that flows 
-            through UserInput node to downstream nodes. Defaults to None.
-        history_messages (Optional[list[dict[str, Any]]]): Backend-authoritative persisted + runtime
-            history messages. Injected into CHAT node data as Slot 1 base. Defaults to None.
-        deps (Optional[dict[str, Any]]): Constructor dependency injection dict
-            keyed by node ID. Forwarded to create_node() for each node. Defaults to None.
-
-    Returns:
-        AgentFlowModel: Agent flow graph. If validation fails, the graph will contain error information.
-    """
-    # NOTE: Subagent loading moved to NodeLLM.process() where MagicLLM client
-    # is available. magic-llm's load_subagents() is async and requires a client.
-    # Feature flag checked at execution time via is_task_subagents_enabled().
-    
-    from magic_agents.util.coordination_validation import normalize_definition, require_valid_coordination
-    # Validate raw scopes before constructing clients or resolving credentials.
-    agt_data = normalize_definition(agt_data)
-    require_valid_coordination(agt_data, invocation=True)
-
-    # Work on a private copy: build() rewrites nodes and edges in place, and callers
-    # reuse definitions (for example once per inner tool invocation).
-    agt_data = copy.deepcopy(agt_data)
-    # {{env.*}} is resolved only in connection settings; see resolve_connection_placeholders.
-    if 'nodes' in agt_data:
-        agt_data['nodes'] = resolve_connection_placeholders(agt_data['nodes'])
-
-    # Task 3.10 (F22): Diagnostic warning for dict "hooks" in JSON agent definitions.
-    # Graph-level hooks cannot be set from JSON — they must be FlowHooks instances.
-    # Emit a warning and remove the key to prevent silent misconfiguration.
-    if 'hooks' in agt_data and isinstance(agt_data['hooks'], dict):
+    if is_v2(agt_data):
+        return agt_data, False
+    content = agt_data.get('content') if isinstance(agt_data, dict) else None
+    if isinstance(agt_data, dict) and any(isinstance(part.get('hooks'), dict)
+                                          for part in (agt_data, content) if isinstance(part, dict)):
+        # Version 1 ignored a JSON "hooks" object (the migration drops it).
         logger.warning(
             "Graph-level hooks cannot be set from JSON. "
             "Use type: 'hook' nodes or EdgeHookConfig instead. "
             "The 'hooks' key in agent data will be ignored."
         )
-        del agt_data['hooks']
+    return migrate_v1_to_v2(agt_data), True
+
+
+def _is_continuation(history_messages: Any) -> bool:
+    """Whether a history ends with tool results: the caller continues after running tool calls."""
+    return (isinstance(history_messages, list) and bool(history_messages)
+            and isinstance(history_messages[-1], dict) and history_messages[-1].get('role') == 'tool')
+
+
+def _takes_conversation(spec: Any) -> bool:
+    """Whether a node of the graph takes its conversation: a chat node (its base is
+    the conversation), or an edge from the chat input's ``history`` output."""
+    nodes = [node for node in spec.get('nodes', []) if isinstance(node, dict)]
+    if any(node.get('type') == ModelAgentFlowTypesModel.CHAT for node in nodes):
+        return True
+    chat_inputs = {node.get('id') for node in nodes if node.get('type') == ModelAgentFlowTypesModel.USER_INPUT
+                   and (node.get('data') or {}).get('input') is None}
+    return any(isinstance(edge, dict) and edge.get('source') in chat_inputs and edge.get('sourceHandle') == 'history'
+               for edge in spec.get('edges', []))
+
+
+def _llms_needing_message(spec: Any) -> list[str]:
+    """The llm nodes whose ``message`` input is wired from the chat input's ``message`` output."""
+    nodes = [node for node in spec.get('nodes', []) if isinstance(node, dict)]
+    chat_inputs = {node.get('id') for node in nodes if node.get('type') == ModelAgentFlowTypesModel.USER_INPUT
+                   and (node.get('data') or {}).get('input') is None}
+    llms = {node.get('id') for node in nodes if node.get('type') == ModelAgentFlowTypesModel.LLM}
+    return sorted({edge.get('target') for edge in spec.get('edges', []) if isinstance(edge, dict)
+                   and edge.get('source') in chat_inputs and edge.get('sourceHandle') == 'message'
+                   and edge.get('target') in llms and edge.get('targetHandle') == 'message'})
+
+
+def _conventional_text(spec: Any) -> str:
+    """The text of the graph's own (chat) user_input node, for build() without a message."""
+    for node in spec.get('nodes', []) if isinstance(spec, dict) else []:
+        data = node.get('data') or {}
+        if node.get('type') == ModelAgentFlowTypesModel.USER_INPUT and data.get('input') is None:
+            text = data.get('text')
+            return text if isinstance(text, str) else ''
+    return ''
+
+
+def build(agt_data, message: Optional[str] = None, images: list[str] = None, load_chat=None,
+          extras: Optional[dict[str, Any]] = None, history_messages: Optional[list[dict[str, Any]]] = None,
+          deps: Optional[dict[str, Any]] = None, _node_path: tuple[str, ...] = (),
+          files: Optional[list[Any]] = None, *, inputs: Optional[dict[str, Any]] = None,
+          clients: Optional[dict[str, Any]] = None, graphs: Optional[Callable[..., Any]] = None,
+          store: Any = None) -> AgentFlowModel:
+    """Build a runnable graph from graph JSON version 2.
+
+    A graph without ``schema_version`` is version 1: it is migrated with
+    ``migrate_v1_to_v2`` first (see ``_as_v2``) and the built graph's contract
+    report carries one ``GRAPH_FORMAT_V1_DEPRECATED`` diagnostic.
+
+    The spec is validated before anything is constructed; any error raises
+    ``GraphValidationError`` listing every error (see magic_agents.spec.validate).
+
+    Args:
+        agt_data: The graph (``{"schema_version": 2, "nodes": [...], "edges": [...]}``).
+        message: The chat message the graph's user_input node emits; None keeps
+            that node's own ``text``. None when that node has no text, its message is
+            wired to an llm's message and the history is not a tool continuation is
+            ``MESSAGE_NOT_GIVEN``.
+        images, files, extras: The chat input's images, files and client extras.
+        load_chat: Deprecated (backend-authoritative history).
+        history_messages: The conversation before this turn. The chat input emits it on
+            its ``history`` port (an llm has it when that port, or a chat node, is wired
+            to its ``chat`` input) and the graph's chat nodes take it as their base;
+            subgraphs get only what their inner node's ``history`` input carries. A
+            history ending with tool results on a graph where no node takes it is
+            ``HISTORY_NOT_CONNECTED``.
+        deps: Constructor dependencies keyed by node id (or scoped path tuple).
+        inputs: Values of the graph's named inputs (``user_input`` nodes with
+            ``data.input``), by name.
+        clients: Bindings of the graph's model roles (``client`` nodes with
+            ``data.ref``), by role; see magic_agents.spec.bindings.ClientBinding.
+        graphs: The saved graphs ``inner`` nodes reference (``data.ref``): a
+            callable ``(ref, revision) -> graph`` (revision None when the node
+            gives none), called once per reference at build time, recursively;
+            see magic_agents.spec.refs (DirectoryGraphResolver, prefetch_graphs).
+        store: The key-value store backend of the graph's ``store`` nodes, subgraphs
+            included (magic_agents.kv_store.KeyValueStore). A graph with a store node
+            and no backend is ``STORE_UNBOUND``.
+
+    Returns:
+        AgentFlowModel: the built graph.
+    """
+    spec, migrated = _as_v2(agt_data)
+    errors, expansion = validate_with_refs(spec, inputs={} if inputs is None else inputs,
+                                           clients={} if clients is None else clients, graphs=graphs)
+    spec = expansion.spec
+
+    def bridged(error) -> bool:
+        # Version 1 graphs (the top-level graph, or a saved one an inner node loaded) keep the errors version 1 tolerated.
+        path = tuple(error.get('path') or ())
+        in_v1 = migrated or any(path[:len(saved)] == saved for saved in expansion.migrated_paths)
+        return in_v1 and (error['code'] in V1_TOLERATED_ERRORS or (error['code'] == 'GRAPH_INVALID' and path))
+
+    tolerated = [error for error in errors if bridged(error)]
+    blocking = [error for error in errors if error not in tolerated]
+    if not blocking and _is_continuation(history_messages) and not _takes_conversation(spec):
+        blocking.append({
+            'code': HISTORY_NOT_CONNECTED, 'path': [],
+            'message': ("The history ends with tool results (a caller-run tool continuation), but no node of the "
+                        "graph takes the conversation: connect the chat input's 'history' output to the llm's "
+                        "'chat' input, or use a chat node."),
+        })
+    if (not blocking and message is None and not _conventional_text(spec) and not _is_continuation(history_messages)
+            and (needing := _llms_needing_message(spec))):
+        blocking.append({
+            'code': MESSAGE_NOT_GIVEN, 'path': [],
+            'message': (f"build() got no message, and the chat input's message is wired to the message of llm "
+                        f"node(s) {needing}: pass message=..., or continue a tool call with a history that ends "
+                        f"with tool results."),
+        })
+    if blocking:
+        raise GraphValidationError(blocking)
+    graph = lower_spec(spec, inputs=inputs, clients=clients, keep_v1_handles=migrated)
+    from magic_agents.util.coordination_validation import require_valid_coordination
+    # Coordination scopes are checked before clients are constructed or credentials resolved.
+    require_valid_coordination(graph, invocation=True)
+    if message is None:
+        message = _conventional_text(spec)
+    agt = _build_internal(graph, message, images, load_chat, extras, history_messages, deps, _node_path, files,
+                          store=store)
+    if migrated:
+        notice = ("This graph is graph JSON version 1 (no schema_version); build() migrated it with "
+                  "migrate_v1_to_v2. Save the migrated graph; version 1 will stop being accepted.")
+        if tolerated:
+            notice += (f" As version 2 it has {len(tolerated)} error(s) that block build: "
+                       + '; '.join(f"[{error['code']}] {error['message']}" for error in tolerated))
+        logger.warning(notice)
+        agt._contract_report.add_diagnostic({
+            'code': GRAPH_FORMAT_V1_DEPRECATED,
+            'error_type': GRAPH_FORMAT_V1_DEPRECATED,
+            'severity': 'warning' if tolerated else 'info',
+            'error_message': notice,
+            'v2_errors': tolerated,
+        })
+    for path in sorted(expansion.migrated_paths):
+        agt._contract_report.add_diagnostic({
+            'code': GRAPH_FORMAT_V1_DEPRECATED,
+            'error_type': GRAPH_FORMAT_V1_DEPRECATED,
+            'severity': 'info',
+            'error_message': (f"The saved graph inner node '{'/'.join(path)}' references is graph JSON version 1; "
+                              f"build() migrated it with migrate_v1_to_v2. Save the migrated graph."),
+            'node_path': list(path),
+        })
+    return agt
+
+
+def _build_internal(agt_data: dict, message: str, images: list[str] = None, load_chat=None,
+                    extras: Optional[dict[str, Any]] = None,
+                    history_messages: Optional[list[dict[str, Any]]] = None,
+                    deps: Optional[dict[str, Any]] = None, _node_path: tuple[str, ...] = (),
+                    files: Optional[list[Any]] = None, store: Any = None) -> AgentFlowModel:
+    """Construct the graph from its lowered form (magic_agents.spec.lower: internal
+    handles, numbered tool slots, bound clients). Inner flows arrive lowered too.
+
+    CRITICAL FIX: Ensures all edges have unique edge.id for fan-in tracking.
+    Edge IDs are assigned before tracker construction.
+    """
+    # NOTE: Subagent loading moved to NodeLLM.process() where MagicLLM client
+    # is available. magic-llm's load_subagents() is async and requires a client.
+    # Feature flag checked at execution time via is_task_subagents_enabled().
+
+    # Work on a private copy: the build rewrites nodes and edges in place, and callers
+    # reuse definitions (for example once per inner tool invocation).
+    agt_data = copy.deepcopy(agt_data)
+    # {{env.*}} is resolved only in connection settings; see resolve_connection_placeholders.
+    if 'nodes' in agt_data:
+        agt_data['nodes'] = resolve_connection_placeholders(agt_data['nodes'])
 
     from magic_agents.skills import validate_skills_topology
     skills_sources = validate_skills_topology(agt_data['nodes'], agt_data['edges'])
@@ -749,7 +733,7 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
         for err in validation_errors:
             logger.error("  - %s: %s", err['error_type'], err['error_message'])
     
-    # Filter out edges with invalid source/target or self-loops before sort_nodes to prevent crashes
+    # Filter out edges with invalid source/target or self-loops before sort_edges to prevent crashes
     node_ids = {node['id'] for node in agt_data['nodes']}
     valid_edges = [
         e for e in agt_data['edges']
@@ -770,10 +754,13 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
     for edge in agt_data['edges']:
         if 'id' not in edge or not edge['id']:
             edge['id'] = uuid.uuid4().hex
-    
-    nodes, edges = sort_nodes(agt_data['nodes'], agt_data['edges'])
-    agt_data['nodes'] = nodes
-    agt_data['edges'] = edges
+
+    # Port types of the authored edges (registry), before build adds its own
+    # void and END edges. A version 2 graph with a mismatch never gets here;
+    # a version 1 graph keeps the warnings version 1 gave it.
+    port_type_warnings = port_type_diagnostics(agt_data['nodes'], agt_data['edges'])
+
+    agt_data['edges'] = sort_edges(agt_data['edges'])
     
     void_id = uuid.uuid4().hex
     agt_data['nodes'].append({'type': ModelAgentFlowTypesModel.VOID, 'id': void_id})
@@ -785,6 +772,8 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
             edge['target'] = void_id
     
     for node in agt_data['nodes']:
+        if node['type'] == ModelAgentFlowTypesModel.USER_INPUT and (node.get('data') or {}).get('input') is not None:
+            continue  # a named input emits the value spec lowering gave it
         if node['type'] in [ModelAgentFlowTypesModel.USER_INPUT, ModelAgentFlowTypesModel.CHAT]:
             node['data'] = node.get('data', {})
             node['data']['text' if node['type'] == ModelAgentFlowTypesModel.USER_INPUT else 'message'] = message
@@ -795,19 +784,12 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
                 # Pass extras to UserInput node if provided
                 if extras is not None:
                     node['data']['extras'] = extras
-            elif node['type'] == ModelAgentFlowTypesModel.CHAT:
-                # BACKEND-AUTHORITATIVE: Pass history_messages to Chat node
-                # Per spec.md: Backend prepares persisted + runtime history (Slot 1)
-                # NodeChat reads this from data and uses as base_messages
-                if history_messages is not None:
-                    node['data']['history_messages'] = history_messages
-        elif node['type'] == ModelAgentFlowTypesModel.LLM:
-            # BACKEND-AUTHORITATIVE: Pass history_messages to LLM node data
-            # for no-CHAT graph path (e.g. playground inline graphs).
-            # NodeLLM reads this in process() when no handle-chat input exists
-            # and injects history before the current user message.
+            # The graph's conversation: its chat input emits it on ``history``
+            # (an llm has it when that port, or a chat node, is wired to its
+            # chat input) and its chat nodes take it as their base. Subgraphs
+            # are built without it: an inner node gives its subgraph what its
+            # own history input carries.
             if history_messages is not None:
-                node['data'] = node.get('data', {})
                 node['data']['history_messages'] = history_messages
         elif node['type'] == ModelAgentFlowTypesModel.END:
             # END edges also get unique ID. Honor a renamed output (data.handles),
@@ -834,6 +816,16 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
                 # JSON Pointer escaping distinguishes IDs containing '/' or '~'.
                 scope = '/' + '/'.join(part.replace('~', '~0').replace('/', '~1') for part in path)
                 node_deps.setdefault('scope_node_id', scope)
+            local_deps[node['id']] = node_deps
+        elif node['type'] == ModelAgentFlowTypesModel.STORE:
+            if store is None:
+                raise GraphValidationError([{
+                    'code': STORE_UNBOUND, 'path': list(_node_path), 'node_id': node['id'],
+                    'message': (f"Store node '{node['id']}' needs a key-value store backend: "
+                                f"build(..., store=...) (magic_agents.kv_store)."),
+                }])
+            node_deps = dict(local_deps.get((*_node_path, node['id']), local_deps.get(node['id'], {})))
+            node_deps.setdefault('store_backend', store)
             local_deps[node['id']] = node_deps
 
     nodes: Dict[str, Any] = {
@@ -864,8 +856,9 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
                 fresh._skills_source_node_ids = sources
                 fresh._skills_source_node_id = sources[0] if len(sources) == 1 else None
             if isinstance(fresh, NodeInner) and fresh.magic_flow:
-                fresh.inner_graph = build(copy.deepcopy(fresh.magic_flow), message="", load_chat=load_chat,
-                    extras=None, history_messages=history_messages, deps=deps, _node_path=(*_node_path, fresh.node_id))
+                fresh.inner_graph = _build_internal(copy.deepcopy(fresh.magic_flow), message="", load_chat=load_chat,
+                    extras=None, history_messages=None, deps=deps, _node_path=(*_node_path, fresh.node_id),
+                    store=store)
             return fresh
         prototype._invocation_factory = invocation_factory
 
@@ -905,15 +898,16 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
                 continue
             
             # Build the inner graph from the magic_flow dict
-            inner_graph = build(
+            inner_graph = _build_internal(
                 node_instance.magic_flow,
                 message="",  # Will be overridden by the input at runtime
                 images=None,
                 load_chat=load_chat,
                 extras=None,  # Child flow starts with isolated extras (will be set at runtime)
-                history_messages=history_messages,
+                history_messages=None,  # the inner node's history input, at run time
                 deps=deps,
                 _node_path=(*_node_path, node_id),
+                store=store,
             )
             # Set the built graph on the NodeInner instance
             node_instance.inner_graph = inner_graph
@@ -922,16 +916,27 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
                 # tool invocation gets fresh nodes, including nested graphs.
                 definition = copy.deepcopy(node_instance.magic_flow)
                 path = (*_node_path, node_id)
-                def build_tool_graph(arguments, tool_extras, *, _definition=definition, _path=path):
-                    child = build(
+                def build_tool_graph(arguments, tool_extras, *, named=None, history=None, _definition=definition,
+                                     _path=path):
+                    """A fresh child graph for one call: the chat input gets the arguments, each
+                    named input its value in ``named`` (else its default), and the conversation
+                    is ``history`` (the inner node's history input; none when not connected)."""
+                    child = _build_internal(
                         copy.deepcopy(_definition), message="", images=None, load_chat=load_chat,
-                        extras=tool_extras, history_messages=history_messages,
-                        deps=deps, _node_path=_path,
+                        extras=tool_extras, history_messages=None,
+                        deps=deps, _node_path=_path, store=store,
                     )
+                    set_subgraph_conversation(child, history)
                     for child_node in child.nodes.values():
-                        if getattr(child_node, 'node_type', None) == ModelAgentFlowTypesModel.USER_INPUT:
-                            child_node._text = copy.deepcopy(arguments)
-                            child_node._extras = copy.deepcopy(tool_extras)
+                        if getattr(child_node, 'node_type', None) != ModelAgentFlowTypesModel.USER_INPUT:
+                            continue
+                        name = getattr(child_node, '_input_name', None)
+                        if name is not None:
+                            if named and name in named:
+                                child_node._value = _copy_value(named[name], getattr(child_node, '_input_port', None))
+                            continue
+                        child_node._text = copy.deepcopy(arguments)
+                        child_node._extras = copy.deepcopy(tool_extras)
                     return child
                 node_instance._tool_graph_factory = build_tool_graph
     
@@ -990,6 +995,7 @@ def build(agt_data, message: str, images: list[str] = None, load_chat=None, extr
     else:
         # Run full validation chain
         contract_diagnostics = run_all_validations(agt, mode=mode)
+        contract_diagnostics.extend(port_type_warnings)
         
         # Create and attach GraphContractReport
         contract_report = GraphContractReport(
@@ -1027,6 +1033,8 @@ async def run_agent(
     hooks: Optional[RuntimeConfig] = None,
     debug_callback=None,  # Phase 1: optional async callback for debug events
     deps: Optional[dict[str, Any]] = None,  # Phase 5: dependency injection
+    lifecycle_events: bool = False,
+    resume: Optional[dict[str, Any]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Run the agent flow and yield dictionary runtime events as they are generated.
@@ -1043,12 +1051,28 @@ async def run_agent(
         deps (Optional[dict[str, Any]]): Constructor dependency injection dict
             keyed by node ID. Forwarded to build() when graph is a raw dict.
             Ignored when graph is a pre-built AgentFlowModel. Defaults to None.
+        lifecycle_events (bool): Also yield ``run.started`` first, ``node.started`` /
+            ``node.completed`` / ``node.failed`` / ``node.skipped`` as nodes run, and
+            ``run.completed`` / ``run.failed`` / ``run.interrupted`` last. Defaults to False.
+        resume (Optional[dict]): Answers to the interrupts of the record being continued,
+            ``{interrupt_id: answer}``. Needs ``hooks`` with ``execution_restore`` (the record);
+            same as ``RuntimeConfig(execution_resume=...)``. docs/wiki/RESUMABLE_RUNS.md.
 
     Yields:
-        AsyncGenerator[Dict[str, Any], None]: Dict events with a ``type`` key.
+        AsyncGenerator[Dict[str, Any], None]: Dict events with a ``type`` key, each one of
+            the types ``magic_agents.events.RUN_EVENTS`` declares (docs/wiki/RUN_EVENTS.md).
             Streaming ChatCompletionModel chunks are nested under
             ``event["content"]`` when ``event["type"] == "content"``.
     """
+    if resume is not None:
+        from magic_agents.execution.interrupts import InterruptError
+        if hooks is None or getattr(hooks, 'execution_restore', None) is None:
+            raise InterruptError('interrupt_resume_requires_record',
+                                 'Answers continue a recorded run: pass its record as hooks.execution_restore')
+        import copy as _copy
+        hooks = _copy.copy(hooks)
+        hooks.execution_resume = dict(resume)
+
     # Phase 5: Auto-build from raw dict when deps are provided
     if deps is not None and isinstance(graph, dict):
         from magic_agents.agt_flow import build
@@ -1082,6 +1106,7 @@ async def run_agent(
         extras=extras,
         hooks=hooks,
         debug_callback=debug_callback,
+        lifecycle_events=lifecycle_events,
     )) as events:
         async for result in events:
             yield result

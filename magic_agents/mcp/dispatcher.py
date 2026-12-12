@@ -74,6 +74,25 @@ def validate_arguments_against_schema(
     return True, None
 
 
+def _is_serialized_copy(item: Any, structured: Any) -> bool:
+    """A text content item that repeats ``structured``.
+
+    The MCP spec asks a server with structured output to add it as a text
+    block too. That text is the JSON of the whole value, or, when the server
+    SDK wrapped a non-object return value as ``{"result": value}``, that
+    value (JSON, or the text itself for a string).
+    """
+    if not isinstance(item, dict) or item.get("type") != "text":
+        return False
+    text = item.get("text") or ""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = text
+    wrapped = isinstance(structured, dict) and list(structured) == ["result"]
+    return value == structured or (wrapped and (value == structured["result"] or text == structured["result"]))
+
+
 class MCPToolDispatcher:
     """Creates async callable wrappers for MCP tools.
     
@@ -303,12 +322,16 @@ class MCPToolDispatcher:
             return json.dumps({"error": f"Tool execution error: {str(e)}"})
     
     def _serialize_result(self, result: Any, tool_name: str) -> str:
-        """Serialize MCP tool result for LLM.
-        
-        Priority:
-        1. structuredContent (if present) → JSON-serialize
-        2. content[] array → concatenate text items
-        
+        """Serialize an MCP tool result for the LLM, whole.
+
+        1. ``structuredContent`` present: its JSON when ``content`` holds
+           nothing else than its serialized copy (the text block the MCP spec
+           asks servers to add); otherwise ``{"structuredContent": ...,
+           "content": [the other items]}``, so an image, a resource or a
+           different text is never dropped.
+        2. Otherwise the ``content`` items, one per line: text as is, any
+           other item (image, audio, resource) as its JSON.
+
         isError handling:
         - Log warning but return content for LLM to reason about
         """
@@ -321,31 +344,34 @@ class MCPToolDispatcher:
             is_error = result.isError
         elif isinstance(result, dict):
             is_error = result.get("isError", False)
-        
+
         if is_error:
             logger.warning(
                 "MCPToolDispatcher tool '%s' returned isError=true",
                 tool_name
             )
-        
+
         # Prefer structuredContent if present
         structured = None
         if hasattr(result, 'structuredContent'):
             structured = result.structuredContent
         elif isinstance(result, dict):
             structured = result.get("structuredContent")
-        
+
         if structured is not None:
-            # JSON-serialize structured content
+            items = result.get("content") if isinstance(result, dict) else getattr(result, 'content', None)
+            others = [item for item in items or [] if not _is_serialized_copy(item, structured)]
             try:
-                return json.dumps(structured)
+                if not others:
+                    return json.dumps(structured)
+                return json.dumps({"structuredContent": structured, "content": others})
             except (TypeError, ValueError) as e:
                 logger.warning(
                     "MCPToolDispatcher failed to serialize structuredContent: %s",
                     e
                 )
                 # Fall back to content array
-        
+
         # Extract from content array
         content = None
         if hasattr(result, 'content'):

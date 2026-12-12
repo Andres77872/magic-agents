@@ -1,14 +1,25 @@
 # Graph JSON Contract
 
+> **Graph JSON version 2 is the authored format.** Its top level, node and edge
+> shape, port names, validation rules, named inputs and outputs, model roles
+> and the version 1 migration are in [wiki/GRAPH_FORMAT_V2.md](wiki/GRAPH_FORMAT_V2.md).
+>
+> Sections marked *(version 1)* below describe graphs without `schema_version`.
+> `build()` still accepts them by converting them with `migrate_v1_to_v2` and
+> adds a `GRAPH_FORMAT_V1_DEPRECATED` diagnostic. The per-node field tables
+> under [Node Field Contracts](#node-field-contracts) still describe `data` in
+> version 2, except that version 2 rejects the aliases they list (one name per
+> field), `handles`, `position` and the fields marked as having no effect.
+
 ## Purpose
 
 This document defines the authoritative JSON contract for agent flow graphs in `magic-agents`. The backend validates all graphs against this contract before execution. Frontend (`magic-ui`) must serialize graphs matching this structure.
 
-**Policy**: Clean-break validation. Legacy graphs with invalid structure fail with clear errors. No backward-compatibility shim.
+**Policy**: Clean-break validation. A version 2 graph with any structural error fails at build with every error listed. Version 1 graphs pass through one migration bridge (see the note above).
 
 ---
 
-## Graph-Level Structure
+## Graph-Level Structure *(version 1)*
 
 A valid graph JSON contains:
 
@@ -24,7 +35,7 @@ Optional fields:
 - `debug`: `boolean` (optional, runtime debug mode)
 - `debug_config`: `object` (optional, debug configuration)
 - `timeout`: `number` (optional, graph-level timeout in seconds, default `60.0`)
-- `contract_config`: `object` (optional, validation mode: `"off"`, `"shadow"`, `"warn"`, `"strict"`; default `"warn"`)
+- `contract_config`: no longer read. The migration drops it; version 2 rejects it (validation is strict and blocking)
 - `coordination`: `object` (optional `CoordinationPolicy`; validated at build by `require_valid_coordination()`)
 - `persistence_enabled`: `boolean | null` (optional; overrides `RuntimeConfig.persistence_enabled` for this graph, `null` defers)
 - `hooks`: not settable from JSON. `build()` logs a warning and removes a `hooks` key; pass `FlowHooks` through `run_agent(..., hooks=RuntimeConfig(...))` or use `hook` nodes (see [hooks/README.md](hooks/README.md))
@@ -45,7 +56,7 @@ Optional fields:
 
 ---
 
-## Node JSON Structure
+## Node JSON Structure *(version 1)*
 
 Each node in `nodes` array must contain an `id` and `type`; `data` and `position` are optional:
 
@@ -58,15 +69,15 @@ Each node in `nodes` array must contain an `id` and `type`; `data` and `position
 
 ### Validation Rules
 
-1. **`id` should be unique** — duplicates are rejected only when `coordination` is enabled; otherwise the later node silently replaces the earlier one
-2. **`id` should be a non-empty string** — empty IDs are not rejected today
-3. **`type` must be canonical** — unknown types raise `ValueError("Unsupported node type: ... Available types: [...]")`
-4. **`data` fields must match node model** — unknown fields rejected (see `extra='forbid'`)
-5. **UI-only fields are rejected** — `measured`, `inputs`, `selected`, `dragging` are not permitted
+1. **`id` should be unique** — the migrated graph reports `DUPLICATE_NODE_ID`; a version 1 graph still builds with it (the later node replaces the earlier one) and the deprecation diagnostic lists it
+2. **`id` must be a non-empty string**
+3. **`type` must be canonical** — an unknown type raises `GraphValidationError` (`UNKNOWN_NODE_TYPE`)
+4. **`data` fields must match the node model** — an unknown field raises `GraphValidationError` (`UNKNOWN_DATA_FIELD`)
+5. **Editor fields move to `ui`** — the migration moves `position`, `measured`, `selected`, `dragging`, `customName`, parser `inputs` and the other editor fields out of the node and its `data`
 
 ---
 
-## Canonical Node Types (21 Types)
+## Canonical Node Types (24 Types)
 
 | Type Key | Node Class | Model Class | Description |
 |----------|------------|-------------|-------------|
@@ -91,6 +102,8 @@ Each node in `nodes` array must contain an `id` and `type`; `data` and `position
 | `memory` | `NodeMemory` | `MemoryNodeModel` | Vector insights node — extraction, embedding, search, and injection of memory context via similarity |
 | `hook` | `NodeHook` | `HookNodeModel` | Python function template for hooks |
 | `codex` | `NodeCodex` | `CodexNodeModel` | Knowledge hub: trigger-based content injection into user messages |
+| `interrupt` | `NodeInterrupt` | `InterruptNodeModel` | Stops the run until a person answers (approval, input, choice) |
+| `store` | `NodeStore` | `StoreNodeModel` | Get, put, delete or list keys in the conversation's key-value store (host backend) |
 
 ---
 
@@ -159,10 +172,11 @@ arrays.
 | `truncation_strategy` | `string` | Optional | `"tail"` | - |
 | `model` | `string` | Optional | `null` | - |
 | `reasoning_effort` | `string` | Optional | `null` | - |
-| `agent_config` | `object` | Optional | `null` | - (`max_iterations`, `wall_clock_timeout`, `per_tool_timeout`, `max_parallel_tools`) |
+| `agent_config` | `object` | Optional | `null` | - (`max_iterations`, `wall_clock_timeout`, `per_tool_timeout`, `max_parallel_tools`, `max_output_chars`, `deduplicate`, `builtin_todo_tools`) |
+| `tool_manifest` | `boolean` | Optional | `false` | - |
 | `messaging` | `object` | Optional | `null` | - (coordination participant config) |
 
-`history_messages` is backend-injected for no-CHAT graph paths. `max_messages`, `max_input_tokens`, `truncation_strategy`, and `model` mirror the no-CHAT STM fallback controls documented on the `llm` node page and `LlmNodeModel`.
+`history_messages` on an llm is history written on the node, used when no chat is wired: `build(..., history_messages=...)` gives the run's history to chat nodes only, and an llm has it through a chat wired to its `chat` input. `max_messages`, `max_input_tokens` and `truncation_strategy` bound that history the same way a chat's do (no default window); `model` is usage/logging only.
 
 ### fetch Fields
 
@@ -174,10 +188,13 @@ arrays.
 | `params` | `object|string` | Optional | `null` | `query` |
 | `data` | `object|string` | Optional | `null` | `body` |
 | `json_data` | `object|string` | Optional | `null` | `json_body` |
+| `binary` | `object|string` | Optional | `null` | - (raw bytes body: a binary value `{content_type, base64}`, a `data:` URI or a file descriptor; [nodes/fetch.md](nodes/fetch.md#bytes)) |
+| `files` | `object` | Optional | `null` | - (multipart/form-data file parts, `field name: file`; [nodes/fetch.md](nodes/fetch.md#bytes)) |
 | `tool_mode` | `boolean` | Optional | `false` | - |
 | `tool_name` | `string` | Optional | `null` | - |
 | `tool_description` | `string` | Optional | `null` | - |
 | `tool_parameters` | `object` | Optional | `null` | - |
+| `approval` | `object` | Optional | `null` | - (tool mode: `{rejection, message?}`, each call waits for a person's approval; [RESUMABLE_RUNS.md](wiki/RESUMABLE_RUNS.md)) |
 
 ### skills Fields
 
@@ -228,19 +245,21 @@ Do not mix `node_tool` schemas with callable server tools on the same LLM node i
 
 | Field | Type | Required | Default | Aliases |
 |-------|------|----------|---------|---------|
-| `max_iterations` | `integer` (>= 1) | Optional | `null` (executor default 100) | - |
+| `max_iterations` | `integer` (>= 1) | Optional (required in until mode, here or on its input) | `null` (no limit) | A longer list fails the loop with `LOOP_MAX_ITERATIONS_EXCEEDED`; in until mode, the most iterations before it fails with that code |
+| `until` | `string` (Jinja expression) | Optional | `null` | Sets until mode: repeat until it holds for `value`, `item`, `iteration` ([nodes/loop.md](nodes/loop.md#until-mode)) |
+| `delay` | `number` (>= 0, seconds) | Optional | `null` (no wait) | Wait before every iteration after the first |
 
 ### inner Fields
 
 | Field | Type | Required | Default | Aliases |
 |-------|------|----------|---------|---------|
 | `magic_flow` | `object` | Optional | `null` | `flow`, `graph`, `subgraph` |
-| `parent_state_mapping` | `object` | Optional | `null` | - |
 | `tool_mode` | `boolean` | Optional | `false` | - |
 | `tool_name` | `string` | Optional | `"run_flow"` | - |
 | `tool_description` | `string` | Optional | (default text) | - |
 | `tool_parameters` | `object` | Optional | `null` | - |
 | `tool_timeout` | `number` | Optional | `30.0` | - |
+| `approval` | `object` | Optional | `null` | - (tool mode: `{rejection, message?}`, each call waits for a person's approval; [RESUMABLE_RUNS.md](wiki/RESUMABLE_RUNS.md)) |
 
 ### conditional Fields
 
@@ -265,13 +284,15 @@ Do not mix `node_tool` schemas with callable server tools on the same LLM node i
 |-------|------|----------|---------|-------------|
 | `safety_mode` | `string` | Optional | `"subprocess"` | Execution mode |
 | `timeout` | `number` | Optional | `30.0` | Max execution seconds |
-| `max_output_chars` | `integer` | Optional | `8000` | Max output length |
+| `max_output_chars` | `integer` | Optional | `8000` | Most characters a tool result may hand the model (at least 70; the model's context window). A node-mode result is delivered whole. |
+| `output_limit` | `string` | Optional | `"error"` | `"error"` or `"preview"`: what a tool result over `max_output_chars` becomes |
 | `code` | `string` or `null` | Optional | `null` | When set, runs as a graph node via `run(handler)` and emits `handle-python_exec-result` |
 | `tool_name` | `string` or `null` | Optional | `null` | Tool-mode name; defaults to `execute_python` when omitted |
 | `handles` | `object` or `null` | Optional | `null` | Handle overrides for config inputs and output |
 | `tool_mode` | `boolean` or `null` | Optional | `null` | `null` infers from `code`; `true` with `code` is a fixed tool; `false` forces node mode |
 | `tool_description` | `string` | Optional | (default text) | Fixed-tool description |
 | `tool_parameters` | `object` or `null` | Optional | `null` | Fixed-tool JSON Schema |
+| `approval` | `object` or `null` | Optional | `null` | Tool modes only: `{rejection, message?}`, each call waits for a person's approval ([RESUMABLE_RUNS.md](wiki/RESUMABLE_RUNS.md)) |
 
 ### mcp Fields
 
@@ -520,7 +541,7 @@ Automatic detection or validation of competing edges is **NOT implemented** — 
 
 ### chat Fields
 
-Uses `ChatNodeModel` for chat configuration, including session management, message history assembly via the 5-slot merge pipeline, and STM windowing controls.
+Uses `ChatNodeModel` for chat configuration, including session management, message history assembly via the 5-slot merge pipeline, and the conversation budgets the chat carries.
 
 #### Field Table
 
@@ -528,41 +549,41 @@ Uses `ChatNodeModel` for chat configuration, including session management, messa
 |-------|------|----------|---------|-------------|-------------|
 | `session_id` | `string` or `null` | No | `null` | — | Unique thread/conversation ID for persistence. Maps to backend session storage for message continuity across turns. |
 | `session_required` | `boolean` | No | `false` | — | If `true`, enforce session presence with auto-create fallback. When `false`, the node operates without session persistence. |
-| `history_messages` | `array` or `null` | No | `null` | — | **Backend-authoritative** message history. Populated by backend at build time — NOT read from JSON config. Injected as **Slot 1** of the 5-slot merge pipeline. Each element is a message dict with `role`, `content`, and optional metadata. |
-| `custom_messages` | `array` or `null` | No | `null` | — | Pre-user context messages injected as **Slot 3** of the 5-slot merge pipeline. Useful for injecting static instructions, few-shot examples, or system-style context before the current user message. Each element is a message dict. |
+| `history_messages` | `array` or `null` | No | `null` | — | **Backend-authoritative** message history. Populated by backend at build time (every chat node gets the run's history) — NOT read from JSON config. Injected as **Slot 1** of the 5-slot merge pipeline. Each element is a message dict with `role`, `content`, and optional metadata. |
+| `custom_messages` | `array` or `null` | No | `null` | — | Pre-user context messages injected as **Slot 3** of the 5-slot merge pipeline. Useful for injecting static instructions, few-shot examples, or system-style context before the current user message. Each element is a message dict. Its `system` messages are sent before the history, the others after it (see **Order** below). |
 | `messages_append_mode` | `boolean` | No | `false` | — | Message append mode. `false` = legacy **REPLACE** mode (runtime input messages replace `history_messages`). `true` = **APPEND** mode (runtime messages appended to `history_messages` in Slot 2). |
 | `message` | `string` or `null` | No | `null` | — | Legacy inline message field. Kept for backward compatibility. NOT the primary user-message input path — user messages enter via the `handle_user_message` runtime handle (Slot 5). |
 | `memory` | `object` or `null` | No | `null` | — | Legacy configuration dict. **DEPRECATED** — only `memory.max_input_tokens` is consumed. When `max_input_tokens` is `null` AND `memory.max_input_tokens` is set, the legacy value is used as fallback with a runtime deprecation warning. The legacy `stm` key is deprecated and ignored: when present, NodeChat logs a deprecation warning at init. Use `max_messages` instead. Other keys (`ltm`, etc.) are ignored. |
 | `handles` | `object` or `null` | No | `null` | — | Handle name overrides for custom edge wiring. Maps handle types to custom handle names, e.g. `{"input": "handle_custom_input", "output": "handle_user_message"}`. |
-| `max_messages` | `int` or `null` | No | `null` | `>= 1` | Maximum non-system conversation messages to keep after windowing. **System messages are always preserved and NOT counted** against this limit. The last user message (current turn) is also always preserved. Applied after the 5-slot merge, before the message list is yielded to downstream. Older messages are dropped (newest kept). When `null`, no message-count limit is enforced. |
-| `max_input_tokens` | `int` or `null` | No | `null` | `>= 1` | Maximum estimated tokens for the assembled chat context. Applied AFTER `max_messages` truncation when `truncation_strategy='tail'`, or independently when `truncation_strategy='token_budget'`. Falls back to legacy `memory.max_input_tokens` if that dict key is present (with deprecation warning). Token estimation uses a hardcoded GPT-5 tokenizer (not configurable via `model`). When `null`, no token-budget limit is enforced. |
-| `truncation_strategy` | `string` | No | `"tail"` | `"tail"` or `"token_budget"` | Windowing algorithm. `"tail"` = keep the newest N non-system messages (oldest dropped first). `"token_budget"` = skip message-count truncation entirely and rely solely on token-budget enforcement via `max_input_tokens`. Any other string value is rejected by Pydantic validation (`Literal['tail', 'token_budget']`). |
-| `model` | `string` or `null` | No | `null` | — | Model name for usage/logging tracking only. Does **NOT** affect STM windowing token estimation, which uses a hardcoded GPT-5 tokenizer. Optional — purely informational. |
+| `max_messages` | `int` or `null` | No | `null` | `>= 1` | Most messages other than system messages a request carries, **the current user message included**. Carried on the chat's `ModelChat` and applied once by magic-llm when the request is sent: whole older turns left out; system messages and the current turn always sent, or the request is refused with `COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT`. When `null`, no message-count limit is enforced. |
+| `max_input_tokens` | `int` or `null` | No | `null` | `>= 1` | Token budget of the conversation, carried on the chat's `ModelChat` and applied once by magic-llm when the request is sent: whole older turns left out; system messages and the current turn always sent, or the request is refused with `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT`. Falls back to legacy `memory.max_input_tokens` if that dict key is present (with deprecation warning). When `null`, no token-budget limit is enforced. |
+| `truncation_strategy` | `string` | No | `"tail"` | `"tail"` or `"token_budget"` | `"tail"` = both budgets, applied when the request is sent. `"token_budget"` = the token budget alone (`max_messages` is not passed on). Any other string value is rejected by Pydantic validation (`Literal['tail', 'token_budget']`). |
+| `model` | `string` or `null` | No | `null` | — | Model name for usage/logging tracking only. Does **NOT** affect the budgets. Optional — purely informational. |
 | `file_cache_redis` | `object` or `null` | No | `null` | — | Redis connection for caching parsed PDF attachments (needs the `redis` extra). |
 | `file_cache_ttl_seconds` | `integer` | No | `86400` | `>= 1` | TTL of cached parsed PDFs. |
 
 #### Windowing Semantics (STM)
 
-Windowing is recomputed fresh every `process()` execution over the **accumulated** message list after all 5 merge slots complete:
+The chat node keeps every message it merges and passes `max_messages` and `max_input_tokens` to the `ModelChat` it outputs. magic-llm applies both once, in `ModelChat.get_messages()`, when the request is sent:
 
-1. **System message preservation**: All `role='system'` messages are always preserved and excluded from the `max_messages` count. They survive truncation unchanged.
-2. **Last user preservation**: The most recent `role='user'` message (current turn) is always preserved and never dropped, regardless of truncation aggressiveness.
-3. **Tool-call atomicity**: Tool-call chains (an `assistant` message with `tool_calls` + consecutive `tool` role results) are treated as atomic units. A chain is either fully kept or fully dropped — never split. Windowing cuts only at chain boundaries.
-4. **Windowing timing**: Applied after the 5-slot merge (post-Slot 5, pre-yield) on every `process()` turn. This means windowing operates over the full accumulated message history, not just the current turn.
-5. **Two-layer defense**:
-   - **Layer 1 (PRIMARY)**: `NodeChat.process()` applies `apply_windowing()` with `max_messages` + `max_input_tokens` post-merge.
-   - **Layer 2 (SAFETY NET)**: `ModelChat.__init__(max_input_tokens=...)` retains existing provider-level token truncation. Layer 1 is the primary control; Layer 2 is a fallback.
-6. **Hardcoded GPT-5 token estimation**: Token estimation for STM windowing uses a hardcoded GPT-5 tokenizer (`tiktoken.encoding_for_model("gpt-5")`). The `model` field on the node does NOT affect token estimation; if the model is used, it is for usage/logging tracking only. If GPT-5 is unknown to tiktoken, the encoding silently falls back to `cl100k_base`.
+1. **Turns**: a turn is a user message and every message after it up to the next user message, so a tool call stays with its results. Whole older turns are left out, oldest first; the turns kept are contiguous, so a request can carry fewer messages than `max_messages`.
+2. **What counts**: `max_messages` counts every message but system ones, the current user message included. `max_input_tokens` counts the estimated tokens of the whole request.
+3. **Always sent**: system messages and the current turn (the last user message and everything after it). When they alone exceed a budget, the request is refused before any provider call with `COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT` or `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT` (the llm node's `error_code`).
+4. **Order**: the windows move no message. The chat node has already put every `system` message first (its system input, then those of the history, the runtime messages and `custom_messages`), then the rest of the conversation and the current turn in their order, with or without a window ([nodes/chat.md](nodes/chat.md#message-order)); an llm puts its own system input before those and its message after them.
+5. **An llm's own message**: an llm that adds its `message` input to the chat makes it the current turn, so it counts and the chat's own current message becomes an older turn.
+6. **No message is shortened**: both budgets leave out whole messages.
+
+Before this, `max_messages` was applied by the chat node, message by message (moving system messages to the front was part of that step; it is now the chat's message order, window or not), with older replies kept without their question, a tool exchange kept even past N, and an llm's own `message` added after the window, uncounted.
 
 #### NodeLLM No-CHAT Relation
 
-When a graph connects `user_input → llm` **without** a `chat` node (the no-CHAT fallback path), `NodeLLM` applies its own windowing on `history_messages` using the same `apply_windowing()` utility. In this path, when no `max_messages` is explicitly configured, a runtime default of **30** (`NodeLLM.DEFAULT_MAX_MESSAGES`) is applied to protect against unbounded context. This default does NOT apply when a `chat` node is present — NodeChat owns windowing in that case.
+`build(..., history_messages=...)` gives the run's history to chat nodes only. An llm **without** a chat wired to its `chat` input gets none of it; it sends its own system and message inputs and any history written on the node (`data.history_messages`), bounded by its own `max_messages` (no default) and `max_input_tokens`, applied the same way when the request is sent.
 
 #### Legacy Compatibility Notes
 
 - **`max_input_tokens` first-class field wins**: When both `max_input_tokens` and `memory.max_input_tokens` are set, the first-class field takes precedence and NO deprecation warning is logged.
 - **`memory` field NOT removed**: The `memory` dict remains for backward compatibility but is formally DEPRECATED. Only the `max_input_tokens` key is consumed; other keys pass through unmodified. Removal is deferred to the next major version.
-- **Additive defaults**: All new STM fields (`max_messages`, `max_input_tokens`, `truncation_strategy`, `model`) are `null`/`"tail"` by default. Existing graphs without these fields work identically — no windowing is applied unless explicitly configured.
+- **Additive defaults**: All STM fields (`max_messages`, `max_input_tokens`, `truncation_strategy`, `model`) are `null`/`"tail"` by default. Without them the whole conversation is sent.
 - **Zero values are rejected**: Pydantic `ge=1` validation rejects `max_messages=0` and `max_input_tokens=0` at model construction time with `ValidationError`.
 
 #### Example JSON
@@ -603,9 +624,20 @@ When a graph connects `user_input → llm` **without** a `chat` node (the no-CHA
 
 No Pydantic model. Behaves as silent `end` node.
 
+### interrupt Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `kind` | `string` | Optional | `"input"` | `approval`, `input` or `choice` |
+| `message` | `string` | Optional | `null` | The question; the `message` input wins; one is required when the node runs |
+| `schema` | `object` | Optional | `null` | Kind `input` only: JSON Schema of the answer |
+| `choices` | `array` of `string` | Optional | `null` | Kind `choice` only: at least two distinct options |
+
+See [nodes/interrupt.md](nodes/interrupt.md).
+
 ---
 
-## Edge JSON Structure
+## Edge JSON Structure *(version 1)*
 
 Each edge in `edges` array must contain:
 
@@ -630,7 +662,10 @@ Other edge keys, such as a UI `type`, are ignored.
 
 ---
 
-## Handle Naming Convention
+## Handle Naming Convention *(version 1; the node classes' internal names)*
+
+Version 2 edges use the short port names in [wiki/GRAPH_FORMAT_V2.md](wiki/GRAPH_FORMAT_V2.md#ports);
+`build()` translates them to the handles below.
 
 ### Default Output Handles
 
@@ -647,13 +682,13 @@ Other edge keys, such as a UI `type`, are ignored.
 | `send_message` | `handle_message_output`, `content` (system streaming) |
 | `loop` | `handle_item`, `handle_end` |
 | `conditional` | Dynamic (from `output_handles` or condition result) |
-| `inner` | `handle_content_stream`, `handle_execution_content`, `handle_execution_extras` |
+| `inner` | `handle_content_stream`, `handle_execution_content`, `handle_execution_extras`; with `tool_mode`, `handle-tool-definition` |
 | `end` | `handle_end_output` |
 | `void` | None |
 | `python_exec` | Tool mode: `handle-tool-definition`; node mode: `handle-python_exec-result` |
 | `mcp` | `handle-tool-definition` |
 | `node_tool` | `handle-tool-definition` |
-| `hook` | `handle-user-output`, `handle-debug-output`, `handle-feedback-output` |
+| `hook` | `handle-user-output`, `handle-debug-output`, `handle-feedback-output`, `handle-child-call` (lifecycle child call) |
 | `codex` | `handle_user_message` |
 | `skills` | `handle-skills` |
 | `memory` | `handle_memory_output` |
@@ -666,12 +701,12 @@ Other edge keys, such as a UI `type`, are ignored.
 | `text` | Registry includes `handle_flow_input`, but current `NodeText` ignores inputs and emits configured static text |
 | `constant` | None (source node) |
 | `parser` | Arbitrary template variables; `handle_parser_input_*` is the common dynamic pattern |
-| `fetch` | `handle-url`, `handle-fetch-method`, `handle-fetch-data`, `handle-fetch-json_data`, `handle-fetch-headers`, `handle_fetch_input` |
+| `fetch` | `handle-url`, `handle-fetch-method`, `handle-fetch-data`, `handle-fetch-json_data`, `handle-fetch-headers`, `handle-fetch-binary`, `handle-fetch-files`, `handle_fetch_input` |
 | `client` | Runtime overrides: `handle-client-engine`, `handle-client-model` |
 | `llm` | `handle-client-provider`, `handle-chat`, `handle-skills`, `handle-system-context`, `handle_user_message`, tool handles; runtime-overridable generation handles: `handle-llm-temperature`, `handle-llm-top_p`, `handle-llm-max_tokens`, `handle-llm-stream`, `handle-llm-iterate`, `handle-llm-json_output`, `handle-llm-reasoning_effort` |
 | `chat` | `handle-system-context`, `handle_user_message`, `handle_messages`, `handle_user_files`, `handle_user_images` |
 | `send_message` | `handle_send_extra` |
-| `loop` | `handle_list`, `handle_loop` |
+| `loop` | `handle_list` (until mode: `handle_start`), `handle_loop`, `handle_max_iterations`, `handle_delay` |
 | `conditional` | `handle_input` plus custom merge input handles; `handle-client-provider` in `llm` mode |
 | `inner` | `handle_user_message`, `handle_client_extras` |
 | `end` | `handle_flow_input` |
@@ -684,11 +719,11 @@ Other edge keys, such as a UI `type`, are ignored.
 | `skills` | None (source node) |
 | `memory` | `handle_memory_input`, `handle-client-provider` |
 
-Some runtime-consumed input handles are accepted through warn-mode opaque-handle behavior even when the static registry has not promoted them to strict canonical inputs yet.
+These tables follow the node registry (`magic_agents.registry`; print it with `python -m magic_agents.registry`), which declares every input and output with its port type. `magic_agents.util.handle_registry.CANONICAL_INPUT_HANDLES` / `CANONICAL_OUTPUT_HANDLES` are computed from it and list every declared port of every mode. Port families (llm tool slots, parser variables, conditional inputs and routes, python_exec handler keys) are matched by prefix or accepted by name instead.
 
 ### Port Cardinality
 
-Generated from `magic_agents.util.handle_registry.PORT_CARDINALITY`:
+Declared on the registry ports (`Port.cardinality`) and exposed as `magic_agents.util.handle_registry.PORT_CARDINALITY`:
 
 | Node Type | Handle | Cardinality | Exclusive |
 |-----------|--------|-------------|-----------|
@@ -704,12 +739,12 @@ Generated from `magic_agents.util.handle_registry.PORT_CARDINALITY`:
 | `end` | `handle_flow_input` | `many` | `False` |
 | `conditional` | `handle_input` | `many` | `False` |
 | `conditional` | `handle-client-provider` | `one` | `True` |
-| `loop` | `handle_list` | `one` | `True` |
+| `loop` | `handle_list`, `handle_start`, `handle_max_iterations`, `handle_delay` | `one` | `True` |
 | `loop` | `handle_loop` | `many` | `False` |
 | `inner` | `handle_user_message` | `one` | `True` |
 | `inner` | `handle_client_extras` | `one` | `True` |
 | `send_message` | `handle_send_extra` | `one` | `True` |
-| `fetch` | `handle-url`, `handle-fetch-method`, `handle-fetch-data`, `handle-fetch-json_data`, `handle-fetch-headers`, `handle_fetch_input` | `one` | `True` |
+| `fetch` | `handle-url`, `handle-fetch-method`, `handle-fetch-data`, `handle-fetch-json_data`, `handle-fetch-headers`, `handle-fetch-binary`, `handle-fetch-files`, `handle_fetch_input` | `one` | `True` |
 | `client` | `handle-client-model`, `handle-client-engine` | `one` | `True` |
 | `python_exec` | `handle-python_exec-safety_mode`, `handle-python_exec-timeout`, `handle-python_exec-max_output_chars` | `one` | `True` |
 | `void` | `handle-void` | `many` | `False` |
@@ -724,7 +759,7 @@ Notes:
 
 ---
 
-## Legacy Handle Migration
+## Legacy Handle Migration *(version 1)*
 
 **Clean-break policy** — legacy handles are rejected at validation.
 
@@ -739,25 +774,28 @@ Users must reconnect edges manually. No automatic migration.
 
 ---
 
-## Validation Behavior
+## Validation Behavior *(version 1)*
 
 ### Backend Validation (`extra='forbid'`)
 
-All Pydantic node models reject unknown fields. Failures surface as:
+A version 1 graph is migrated and then validated as version 2. Failures surface as:
 
 | Failure | Raised / reported as | Blocks the run? |
 |---------|----------------------|-----------------|
-| Unknown or missing `data` field | `pydantic.ValidationError` from the node model (`extra_forbidden`, `missing`) raised by `build()` | Yes (build raises) |
-| Unknown node `type` | `ValueError("Unsupported node type: {type}. Available types: [...]")` raised by `build()` | Yes (build raises) |
+| Unknown or invalid `data` field | `GraphValidationError` (`UNKNOWN_DATA_FIELD`, `INVALID_DATA`) raised by `build()` | Yes (build raises) |
+| Unknown node `type` | `GraphValidationError` (`UNKNOWN_NODE_TYPE`) raised by `build()` | Yes (build raises) |
+| Edge to a missing node or port, port type mismatch, required input or cardinality, duplicate ids, self-loop | Tolerated for version 1 only: listed in the `GRAPH_FORMAT_V1_DEPRECATED` diagnostic (`v2_errors`), then handled as below | No |
 | Structural graph problem (user_input count, duplicate edge) | `GraphValidationError` in `graph._validation_errors` | Yes |
 | Invalid Hook template / Fetch template | `HookValidationError` / `FetchTemplateValidationError` | Yes |
 | Edge to/from a missing node, self-loop | `InvalidEdgeSource` / `InvalidEdgeTarget` / `SelfLoopEdge` (edge is dropped) | No |
 | Unknown or legacy source handle | `InvalidSourceHandle` / `LegacyHandleRejected` | No (the edge never delivers) |
 | Unknown target handle, fan-in conflicts | contract diagnostics (`PORT_TARGET_HANDLE_UNKNOWN`, …) in `graph.contract_report` | No |
 
-### Contract Validation (`contract_config`)
+### Contract Validation (`contract_config`) — removed
 
-Graphs may include a `contract_config` object at the top level with a `mode` field:
+`build()` no longer reads `contract_config`: the migration drops it and the
+contract report always runs in `warn` mode. Version 2 validation is strict and
+blocking. The table below is the former behavior:
 
 | Mode | Behavior |
 |------|----------|
@@ -770,9 +808,11 @@ Graphs may include a `contract_config` object at the top level with a `mode` fie
 
 A `GraphContractReport` is attached to the built model and accessible via `model.contract_report`.
 
-### UI-Only Fields Rejected
+### UI-Only Fields *(moved to `ui` by the migration)*
 
-These fields are frontend-only and rejected by backend:
+These fields are frontend-only. A version 1 graph may carry them: the migration
+moves them to the node's `ui`. A version 2 graph keeps them in `ui` (anything
+else is rejected):
 
 - `measured` — ReactFlow node sizing
 - `inputs` — Parser input handle list (frontend strips before POST)
@@ -780,11 +820,13 @@ These fields are frontend-only and rejected by backend:
 - `dragging` — ReactFlow drag state
 - `positionAbsolute` — ReactFlow computed position
 
-Frontend MUST strip these before sending to backend.
+Version 2: put them in `ui`; consumers no longer strip them before `build()`.
 
 ---
 
-## Example Valid Graph
+## Example Valid Graph *(version 1)*
+
+The version 2 form of this loop, with tools, is in [wiki/GRAPH_FORMAT_V2.md](wiki/GRAPH_FORMAT_V2.md#complete-example-an-agent-loop-with-tools).
 
 ```json
 {

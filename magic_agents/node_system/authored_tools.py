@@ -10,12 +10,17 @@ from magic_agents.models.tool_schema import function_tool_schema, validate_tool_
 
 
 class FixedPythonTool:
-    def __init__(self, *, code, name, description, parameters, node_id, safety_mode, timeout, max_output_chars):
+    def __init__(self, *, code, name, description, parameters, node_id, safety_mode, timeout, max_output_chars,
+                 output_limit='error'):
         self.tool_schema = function_tool_schema(name, description, parameters)
         self.__name__ = name
         self._source_node_id = node_id
         self._code = code
-        self._config = dict(safety_mode=safety_mode, timeout=timeout, max_output_chars=max_output_chars)
+        self._config = dict(safety_mode=safety_mode, timeout=timeout)
+        # The result goes back to the model: max_output_chars keeps it within
+        # the model's context window (magic_agents.util.tool_output).
+        self._max_output_chars = max_output_chars
+        self._output_limit = output_limit
 
     @property
     def tool_callable(self):
@@ -28,11 +33,18 @@ class FixedPythonTool:
         result = await CodeRunner(**self._config).execute(self._code, copy.deepcopy(arguments))
         if 'error' in result:
             raise RuntimeError(result['error'])
+        from magic_agents.util.tool_output import limit_tool_output
         content = json.dumps(result['result'], ensure_ascii=False, allow_nan=False)
-        limit = self._config['max_output_chars']
-        if len(content) > limit:
-            return content[:limit] + f"\n... [truncated {len(content) - limit} chars]"
-        return content
+        # Whole, a labelled preview (output_limit 'preview') or ToolOutputLimitError: never a cut.
+        return limit_tool_output(self.__name__, content, self._max_output_chars, self._output_limit)
+
+
+def _plain(value):
+    """A tool result value: a completion chunk becomes its text."""
+    if hasattr(value, 'choices') and value.choices:
+        delta = getattr(value.choices[0], 'delta', None)
+        return getattr(delta, 'content', '') or ''
+    return value
 
 
 class GraphTool:
@@ -43,12 +55,13 @@ class GraphTool:
         self._source_node_id = node.node_id
         self._node = node
         self._chat_log = chat_log
-        self._extras = copy.deepcopy(node._prepare_child_extras(
-            node.inputs.get(node.HANDLER_CLIENT_EXTRAS, {}),
-            getattr(chat_log, 'flow_state', None) or {},
-        ))
+        self._extras = copy.deepcopy(node._prepare_child_extras(node.inputs.get(node.HANDLER_CLIENT_EXTRAS, {})))
         self._timeout = data.tool_timeout
         self._events = []
+        # Named inputs wired in the parent graph: fixed for every call.
+        self._fixed = node.named_input_values()
+        # The subgraph's conversation (the inner node's history input), fixed for every call.
+        self._history = copy.deepcopy(node.inputs.get(node.INPUT_HISTORY))
 
     @property
     def tool_callable(self):
@@ -104,7 +117,21 @@ class GraphTool:
         from magic_agents.execution.reactive_executor import execute_graph_reactive
         from magic_agents.hooks.hook_registry import HookRegistry
         from magic_agents.node_system.NodeInner import SubFlowOutcome
-        graph = self._node._tool_graph_factory(copy.deepcopy(arguments), copy.deepcopy(self._extras))
+        node = self._node
+        # Each named input of the subgraph takes its wired value, else the
+        # call's argument of that name when the tool declares that parameter;
+        # the rest keep their defaults.
+        declared = self.tool_schema['function']['parameters'].get('properties')
+        offered = arguments if not isinstance(declared, dict) else {
+            name: value for name, value in arguments.items() if name in declared}
+        named = {name: self._fixed[name] if name in self._fixed else offered[name]
+                 for name in node.named_inputs if name in self._fixed or name in offered}
+        options = {}
+        if node.named_inputs:
+            options['named'] = named
+        if self._history is not None:
+            options['history'] = copy.deepcopy(self._history)
+        graph = node._tool_graph_factory(copy.deepcopy(arguments), copy.deepcopy(self._extras), **options)
         child_run_id = f'run-{uuid.uuid4().hex}'
         parent_hooks = self._node._hooks
         child_hooks = parent_hooks.fork_for_child(child_run_id=child_run_id, parent_node_id=self._source_node_id) if parent_hooks else HookRegistry()
@@ -130,13 +157,27 @@ class GraphTool:
                     outcome.observe(content, path)
         values = []
         for node_id in sorted(graph.nodes):
-            node = graph.nodes[node_id]
-            if getattr(node, 'node_type', None) == 'end':
-                values.extend(node.inputs.values())
+            child = graph.nodes[node_id]
+            if getattr(child, 'node_type', None) == 'end':
+                values.extend(child.inputs.values())
         if outcome.failed:
             partial = '\n'.join(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
                                 for value in values if value is not None)
-            raise outcome.failure(partial_content=partial, child_run_id=child_run_id, tool=True)
+            error = outcome.failure(partial_content=partial, child_run_id=child_run_id, tool=True)
+            declared = getattr(error, 'declared', None)
+            if isinstance(declared, dict):
+                # The run's TOOL_RESULT event names the code (the model reads type and message).
+                from magic_llm.agent.tool_executor import CURRENT_TOOL_CALL
+                call = CURRENT_TOOL_CALL.get()
+                if call is not None:
+                    self._events.append({'type': 'tool_failure', 'tool_call_id': call.id,
+                                         'error_code': declared['code']})
+            raise error
+        if node.named_outputs:
+            # The subgraph's named outputs: one is the result; several are an object by
+            # name. The tool executor serializes it (as it does any tool's result).
+            outputs = {name: _plain(value) for name, value in node._named_output_values(graph).items()}
+            return next(iter(outputs.values())) if len(outputs) == 1 else outputs
         if not values:
             raise RuntimeError('Inner tool completed without a value reaching End')
         result = values[0] if len(values) == 1 else values

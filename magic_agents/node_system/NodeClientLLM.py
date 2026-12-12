@@ -4,6 +4,7 @@ from typing import Optional
 
 from magic_agents.models.factory.Nodes import ClientNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 from magic_agents.util.env_resolver import ReservedEnvVariableError, resolve_env_placeholders, resolve_env_string
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
 from magic_llm import MagicLLM
@@ -57,6 +58,8 @@ class NodeClientLLM(Node):
         self._default_model = getattr(data, 'model', None)
         self._default_api_info = getattr(data, 'api_info', None)
         self._endpoint = data.endpoint
+        # build(..., clients=...) replaces a role reference with its binding.
+        self._unbound_role = data.ref
         self._base_extra_data = dict(getattr(data, 'extra_data', {}) or {})
         self._client_args_preview = {
             "engine": self._default_engine,
@@ -69,6 +72,8 @@ class NodeClientLLM(Node):
         self._initialize_client(self._default_engine, self._default_model)
 
     def _build_magic_llm_args(self, engine: Optional[str], model: Optional[str]) -> dict:
+        if self._unbound_role is not None:
+            raise ClientConfigurationError("The client's model role has no binding; pass it in build(clients=...)")
         raw_api_info = self._default_api_info
         if raw_api_info is None or raw_api_info == "":
             api_info = {}
@@ -180,3 +185,26 @@ class NodeClientLLM(Node):
             state['init_error_type'] = self.init_error_type
         
         return state
+
+
+register_node(NodeDefinition(
+    type='client',
+    title='Model client',
+    category='model',
+    description='Builds a model client from engine, model and connection settings.',
+    node_class=NodeClientLLM,
+    config_model=ClientNodeModel,
+    child_call='resource',
+    inputs=(
+        Port(NodeClientLLM.DEFAULT_INPUT_MODEL, T.TEXT, 'Model name for this run.', cardinality='one',
+             rename=('model',), setting='model', name='model'),
+        Port(NodeClientLLM.DEFAULT_INPUT_ENGINE, T.TEXT, 'Engine for this run.', cardinality='one',
+             rename=('engine',), setting='engine', name='engine'),
+    ),
+    outputs=(
+        Port(NodeClientLLM.DEFAULT_OUTPUT_HANDLE, T.MODEL, 'The model client.', rename=('output', 'client'),
+             name='client'),
+    ),
+    field_aliases={'provider': 'engine', 'config': 'api_info', 'credentials': 'api_info', 'model_name': 'model'},
+    extra_data=True,
+))

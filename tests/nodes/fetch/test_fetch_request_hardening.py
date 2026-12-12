@@ -42,6 +42,8 @@ from magic_agents.node_system.fetch_request import (
     safe_url,
 )
 from magic_agents.util.aio import wait_for
+from tests.support.openai_wire import OpenAIWire, call, llm_graph, reply
+from tests.support.openai_wire import edge as wire_edge, node as wire_node
 
 
 pytestmark = pytest.mark.asyncio
@@ -280,9 +282,120 @@ async def test_response_parsing_is_the_same_for_plain_and_hook_controlled_step()
                 assert error_frames(events) == []
                 values.append(output(graph, "fetch", "handle_fetch_output"))
             assert values[0] == values[1]
-            # text/plain stays text; a POST without a body sends nothing.
-            assert values[0] == ("123" if config["url"].endswith("/text") else {})
-    assert [item["path"] for item in requests] == ["/text", "/text"]
+            # text/plain stays text; a POST without a body is sent as it is.
+            assert values[0] == ("123" if config["url"].endswith("/text") else
+                                 {"query": {}, "headers": {}, "json": None, "body": ""})
+    assert [(item["method"], item["path"]) for item in requests] == [
+        ("GET", "/text"), ("GET", "/text"), ("POST", "/echo"), ("POST", "/echo")]
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE", "PUT", "PATCH"])
+async def test_a_request_without_a_body_is_sent_with_its_method(method):
+    async with http_server() as (base, requests):
+        graph, events, _ = await run(fetch_graph({"url": base + "/echo?id={{ handle_fetch_input }}",
+                                                  "method": method}), "42")
+        assert error_frames(events) == []
+        assert requests == [{"method": method, "path": "/echo", "query": {"id": "42"}, "headers": {}, "body": ""}]
+        assert output(graph, "fetch", "handle_fetch_output")["query"] == {"id": "42"}
+
+
+# ---------------------------------------------------------------------------
+# Env references: {{env.NAME}} in a named input's default (graph-authored)
+# ---------------------------------------------------------------------------
+
+ENV_REF = "{{env." + CANARY_NAME + "}}"
+
+
+def env_default_graph(base, port, default, target, *, through_parser=False):
+    """Named input ``key`` (its default) -> fetch ``target``; the same value -> end ``seen``."""
+    nodes = [{"id": "chat", "type": "user_input"},
+             {"id": "key", "type": "user_input", "data": {"input": "key", "port": port, "default": default}},
+             {"id": "fetch", "type": "fetch", "data": {"url": base + "/echo", "method": "POST"}},
+             {"id": "response", "type": "end", "data": {"output": "response"}},
+             {"id": "seen", "type": "end", "data": {"output": "seen"}}]
+    edges = [{"id": "show", "source": "key", "sourceHandle": "value", "target": "seen", "targetHandle": "input"},
+             {"id": "got", "source": "fetch", "sourceHandle": "response", "target": "response",
+              "targetHandle": "input"}]
+    if through_parser:
+        nodes.append({"id": "copy", "type": "parser", "data": {"text": "{{ key }}"}})
+        edges += [{"id": "to-copy", "source": "key", "sourceHandle": "value", "target": "copy", "targetHandle": "key"},
+                  {"id": "use", "source": "copy", "sourceHandle": "text", "target": "fetch", "targetHandle": target}]
+    else:
+        edges.append({"id": "use", "source": "key", "sourceHandle": "value", "target": "fetch",
+                      "targetHandle": target})
+    return {"schema_version": 2, "timeout": 5, "nodes": nodes, "edges": edges}
+
+
+@pytest.mark.parametrize(("port", "default", "target", "sent"), [
+    ("JSON", {"X-Key": ENV_REF}, "headers", lambda request: request["headers"]),
+    ("JSON", {"auth": "Bearer " + ENV_REF, "list": [ENV_REF]}, "json_data", lambda request: json.loads(request["body"])),
+    ("TEXT", "{url}/echo?key=" + ENV_REF, "url", lambda request: request["query"]),
+])
+async def test_an_env_reference_in_a_named_input_default_is_resolved_in_the_request_field_it_reaches(
+        port, default, target, sent):
+    async with http_server() as (base, requests):
+        default = default.replace("{url}", base) if isinstance(default, str) else default
+        graph = build(env_default_graph(base, port, default, target), message="go")
+        events = [event async for event in run_agent(graph)]
+    assert error_frames(events) == []
+    expected = {"headers": {"X-Key": CANARY}, "json_data": {"auth": "Bearer " + CANARY, "list": [CANARY]},
+                "url": {"key": CANARY}}[target]
+    assert [sent(request) for request in requests] == [expected]
+    # Everywhere else the value is the text the graph wrote: never the env value.
+    assert graph.nodes["seen"].inputs["handle_flow_input"] == default
+
+
+async def test_an_env_reference_to_a_reserved_name_fails_the_fetch_before_sending():
+    async with http_server() as (base, requests):
+        graph = build(env_default_graph(base, "JSON", {"X-Key": "{{env.MAGIC_AGENTS_RESERVED_ENV}}"}, "headers"),
+                      message="go")
+        events = [event async for event in run_agent(graph)]
+    assert requests == []
+    (frame,) = error_frames(events)
+    assert frame["error_type"] == "TemplateError" and "reserved" in frame["error_message"]
+
+
+async def test_an_env_placeholder_passed_as_an_input_value_is_data():
+    async with http_server() as (base, requests):
+        graph = build(env_default_graph(base, "JSON", {}, "headers"), message="go",
+                      inputs={"key": {"X-Key": ENV_REF}})
+        events = [event async for event in run_agent(graph)]
+    assert error_frames(events) == []
+    assert [request["headers"] for request in requests] == [{"X-Key": ENV_REF}]
+
+
+async def test_an_env_reference_changed_on_its_way_to_the_request_is_data():
+    async with http_server() as (base, requests):
+        graph = build(env_default_graph(base, "TEXT", base + "/echo?key=" + ENV_REF, "url", through_parser=True),
+                      message="go")
+        events = [event async for event in run_agent(graph)]
+    assert error_frames(events) == []
+    assert [request["query"] for request in requests] == [{"key": ENV_REF}]
+
+
+async def test_an_env_reference_is_resolved_in_the_request_of_a_fetch_tool(monkeypatch):
+    async with http_server() as (base, requests):
+        wire = OpenAIWire(reply(None, calls=[call("c1", "ping", {})]), reply("Done.")).install(monkeypatch)
+        spec = llm_graph({}, tools=[wire_node("ping", "fetch", {
+            "url": base + "/echo", "method": "POST", "tool_mode": True, "tool_name": "ping",
+            "tool_parameters": {"type": "object", "properties": {}}})])
+        spec["nodes"].append(wire_node("key", "user_input", {"input": "key", "port": "JSON",
+                                                             "default": {"X-Key": ENV_REF}}))
+        spec["edges"].append(wire_edge("use", "key", "value", "ping", "headers"))
+        graph = build(spec, message="go")
+        events = [event async for event in run_agent(graph)]
+    assert error_frames(events) == []
+    assert [request["headers"] for request in requests] == [{"X-Key": CANARY}]
+    # The model sees the response, never the request it was sent with.
+    assert CANARY not in json.dumps(wire.requests[0])
+
+
+async def test_a_fetch_tool_sends_a_request_without_a_body():
+    async with http_server() as (base, requests):
+        tool = FetchToolCallable(url_template=base + "/echo?id={{id}}", method="DELETE", tool_name="remove")
+        result = json.loads(await tool(id="7"))
+        assert result["query"] == {"id": "7"}
+        assert [(item["method"], item["query"], item["body"]) for item in requests] == [("DELETE", {"id": "7"}, "")]
 
 
 async def test_headers_are_templated_in_both_modes_and_line_breaks_are_rejected():
@@ -619,11 +732,36 @@ async def test_inner_flow_with_a_failing_child_fetch_returns_fast():
     assert "timed out waiting for inputs" not in json.dumps(frames)
 
 
-async def test_no_inputs_still_yields_an_empty_result_without_a_request():
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_a_fetch_without_inputs_sends_its_request_when_it_runs(method):
+    """A step fetch that runs sends its request: a source node (no incoming edge) too."""
     async with http_server() as (base, requests):
-        node = NodeFetch(FetchNodeModel(url=base + "/status/500", method="GET"), node_id="f")
-        events = [event async for event in node.process(ModelAgentRunLog()) if event["type"] == node.OUTPUT_HANDLE]
-    assert requests == [] and events[0]["content"]["content"] == {}
+        data = {"schema_version": 2, "timeout": 5, "nodes": [
+            {"id": "chat", "type": "user_input"},
+            {"id": "fetch", "type": "fetch", "data": {"url": base + "/echo?q=static", "method": method}},
+            {"id": "out", "type": "end", "data": {"output": "response"}},
+        ], "edges": [{"id": "e", "source": "fetch", "sourceHandle": "response", "target": "out",
+                      "targetHandle": "input"}]}
+        graph, events, _ = await run(data, "unused")
+    assert error_frames(events) == []
+    assert [(item["method"], item["query"]) for item in requests] == [(method, {"q": "static"})]
+    assert graph.nodes["out"].inputs["handle_flow_input"]["query"] == {"q": "static"}
+
+
+async def test_a_fetch_whose_only_input_delivered_null_sends_its_request():
+    async with http_server() as (base, requests):
+        data = {"schema_version": 2, "timeout": 5, "nodes": [
+            {"id": "chat", "type": "user_input"},
+            {"id": "maybe", "type": "user_input", "data": {"input": "maybe", "port": "TEXT", "required": False}},
+            {"id": "fetch", "type": "fetch", "data": {"url": base + "/echo?q=static", "method": "DELETE"}},
+            {"id": "out", "type": "end", "data": {"output": "response"}},
+        ], "edges": [
+            {"id": "e1", "source": "maybe", "sourceHandle": "value", "target": "fetch", "targetHandle": "input"},
+            {"id": "e2", "source": "fetch", "sourceHandle": "response", "target": "out", "targetHandle": "input"}]}
+        graph = build(copy.deepcopy(data), message="unused", inputs={})
+        events = [event async for event in run_agent(graph)]
+    assert error_frames(events) == []
+    assert [(item["method"], item["query"]) for item in requests] == [("DELETE", {"q": "static"})]
 
 
 async def test_tool_mode_non_2xx_still_returns_the_body_to_the_model_with_secrets_scrubbed():

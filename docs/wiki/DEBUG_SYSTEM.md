@@ -59,7 +59,7 @@ Current preset names:
 | Event type | Shape |
 | --- | --- |
 | `debug` | per-error or per-node structured payload |
-| `debug_summary` | forwarded only when a node emits one; the end-of-run `GraphDebugFeedback` goes to `debug_callback` as a `GRAPH_END` `DebugEvent` (rendered as `debug_summary` by the `DebugSSEHook` sink), not to the `run_agent()` stream |
+| `debug_summary` | forwarded only when a node emits one; the observer's end-of-run `GraphExecutionSummary` goes to `debug_callback` as a `GRAPH_END` `DebugEvent` (rendered as `debug_summary` by the `DebugSSEHook` sink), not to the `run_agent()` stream |
 | `loop_progress` | loop progress event |
 
 ## Observer architecture
@@ -104,5 +104,4 @@ That is why consumers and tests must branch on the event `type` instead of blind
 
 ## Related systems that touch debug output
 
-- `CallbackEmitter` in `magic_agents.agt_flow` bridges selected structured execution/debug events to external callbacks; current direct emissions are graph boundary events. See [../hooks/CALLBACK_EMITTER.md](../hooks/CALLBACK_EMITTER.md).
 - hooks and debug observers are separate systems: hooks observe lifecycle, observers format/filter/emit debug data

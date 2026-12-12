@@ -1,0 +1,63 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "web_read",
+    "title": "Read a web page",
+    "description": "Fetch a URL with GET and return its text: HTML is reduced to its visible text, other text is returned as is and JSON as JSON text."
+  },
+  "nodes": [
+    {
+      "id": "url",
+      "type": "user_input",
+      "data": {
+        "input": "url",
+        "port": "TEXT",
+        "description": "The address of the page (http or https)."
+      }
+    },
+    {
+      "id": "get",
+      "type": "fetch",
+      "data": {
+        "method": "GET"
+      }
+    },
+    {
+      "id": "to-text",
+      "type": "parser",
+      "data": {
+        "text": "{%- if page is string -%}{{- page | regex_replace('<script[^>]*>.*?</script[^>]*>', ' ', true, true) | regex_replace('<style[^>]*>.*?</style[^>]*>', ' ', true, true) | regex_replace('<noscript[^>]*>.*?</noscript[^>]*>', ' ', true, true) | regex_replace('<template[^>]*>.*?</template[^>]*>', ' ', true, true) | regex_replace('<svg[^>]*>.*?</svg[^>]*>', ' ', true, true) | regex_replace('<!--.*?-->', ' ', false, true) | regex_replace('<((br|hr)[^>]*|/(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote|pre|ul|ol|table))[ ]*>', '\\n', true) | regex_replace('<[^>]+>', ' ') | regex_replace('&nbsp;', ' ') | regex_replace('&lt;', '<') | regex_replace('&gt;', '>') | regex_replace('&quot;', '\"') | regex_replace('&#39;', \"'\") | regex_replace('&amp;', '&') | regex_replace('[ \\t\\r\\f\\v]+', ' ') | regex_replace(' ?\\n[ \\n]*', '\\n') | trim -}}{%- else -%}{{- page | tojson -}}{%- endif -%}"
+      }
+    },
+    {
+      "id": "text",
+      "type": "end",
+      "data": {
+        "output": "text"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "address",
+      "source": "url",
+      "sourceHandle": "value",
+      "target": "get",
+      "targetHandle": "url"
+    },
+    {
+      "id": "page",
+      "source": "get",
+      "sourceHandle": "response",
+      "target": "to-text",
+      "targetHandle": "page"
+    },
+    {
+      "id": "done",
+      "source": "to-text",
+      "sourceHandle": "text",
+      "target": "text",
+      "targetHandle": "input"
+    }
+  ]
+}

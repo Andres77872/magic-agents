@@ -3,62 +3,34 @@
 This uses raw graph definitions so API imports receive the same scope rules as
 the editor. It does not instantiate nodes or execute Hook templates.
 """
-from magic_agents.util.handle_registry import get_canonical_input_handles
-from magic_agents.util.const import HANDLE_VOID
+from magic_agents.registry import PortType, get_definition, registry
+from magic_agents.registry.views import DerivedMapping, DerivedSet
 
 
 LIFECYCLE_EVENTS = frozenset({"onStart", "onDeliver", "onError", "onFinish", "onCancel"})
-EXECUTABLE_TYPES = frozenset({
-    "chat", "llm", "end", "text", "constant", "user_input", "parser", "fetch",
-    "client", "send_message", "void", "loop", "inner", "conditional",
-    "python_exec", "mcp", "node_tool", "memory", "codex",
-})
 
-# Input aliases follow node constructor precedence. Output aliases must never
-# make an output port look like a permitted child-call input.
-INPUT_ALIASES = {
-    "llm": {
-        "handle-client-provider": ("client_provider", "client"),
-        "handle-chat": ("chat",),
-        "handle-system-context": ("system_context", "system"),
-        "handle_user_message": ("user_message", "message"),
-        **{f"handle-llm-{key}": (key,) for key in (
-            "temperature", "top_p", "max_tokens", "reasoning_effort", "stream", "iterate")},
-        "handle-llm-json_output": ("json_output", "json_mode"),
-    },
-    "fetch": {
-        "handle-url": ("url",), "handle-fetch-method": ("method",),
-        "handle-fetch-data": ("data",), "handle-fetch-json_data": ("json_data",),
-        "handle-fetch-headers": ("headers",), "handle_fetch_input": ("input",),
-    },
-    "chat": {
-        "handle-system-context": ("system_context", "system"),
-        "handle_user_message": ("user_message", "message"),
-        "handle_messages": ("messages",), "handle_user_files": ("user_files", "files"),
-        "handle_user_images": ("user_images", "images"),
-    },
-    "conditional": {"handle_input": ("input", "context"),
-                    "handle-client-provider": ("client_provider", "client")},
-    "memory": {"handle_memory_input": ("input",), "handle-client-provider": ("client",)},
-    "loop": {"handle_list": ("input_list", "list"), "handle_loop": ("input_loop", "loop")},
-    "inner": {"handle_user_message": ("input", "user_message"),
-              "handle_client_extras": ("client_extras",)},
-    "python_exec": {f"handle-python_exec-{key}": (key,)
-                    for key in ("safety_mode", "timeout", "max_output_chars")},
-    "codex": {"handle_codex_input": ("input",)},
-    "send_message": {"handle_send_extra": ("send_extra", "extra")},
-}
-CONFIG_INPUTS = {
-    "llm": {f"handle-llm-{key}" for key in (
-        "temperature", "top_p", "max_tokens", "reasoning_effort", "stream", "iterate", "json_output")},
-    "python_exec": {f"handle-python_exec-{key}" for key in (
-        "safety_mode", "timeout", "max_output_chars")},
-}
-RESOURCE_INPUTS = {
-    "llm": {"handle-client-provider"},
-    "conditional": {"handle-client-provider"},
-    "memory": {"handle-client-provider"},
-}
+# The tables below are computed from the node registry. EXECUTABLE_TYPES: node
+# types a lifecycle Hook may target (NodeDefinition.hook_target).
+EXECUTABLE_TYPES = DerivedSet(lambda: frozenset(
+    definition.type for definition in registry.definitions() if definition.hook_target))
+
+# Input aliases follow node constructor precedence (Port.rename). Output
+# aliases must never make an output port look like a permitted child-call input.
+INPUT_ALIASES = DerivedMapping(lambda: {
+    definition.type: {port.handle: port.rename for port in definition.all_inputs() if port.rename}
+    for definition in registry.definitions() if any(port.rename for port in definition.all_inputs())
+})
+# Inputs that override an execution setting (Port.setting), not data.
+CONFIG_INPUTS = DerivedMapping(lambda: {
+    definition.type: frozenset(port.handle for port in definition.all_inputs() if port.setting)
+    for definition in registry.definitions() if any(port.setting for port in definition.all_inputs())
+})
+# Inputs that take a live resource: a model client (MODEL ports).
+RESOURCE_INPUTS = DerivedMapping(lambda: {
+    definition.type: frozenset(port.handle for port in definition.all_inputs() if port.port == PortType.MODEL)
+    for definition in registry.definitions()
+    if any(port.port == PortType.MODEL for port in definition.all_inputs())
+})
 
 
 def _data(node):
@@ -71,42 +43,46 @@ def _handles(node):
     return value if isinstance(value, dict) else {}
 
 
-def _resolve(node, canonical):
-    overrides = _handles(node)
-    for alias in INPUT_ALIASES.get(node.get("type"), {}).get(canonical, ()):
-        if isinstance(overrides.get(alias), str):
-            return overrides[alias]
-    return canonical
+def _resolve(node, port):
+    """The handle the node uses for ``port``: its first string rename, else the default."""
+    return port.resolve(_handles(node), strings_only=True)
 
 
 def child_call_target_error(node, handle):
     """Return a reason for resource/config/output ports, allowing real data inputs."""
     kind = node.get("type")
-    if kind not in EXECUTABLE_TYPES or kind == "client":
+    definition = get_definition(kind)
+    if definition is None or not definition.hook_target or definition.child_call == "resource":
         return "Child calls require an executable data node, not a Hook, annotation, or Client resource."
-    if kind == "loop":
+    if definition.child_call == "orchestration":
         return "Child calls cannot execute Loop orchestration directly; use an Inner Flow containing the Loop."
     if not isinstance(handle, str) or not handle.strip():
         return "Child calls require an explicit target data input handle."
-    forbidden = CONFIG_INPUTS.get(kind, set()) | RESOURCE_INPUTS.get(kind, set())
-    if handle in {_resolve(node, item) for item in forbidden}:
+    inputs = definition.all_inputs()
+    forbidden = [port for port in inputs if port.setting or port.port == PortType.MODEL]
+    if handle in {_resolve(node, port) for port in forbidden}:
         return "Child calls cannot target Client, Tool, or execution-setting inputs."
-    if kind == "llm":
-        tool_prefix = _handles(node).get("tool_prefix", "handle-tool-")
-        if handle == "handle-tool-definition" or isinstance(tool_prefix, str) and tool_prefix and handle.startswith(tool_prefix):
+    if any(port.port == PortType.TOOL and handle == port.handle for port in inputs):
+        return "Child calls cannot target Tool definition inputs."
+    for family in definition.all_input_families():
+        if family.port != PortType.TOOL:
+            continue
+        tool_prefix = family.resolve_prefix(_handles(node))
+        if isinstance(tool_prefix, str) and tool_prefix and handle.startswith(tool_prefix):
             return "Child calls cannot target Tool definition inputs."
-    # These processors consume caller-declared names as operation data. A name
-    # alone (for example 'provider') is not a live-resource semantic port.
-    if kind in {"parser", "conditional"}:
+    # Nodes that read caller-chosen input names as operation data (parser
+    # variables, conditional context, python_exec handler keys in code mode).
+    # A name alone (for example 'provider') is not a live-resource semantic port.
+    if any(family.any_name for family in definition.ports_for(_data(node)).input_families):
         return None
-    if kind == "python_exec" and _data(node).get("tool_mode") is not True and _data(node).get("code"):
-        return None
-    inputs = set(get_canonical_input_handles(kind)) | set(INPUT_ALIASES.get(kind, {}))
-    if kind == "void":
-        inputs.add(HANDLE_VOID)
-    if handle in {_resolve(node, item) for item in inputs}:
+    if handle in {_resolve(node, port) for port in inputs}:
         return None
     return f"'{handle}' is not a data input of node type '{kind}'."
+
+
+def _is_orchestration(node_type):
+    definition = get_definition(node_type)
+    return definition is not None and definition.child_call == "orchestration"
 
 
 def validate_lifecycle_hooks(nodes, edges):
@@ -156,7 +132,7 @@ def validate_lifecycle_hooks(nodes, edges):
             for target in targets:
                 if target not in by_id or by_id[target].get('type') not in EXECUTABLE_TYPES:
                     error(f"Hook '{node_id}' target '{target}' must reference an executable non-Hook node.", node_id=node_id, target_node_id=target)
-                if by_id.get(target, {}).get('type') == 'loop' and valid_event and event != 'onDeliver':
+                if _is_orchestration(by_id.get(target, {}).get('type')) and valid_event and event != 'onDeliver':
                     error(f"Hook '{node_id}' cannot target Loop orchestration with {event}; use onDeliver or target a node inside the Loop.", node_id=node_id, target_node_id=target)
             if enabled.get(node_id):
                 error(f"Hook '{node_id}' cannot combine node scope with an enabled connection binding.", node_id=node_id, edge_ids=[item.get('id') for item in enabled[node_id]])
@@ -167,7 +143,7 @@ def validate_lifecycle_hooks(nodes, edges):
             for binding in enabled.get(node_id, []):
                 destination = by_id.get(binding.get("target"), {})
                 origin = by_id.get(binding.get("source"), {})
-                if destination.get("type") == "loop" and event != "onDeliver":
+                if _is_orchestration(destination.get("type")) and event != "onDeliver":
                     error(f"Hook '{node_id}' cannot intercept Loop orchestration with {event}; use onDeliver or target a node inside the Loop.",
                           node_id=node_id, edge_id=binding.get("id"), field="lifecycle_event")
                 if origin.get("type") == "node_tool" and destination.get("type") == "llm":

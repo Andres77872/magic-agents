@@ -1,5 +1,11 @@
 # Graph format
 
+> **Graph JSON version 2** (`"schema_version": 2`, short port names, nodes as
+> `{id, type, data, ui}`, blocking validation, named inputs, model roles) is
+> the authored format: see [GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md). This page
+> describes version 1 graphs (no `schema_version`), which `build()` still
+> accepts by migrating them.
+
 This guide documents the JSON structure the current code actually consumes.
 
 ## Top-level graph shape
@@ -18,8 +24,7 @@ This guide documents the JSON structure the current code actually consumes.
     "strict_runtime": false
   },
   "nodes": [],
-  "edges": [],
-  "master": "user-input"
+  "edges": []
 }
 ```
 
@@ -31,12 +36,11 @@ This guide documents the JSON structure the current code actually consumes.
 | `timeout` | no | Graph-level input-wait timeout in seconds. Defaults to `60`. |
 | `debug` | no | Enables debug capture and debug event emission. |
 | `debug_config` | no | Resolved into `DebugConfig.from_dict(...)`. |
-| `contract_config` | no | Validation behavior. Supports `mode: off|shadow|warn|strict` plus `strict_runtime` (currently deferred). Defaults to `warn`. |
+| `contract_config` | no | No longer read: the version 1 migration drops it and version 2 rejects it (validation is strict and blocking). |
 | `nodes` | yes | Node definitions. |
 | `edges` | yes | Edge definitions. |
 | `coordination` | no | Optional coordination policy (`CoordinationPolicy`). Validated at build by `require_valid_coordination()`; see [../nodes/llm.md](../nodes/llm.md) (`messaging`). |
 | `persistence_enabled` | no | `true`/`false` overrides `RuntimeConfig.persistence_enabled` for this graph; `null` (default) defers to the runtime config. |
-| `master` | no | Legacy field. Present in older examples, but not read by the current runtime. |
 
 ## Programmatic-only graph fields
 
@@ -205,8 +209,9 @@ Many examples use `handle_parser_input_0`, `handle_parser_input_1`, and so on. T
 
 ## Example flow shapes worth reading
 
-Complete graphs used by the test suite (they build against the current code):
+Complete version 1 graphs used by the test suite (they build through the
+build() bridge; their version 2 forms are in `tests/fixtures/graphs/`):
 
-- [../../tests/fixtures/graphs/browsing.json](../../tests/fixtures/graphs/browsing.json): conditional routing and parallel fetches
-- [../../tests/fixtures/graphs/deep_research.json](../../tests/fixtures/graphs/deep_research.json): fetch tools in an agent loop
-- [../../tests/fixtures/graphs/image.json](../../tests/fixtures/graphs/image.json): Text → Chat system context
+- [../../tests/fixtures/graphs/v1/browsing.json](../../tests/fixtures/graphs/v1/browsing.json): conditional routing and parallel fetches
+- [../../tests/fixtures/graphs/v1/deep_research.json](../../tests/fixtures/graphs/v1/deep_research.json): fetch tools in an agent loop
+- [../../tests/fixtures/graphs/v1/image.json](../../tests/fixtures/graphs/v1/image.json): Text → Chat system context

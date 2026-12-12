@@ -2,7 +2,9 @@
 
 A graph names a server environment variable with ``{{env.NAME}}`` (client
 ``api_info``/``extra_data``, Fetch request fields, MCP and Chat-cache connection
-settings) or with a Chat node's ``file_cache_redis.url_env``. The graph author
+settings, and a named input's ``default``, an :class:`EnvReference` resolved
+only in a Fetch request field it reaches) or with a Chat node's
+``file_cache_redis.url_env``. The graph author
 chooses the name, so every such lookup goes through :func:`read_env`, which
 refuses reserved names.
 
@@ -149,6 +151,55 @@ def resolve_env_placeholders(value: Any) -> Any:
         return [resolve_env_placeholders(item) for item in value]
     if isinstance(value, dict):
         return {key: resolve_env_placeholders(item) for key, item in value.items()}
+    return value
+
+
+class EnvReference(str):
+    """Graph-authored text that holds ``{{env.NAME}}`` placeholders.
+
+    A named input's ``default`` is written by the graph, like a node's own
+    fields: its strings with a placeholder become ``EnvReference``. As text
+    it is exactly what the graph wrote, so prompts, templates, outputs, Hook
+    snapshots and run records see the placeholder, never the env value. A
+    connection setting that receives it unchanged resolves it: a fetch request
+    field on an input handle (``url``, ``headers``, ``data``, ``json_data``).
+    Any change on the way (a template, a concatenation, a JSON round trip)
+    gives plain text, which is data and is never resolved.
+    """
+
+    __slots__ = ()
+
+    def resolve(self) -> str:
+        return resolve_env_string(str(self))
+
+
+def mark_env_references(value: Any) -> Any:
+    """A graph-authored value with its env-placeholder strings marked as :class:`EnvReference`."""
+    if isinstance(value, str):
+        return EnvReference(value) if ENV_PLACEHOLDER_PATTERN.search(value) else value
+    if isinstance(value, list):
+        return [mark_env_references(item) for item in value]
+    if isinstance(value, dict):
+        return {key: mark_env_references(item) for key, item in value.items()}
+    return value
+
+
+def resolve_env_references(value: Any, record=None) -> Any:
+    """Resolve the :class:`EnvReference` strings of a connection setting's value.
+
+    Other strings are data and stay as they are. ``record`` is called with
+    each resolved value (to scrub it from diagnostics). Raises
+    :class:`ReservedEnvVariableError` for a reserved name.
+    """
+    if isinstance(value, EnvReference):
+        resolved = value.resolve()
+        if record is not None:
+            record(resolved)
+        return resolved
+    if isinstance(value, list):
+        return [resolve_env_references(item, record) for item in value]
+    if isinstance(value, dict):
+        return {key: resolve_env_references(item, record) for key, item in value.items()}
     return value
 
 

@@ -30,6 +30,7 @@ class NodeState(Enum):
     COMPLETED = "completed"  # Finished successfully
     BYPASSED = "bypassed"    # Skipped due to conditional bypass
     ERROR = "error"          # Execution failed
+    INTERRUPTED = "interrupted"  # Waits for an answer (interrupt), or depends on a node that does
 
 
 @dataclass
@@ -89,6 +90,13 @@ class GraphEventDispatcher:
         self._sequence_counter: int = 0
         self._delivery_events = []
         self.edge_hook_runner = edge_hook_runner
+        # Loop feedback edges ({edge id: loop id}): their values go to
+        # ``feedback_sink(edge, content)`` (the running iteration), never to a
+        # tracker; the loop runs before they deliver.
+        self._feedback: Dict[str, str] = {}
+        self.feedback_sink: Optional[Callable[[EdgeNodeModel, Any], Awaitable[None]]] = None
+        # Every state each node reached (a loop body node runs once per item).
+        self._history: Dict[str, Set[NodeState]] = {}
         from magic_agents.hooks.invocation_control import InvocationControl
         self.invocation_control = InvocationControl(nodes, edges, timeout=timeout,
             execution_id=execution_id, run_id=run_id)
@@ -97,7 +105,13 @@ class GraphEventDispatcher:
         self._incoming: Dict[str, List[EdgeNodeModel]] = {}
         self._outgoing: Dict[str, List[EdgeNodeModel]] = {}
         self._build_edge_maps()
-        
+        # What each node's consumers wait on. A node that reports an error and
+        # leaves one of these undelivered fails like a raising node.
+        for node_id, node in nodes.items():
+            if hasattr(node, '_connected_outputs'):
+                node._connected_outputs = frozenset(
+                    edge.sourceHandle for edge in self._outgoing.get(node_id, []))
+
         # Create input trackers for each node
         self._trackers: Dict[str, NodeInputTracker] = {}
         self._build_trackers()
@@ -178,7 +192,12 @@ class GraphEventDispatcher:
                 node_id=node_id,
                 expected_inputs=expected_inputs
             )
-            
+            # Context inputs (registry ports declared ``context``) never make the node run on their own.
+            context_handles = getattr(hook_node, 'CONTEXT_INPUTS', None) or ()
+            if context_handles:
+                self._trackers[node_id].set_context_edges(
+                    [edge.id for edge in incoming if edge.targetHandle in context_handles])
+
             logger.debug(
                 "Node %s tracker: expects %d inputs from edges %s",
                 node_id,
@@ -244,9 +263,6 @@ class GraphEventDispatcher:
                 not in (NodeState.BYPASSED, NodeState.COMPLETED, NodeState.ERROR)
             ):
                 self.set_state(hook_node_id, NodeState.BYPASSED)
-                hook_node = self.nodes.get(hook_node_id)
-                if hook_node and hasattr(hook_node, "mark_bypassed"):
-                    hook_node.mark_bypassed()
                 return hook_node_id
 
         return None
@@ -273,7 +289,39 @@ class GraphEventDispatcher:
         if node_id in self._executions:
             old_state = self._executions[node_id].state
             self._executions[node_id].state = state
+            self._history.setdefault(node_id, set()).add(state)
             logger.debug("Node %s: %s -> %s", node_id, old_state.value, state.value)
+
+    # ── loops ────────────────────────────────────────────────────────────
+    def configure_loops(self, feedback: Dict[str, str], trigger_edges: Dict[str, Set[str]]) -> None:
+        """Loop feedback edges leave their loop's tracker; body nodes get their trigger edges."""
+        self._feedback = dict(feedback)
+        for loop_id in set(feedback.values()):
+            tracker = self._trackers.get(loop_id)
+            if tracker is not None:
+                tracker.exclude_edges([edge_id for edge_id, owner in feedback.items() if owner == loop_id])
+        for node_id, edge_ids in trigger_edges.items():
+            tracker = self._trackers.get(node_id)
+            if tracker is not None:
+                tracker.set_trigger_edges(edge_ids)
+
+    def reset_iteration(self, node_ids, edge_ids_by_target: Dict[str, Set[str]]) -> None:
+        """Make a loop body ready for its next item: pending state, the iteration's edges forgotten."""
+        for node_id in node_ids:
+            if node_id in self._executions:
+                self._executions[node_id].state = NodeState.PENDING
+            tracker = self._trackers.get(node_id)
+            if tracker is not None:
+                tracker.reset_edges(edge_ids_by_target.get(node_id, ()))
+
+    def settle(self, node_ids) -> None:
+        """After a loop: a body node failed if it failed for any item, else completed if it ran for any."""
+        for node_id in node_ids:
+            history = self._history.get(node_id, set())
+            for state in (NodeState.ERROR, NodeState.COMPLETED, NodeState.BYPASSED):
+                if state in history:
+                    self._executions[node_id].state = state
+                    break
     
     async def dispatch_input(
         self,
@@ -321,6 +369,12 @@ class GraphEventDispatcher:
                           if edge.targetHandle == handle and edge.id in received
                           and edge.id not in tracker.bypassed_edges]
                 node.inputs[handle] = values[0] if len(values) == 1 else tuple(values)
+            elif handle in (getattr(node, 'collected_inputs', None) or ()):
+                # An input that takes every connected edge: the list of their values, in edge order.
+                received = tracker.get_all_inputs_by_edge()
+                node.inputs[handle] = [received[edge.id] for edge in self._incoming.get(target_node_id, [])
+                                       if edge.targetHandle == handle and edge.id in received
+                                       and edge.id not in tracker.bypassed_edges]
             elif getattr(node, 'node_type', None) == 'llm' and tool_prefix and handle.startswith(tool_prefix):
                 received = tracker.get_all_inputs_by_edge()
                 values = [received[edge.id] for edge in self._incoming.get(target_node_id, [])
@@ -441,6 +495,10 @@ class GraphEventDispatcher:
                 if record is not None:
                     self._delivery_events.append({"type": "debug", "content": {"event_type": "HOOK_RESULT",
                         "node_id": edge.target, "data": {"execution": record}}})
+                if edge.id in self._feedback:
+                    if assign and self.feedback_sink is not None:
+                        await self.feedback_sink(edge, content)
+                    continue
                 if not assign:
                     self._clear_bypassed_skills_input(edge.target, edge.id)
                     await self._trackers[edge.target].receive_bypass(edge_id=edge.id)
@@ -518,19 +576,30 @@ class GraphEventDispatcher:
             "bypassed_targets": list(bypassed_targets)
         }
     
-    async def bypass_outgoing_edges(self, node_id: str) -> None:
+    async def bypass_outgoing_edges(self, node_id: str, *, emitted: Optional[Dict[str, Any]] = None,
+                                    only: Optional[Set[str]] = None) -> None:
         """Mark every outgoing edge of a node skipped for lack of inputs as bypassed.
 
         Such a node never emits, so none of its edges can deliver. Targets are
         left to their own scheduling: each becomes ready once all its inputs are
         accounted for and then reports (and propagates) its own bypass. Without
         this, consumers of a skipped node waited until the graph timeout.
+
+        With ``emitted`` (the outputs of a node that completed), only the edges
+        from outputs it did not emit: they will never deliver either. ``only``
+        limits it to these edge ids.
         """
         for edge in self._outgoing.get(node_id, []):
+            if emitted is not None and edge.sourceHandle in emitted:
+                continue
+            if only is not None and edge.id not in only:
+                continue
             bypassed_hook_id = await self._bypass_edge_hook_trigger(edge.id)
             if bypassed_hook_id is not None:
                 for hook_edge in self._outgoing.get(bypassed_hook_id, []):
                     await self._recursive_bypass(hook_edge.target, edge_id=hook_edge.id)
+            if edge.id in self._feedback:
+                continue  # the iteration's feedback slot stays empty
             if self.get_state(edge.target) in (NodeState.BYPASSED, NodeState.COMPLETED, NodeState.ERROR):
                 continue
             tracker = self._trackers.get(edge.target)
@@ -572,6 +641,8 @@ class GraphEventDispatcher:
                     hook_edge.target,
                     edge_id=hook_edge.id,
                 )
+        if edge_id in self._feedback:
+            return  # the iteration's feedback slot stays empty
 
         if self.get_state(node_id) in (NodeState.BYPASSED, NodeState.COMPLETED):
             return
@@ -586,11 +657,6 @@ class GraphEventDispatcher:
         # If the node should bypass (all inputs bypassed)
         if tracker.is_bypassed:
             self.set_state(node_id, NodeState.BYPASSED)
-            
-            # Mark the node as bypassed
-            node = self.nodes.get(node_id)
-            if node and hasattr(node, 'mark_bypassed'):
-                node.mark_bypassed()
             
             # Recursively bypass downstream
             for edge in self._outgoing.get(node_id, []):
@@ -656,6 +722,8 @@ class GraphEventDispatcher:
                     bypassed,
                     edge_id=hook_edge.id,
                 )
+        if edge_id in self._feedback:
+            return  # the iteration's feedback slot stays empty
 
         if self.get_state(node_id) in (NodeState.BYPASSED, NodeState.COMPLETED, NodeState.ERROR):
             return
@@ -671,10 +739,6 @@ class GraphEventDispatcher:
         
         if tracker.is_bypassed:
             self.set_state(node_id, NodeState.BYPASSED)
-            
-            node = self.nodes.get(node_id)
-            if node and hasattr(node, 'mark_bypassed'):
-                node.mark_bypassed()
             
             bypassed.append(node_id)
             
@@ -733,31 +797,3 @@ class GraphEventDispatcher:
             "errors": len(states[NodeState.ERROR.value]),
             "pending": len(states[NodeState.PENDING.value]),
         }
-    
-    def reset_for_iteration(self, node_ids: List[str] = None):
-        """
-        Reset state for iteration (loop execution).
-        
-        Args:
-            node_ids: Specific nodes to reset, or None for all
-        """
-        nodes_to_reset = node_ids if node_ids else list(self.nodes.keys())
-        
-        for node_id in nodes_to_reset:
-            if node_id in self._trackers:
-                self._trackers[node_id].reset()
-            if node_id in self._executions:
-                self._executions[node_id].state = NodeState.PENDING
-                self._executions[node_id].outputs.clear()
-                self._executions[node_id].error = None
-                self._executions[node_id].task = None
-            
-            # Also reset the node itself
-            node = self.nodes.get(node_id)
-            if node:
-                node._response = None
-                node.outputs.clear()
-                if hasattr(node, 'generated'):
-                    node.generated = ''
-        
-        logger.debug("Reset %d nodes for iteration", len(nodes_to_reset))

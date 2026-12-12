@@ -484,16 +484,9 @@ class TestLoopConditionalBypass:
             f"post_format should be bypassed (depends on loop), got: {bypassed}"
 
 
-class TestLoopMaxIterations:
-    """Tests for max iteration limits."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("item_count", "max_iterations", "expected"), [(5, 3, 3), (200, None, 100)])
-    async def test_loop_max_iterations_enforced(self, item_count, max_iterations, expected):
-        """The authored ``max_iterations`` (default 100) caps the loop and reports it."""
-        items = list(range(item_count))
-        loop_data = {} if max_iterations is None else {"max_iterations": max_iterations}
-        agt = {
+def _counting_loop_graph(item_count: int, loop_data: dict) -> dict:
+    items = list(range(item_count))
+    return {
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -524,63 +517,65 @@ class TestLoopMaxIterations:
             ],
         }
 
-        graph = build(agt, message="test")
-        debug_items = []
-        debug_capture = DebugCapture()
-        async for item in run_agent(graph, debug_callback=debug_capture):
-            if isinstance(item, dict) and item.get("type") == "debug":
-                debug_items.append(item)
 
-        # Should have a MaxIterationsExceeded debug event
-        max_iter_events = [
-            d for d in debug_items
-            if d.get("content", {}).get("error_type") == "MaxIterationsExceeded"
-        ]
-        assert len(max_iter_events) == 1
+async def _run_counting_loop(item_count: int, loop_data: dict):
+    graph = build(_counting_loop_graph(item_count, loop_data), message="test")
+    debug_items = []
+    debug_capture = DebugCapture()
+    async for item in run_agent(graph, debug_callback=debug_capture):
+        if isinstance(item, dict) and item.get("type") == "debug":
+            debug_items.append(item)
+    return graph, debug_items, debug_capture
 
+
+class TestLoopMaxIterations:
+    """``max_iterations`` is a declared limit: the loop runs every item or fails."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("item_count", "loop_data"), [(150, {}), (3, {"max_iterations": 3})])
+    async def test_loop_runs_every_item_within_its_limit(self, item_count, loop_data):
+        """No hidden cap: 150 items without ``max_iterations`` all run (T-43)."""
+        graph, debug_items, debug_capture = await _run_counting_loop(item_count, loop_data)
+
+        assert not [d for d in debug_items if d["content"].get("error_type")]
+        assert "format" in get_executed_nodes(debug_capture.summary)
+        assert graph.nodes["format"].inputs["handle_parser_input"] == [f"x{i}" for i in range(item_count)]
+
+    @pytest.mark.asyncio
+    async def test_loop_over_its_limit_fails_before_any_iteration(self):
+        """A list longer than ``max_iterations`` fails the loop with its own code; nothing is dropped."""
+        graph, debug_items, debug_capture = await _run_counting_loop(5, {"max_iterations": 3})
+
+        failures = [d["content"] for d in debug_items if d["content"].get("node_id") == "loop"
+                    and d["content"].get("error_type")]
+        assert len(failures) == 1
+        assert failures[0]["error_code"] == "LOOP_MAX_ITERATIONS_EXCEEDED"
+        assert "5" in failures[0]["error_message"] and "3" in failures[0]["error_message"]
+        assert not [d for d in debug_items if d["content"].get("event_type") == "ITERATION_START"]
         executed = get_executed_nodes(debug_capture.summary)
-        assert "format" in executed
-        agg = graph.nodes["format"].inputs["handle_parser_input"]
-        assert agg == [f"x{i}" for i in range(expected)]
+        assert "transform" not in executed and "format" not in executed
+        assert debug_capture.summary["failed_nodes"] >= 1
 
 
 class TestMultipleLoopNodes:
-    """Slice 15 — Multiple loop nodes in same graph documents current limitation."""
+    """Slice 15 — Multiple loop nodes in the same graph each iterate."""
 
     @pytest.mark.asyncio
-    async def test_multiple_loop_nodes_only_first_handled(self):
-        """Graph with 2 loop nodes: only the first is handled by the loop executor.
-
-        Current behavior (reactive_executor.py line 623):
-            loop_id = next(nid for nid, node in nodes.items() if isinstance(node, NodeLoop))
-
-        This picks only the FIRST loop node. The second loop node is NOT handled
-        as a loop — it will be treated as a regular node in the post-loop phase,
-        which means it won't iterate. This test documents the limitation with
-        explicit assertions against the real event stream.
-
-        DEGRADED BEHAVIOR OF SECOND LOOP (proven by real runtime evidence):
-        - loop1 iterates correctly over ["a", "b"] → transform1 runs twice
-        - loop2 is treated as a regular node in post-loop phase
-        - loop2 does NOT iterate — it executes once with whatever input it has
-        - transform2 runs once in post-loop phase, NOT as part of loop2's iteration
-        - loop2 emits JSONParseError because NodeLoop.process() tries to parse
-          its input as a JSON list but receives a single string instead
-        """
+    async def test_a_loop_fed_by_another_loop_iterates_too(self):
+        """Two loops in one graph: loop2 iterates over loop1's aggregation, item by item."""
         agt = {
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
-                # First loop with its list source
                 {"id": "list1", "type": "text", "data": {"text": '["a", "b"]'}},
                 {"id": "loop1", "type": "loop", "data": {}},
                 {"id": "transform1", "type": "parser", "data": {
                     "text": "first: {{ handle_parser_input }}"
                 }},
-                # Second loop with its list source — fed from first loop's output
+                # Second loop's list: the first loop's aggregation, as JSON
                 {"id": "list2", "type": "parser", "data": {
-                    "text": '[{{ handle_parser_input | join(",") }}]'
+                    "text": '{{ handle_parser_input | tojson }}'
                 }},
                 {"id": "loop2", "type": "loop", "data": {}},
                 {"id": "transform2", "type": "parser", "data": {
@@ -591,14 +586,12 @@ class TestMultipleLoopNodes:
             "edges": [
                 {"id": "e1", "source": "input", "target": "list1",
                  "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
-                # First loop
                 {"id": "e2", "source": "list1", "target": "loop1",
                  "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
                 {"id": "e3", "source": "loop1", "target": "transform1",
                  "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform1", "target": "loop1",
                  "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
-                # Second loop (fed from first loop's aggregation)
                 {"id": "e5", "source": "loop1", "target": "list2",
                  "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "list2", "target": "loop2",
@@ -613,77 +606,23 @@ class TestMultipleLoopNodes:
         }
 
         graph = build(agt, message="test")
-
         debug_capture = DebugCapture()
         debug_items = []
         loop_progress_events = []
-
         async for item in run_agent(graph, debug_callback=debug_capture):
             if isinstance(item, dict):
-                evt_type = item.get("type")
-                if evt_type == "debug":
+                if item.get("type") == "debug":
                     debug_items.append(item)
-                elif evt_type == "loop_progress":
+                elif item.get("type") == "loop_progress":
                     loop_progress_events.append(item)
 
-        # === PROOF: loop1 iterates correctly ===
-        loop1_progress = [
-            e for e in loop_progress_events
-            if e.get("content", {}).get("loop_id") == "loop1"
-        ]
-        assert len(loop1_progress) == 2, (
-            f"loop1 should produce 2 progress events (for items 'a' and 'b'), "
-            f"got {len(loop1_progress)}: {loop1_progress}"
-        )
-        assert loop1_progress[0]["content"]["current"] == 0
-        assert loop1_progress[1]["content"]["current"] == 1
-
-        # transform1 runs twice (once per iteration)
-        transform1_debug_count = len(
-            debug_capture.events_for(DebugEventType.NODE_END, "transform1")
-        )
-        assert transform1_debug_count == 2, (
-            f"transform1 should run twice (once per loop1 iteration), "
-            f"got {transform1_debug_count} debug events"
-        )
-
-        # === PROOF: loop2 does NOT iterate (degraded behavior) ===
-
-        # 1. NO loop_progress events for loop2 — this is the definitive proof
-        #    that loop2's iteration subgraph is never entered.
-        loop2_progress = [
-            e for e in loop_progress_events
-            if e.get("content", {}).get("loop_id") == "loop2"
-        ]
-        assert len(loop2_progress) == 0, (
-            f"loop2 should NOT produce any loop_progress events (it's not handled "
-            f"as a loop by the executor). Got {len(loop2_progress)} — this means "
-            f"multi-loop handling changed."
-        )
-
-        # 2. transform2 runs only ONCE in post-loop phase, NOT per-item
-        transform2_debug_count = len(
-            debug_capture.events_for(DebugEventType.NODE_END, "transform2")
-        )
-        assert transform2_debug_count == 1, (
-            f"transform2 should run exactly once in post-loop phase (loop2 doesn't "
-            f"iterate). Got {transform2_debug_count} debug events — if this is 2+, "
-            f"loop2 is now iterating correctly."
-        )
-
-        # 3. loop2 emits a JSONParseError because NodeLoop.process() tries to parse
-        #    its input as a JSON list but receives a single string (the output of
-        #    list2) since the iteration subgraph is never entered.
-        loop2_errors = [
-            d for d in debug_items
-            if d.get("content", {}).get("node_id") == "loop2"
-            and d.get("content", {}).get("error_type") == "JSONParseError"
-        ]
-        assert len(loop2_errors) >= 1, (
-            "loop2 should emit a JSONParseError when treated as a regular node "
-            "(NodeLoop.process() expects a JSON list but gets a single string). "
-            "If this assertion fails, loop2's behavior has changed."
-        )
+        assert not [d for d in debug_items if d["content"].get("error_type")]
+        for loop_id in ("loop1", "loop2"):
+            assert [e["content"]["current"] for e in loop_progress_events
+                    if e["content"]["loop_id"] == loop_id] == [0, 1]
+        assert len(debug_capture.events_for(DebugEventType.NODE_END, "transform1")) == 2
+        assert len(debug_capture.events_for(DebugEventType.NODE_END, "transform2")) == 2
+        assert graph.nodes["end"].inputs["handle_flow_input"] == ["second: first: a", "second: first: b"]
 
 
 class TestConditionalInsideLoop:
@@ -1220,7 +1159,8 @@ class TestLoopEdgeAwareConvergence:
         assert "merge" in executed
         assert "no" in bypassed
         assert "merge" not in bypassed
-        assert graph.nodes["static_end"].inputs["handle_flow_input"] == "['selected']"
+        # The variable is only written out, so it is text (version 1 wrote the parsed list's repr).
+        assert graph.nodes["static_end"].inputs["handle_flow_input"] == '["selected"]'
         assert graph.nodes["end"].inputs["handle_flow_input"]
         assert summary["executed_nodes"] == len(graph.nodes) - 1
         assert summary["bypassed_nodes"] == 1

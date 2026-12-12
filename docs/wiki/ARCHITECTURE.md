@@ -7,13 +7,14 @@ This page documents the current build-side architecture from the codebase.
 | Path | Role |
 | --- | --- |
 | `magic_agents/agt_flow.py` | Graph normalization, validation, node factory, recursive inner-flow build |
-| `magic_agents/node_system/` | Node implementations and graph sorting helpers |
+| `magic_agents/node_system/` | Node implementations, their registry definitions, and graph sorting helpers |
+| `magic_agents/registry/` | Node registry: one definition per node type (config model, runtime class, typed ports), port-type compatibility, catalog export |
 | `magic_agents/models/factory/` | Pydantic-style graph/node/edge models |
 | `magic_agents/execution/` | Reactive runtime, dispatchers, loop execution, conditional bypass |
 | `magic_agents/hooks/` | Flow hook protocols, runtime config, execution-scoped registry |
 | `magic_agents/debug/` | Debug config, observers, emitters, execution summaries |
 | `magic_agents/mcp/` | MCP session management, discovery, namespacing, dispatch |
-| `magic_agents/util/` | Graph validation, handle registry, env resolution, template helpers |
+| `magic_agents/util/` | Graph validation, handle tables (computed from the node registry), env resolution, template helpers |
 
 ## Build pipeline
 
@@ -28,13 +29,14 @@ flowchart TD
   G --> H[validate_graph]
   H --> I[filter invalid/self-loop edges]
   I --> J[auto-assign tool handles + edge ids]
-  J --> K[sort nodes and edges]
+  J --> J2[port-type check of the edges]
+  J2 --> K[sort nodes and edges]
   K --> L[inject internal void node; missing targetHandle -> handle-void]
   L --> M[instantiate node classes]
   M --> N[build inner graphs]
   N --> O[ConditionalEdgeValidator + validate_edge_handles]
   O --> P[instantiate AgentFlowModel]
-  P --> Q[contract validation chain unless mode is off]
+  P --> Q[contract validation chain + port-type warnings unless mode is off]
   Q --> R[attach validation report]
 ```
 
@@ -74,7 +76,7 @@ Those are only the first-pass structural checks. After node/edge instantiation, 
 
 ### 4. Tool-edge backfilling
 
-Before node creation, `_assign_tool_handles()` inspects edges from tool-capable nodes (`fetch` in `tool_mode`, tool-mode `python_exec`, `inner` in `tool_mode`, `mcp`, and `node_tool`) into `llm` nodes.
+Before node creation, `_assign_tool_handles()` inspects edges from tool-capable nodes (`fetch` in `tool_mode`, tool-mode `python_exec`, `inner` in `tool_mode`, `mcp`, and `node_tool`) into `llm` nodes. Both sides come from the node registry: a tool provider is a type with a `TOOL` output in its current mode, and a tool target is a type with a numbered `TOOL` port family (`llm`).
 
 It auto-fills:
 
@@ -83,9 +85,9 @@ It auto-fills:
 
 Exception: `python_exec` runs as a normal graph node when `tool_mode` is `false`, or when it has `data.code` and `tool_mode` is not `true`; `_assign_tool_handles()` then skips automatic tool-handle assignment and existing handles are preserved so the result routes through graph edges. Without `code` it is a model-written-code tool; with `code` and `tool_mode: true` it is a fixed tool.
 
-### 5. Sorting and positioning
+### 5. Edge order
 
-`sort_nodes()` uses `perform_topological_sort()` plus automatic positions for nodes with missing or default positions.
+`sort_edges()` orders the edges by the topological order of their source nodes (`perform_topological_sort()`). build() assigns no node positions: layout is editor work (`arrange_with_sizes()`, on request).
 
 Important nuance: `perform_topological_sort()` falls back to graph insertion order when `networkx.topological_sort()` is unfeasible. That is why cycle behavior needs careful documentation; see [VALIDATION.md](VALIDATION.md).
 
@@ -97,14 +99,15 @@ Build always appends an internal `void` node and rewrites edges targeting `handl
 
 ### 7. Node factory
 
-`create_node()` maps JSON node `type` to:
+`create_node()` looks up the node's `type` in the node registry and builds the node through its `NodeDefinition`:
 
-- a runtime node class
-- an optional model class for validation/coercion
+- the config model validates `data` (unknown fields fail; `end` and `void` have none)
+- `data.handles` goes to the constructor, which reads the handle renames
+- the runtime class is constructed, or the definition's factory for constructors with another signature (`loop`, `conditional`, `inner`, `memory`, `skills`)
 
 This is also where aliases such as `json_mode -> json_output` or `provider -> engine` get normalized through node models.
 
-The runtime factory currently maps **21** node types, including `codex`, `memory`, `node_tool` and `skills`.
+The registry holds **21** built-in node types, including `codex`, `memory`, `node_tool` and `skills`; a type registered with `register_node()` builds the same way. See [NODE_REGISTRY.md](NODE_REGISTRY.md).
 
 ### 8. Recursive inner graphs
 
@@ -117,9 +120,8 @@ Even though execution is covered in detail elsewhere, these components are part 
 - `GraphEventDispatcher` — dependency maps, input trackers, bypass propagation
 - `NodeInputTracker` — readiness/bypass bookkeeping per node, keyed by edge ID for correct fan-in tracking
 - `ConditionalRouting` protocol — runtime contract for conditional-like nodes
-- `GraphDebugFeedback` — whole-graph execution summary
+- `DebugCollector` / `GraphExecutionSummary` (`magic_agents/debug/collector.py`) — whole-graph execution summary of the debug observer
 - `RuntimeConfig` / `HookRegistry` — graph/node lifecycle hook registration and invocation
 - `ObserverRegistry` — per-execution debug observer resolution (`NullObserver`, `DefaultObserver`, `CompositeObserver`)
-- `CallbackEmitter` — module-level callback bridge for selected persisted execution/debug output consumers; see [../hooks/CALLBACK_EMITTER.md](../hooks/CALLBACK_EMITTER.md)
 
 See [EXECUTION_MODEL.md](EXECUTION_MODEL.md).

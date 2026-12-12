@@ -21,10 +21,6 @@ upstream counterpart. Persistence for graph runs is only provided here.
 
 ## Ownership Boundary
 
-### CallbackEmitter is a separate compatibility bridge
-
-`magic_agents.agt_flow.CallbackEmitter` is a module-level synchronous callback registry, not a `FlowHooks` persistence hook. Current source dispatches graph boundary debug envelopes (`GRAPH_START`, `GRAPH_END`) through it from the reactive executors. It is useful for lightweight host-app integration, but it does not implement `ExecutionPersistencePort`, does not receive the full `FlowHooks` lifecycle, and should not be treated as a replacement for `GraphPersistenceHook`. See [CALLBACK_EMITTER.md](CALLBACK_EMITTER.md).
-
 ### GraphPersistenceHook
 
 - Operates at the **FlowHooks** level (12-method async protocol)

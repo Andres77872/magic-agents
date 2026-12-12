@@ -3,6 +3,7 @@ from typing import Optional
 
 from magic_agents.models.factory.Nodes import TextNodeModel
 from magic_agents.node_system.Node import Node
+from magic_agents.registry import NodeDefinition, Port, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -35,3 +36,21 @@ class NodeText(Node):
         state['text_length'] = len(self._text) if self._text else 0
         
         return state
+
+
+register_node(NodeDefinition(
+    type='text',
+    title='Text',
+    category='values',
+    description='A fixed text.',
+    node_class=NodeText,
+    config_model=TextNodeModel,
+    inputs=(
+        Port('handle_flow_input', T.ANY, 'Optional trigger; its value is not used.', cardinality='one',
+             name='input'),
+    ),
+    outputs=(
+        Port(NodeText.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The text.', rename=('output', 'text'), name='text'),
+    ),
+    field_aliases={'content': 'text'},
+))

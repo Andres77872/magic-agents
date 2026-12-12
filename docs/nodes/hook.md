@@ -9,6 +9,20 @@ Execute a user-defined Python function template at a lifecycle point in graph ex
 - `NodeHook`
 - model: `HookNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `context` | ANY | one edge |
+| out | `user` | ANY |  |
+| out | `debug` | ANY |  |
+| out | `feedback` | ANY |  |
+| out | `child_call` | ANY |  |
+
+`hook_type` is not a version 2 field (it had no effect).
+
 ## Model fields
 
 | Field | Type | Required | Default | Description |

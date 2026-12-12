@@ -55,9 +55,9 @@ async def test_graph_tool_repeated_and_parallel_calls_use_fresh_children():
 
 
 @pytest.mark.asyncio
-async def test_graph_tool_arguments_are_not_parent_message_and_parent_extras_are_copied():
-    tool = await graph_tool(parent_state_mapping={'selected_region': 'region'})
-    assert tool._extras == {'selected_region': 'west'}
+async def test_graph_tool_arguments_are_not_parent_message_and_parent_state_stays_out():
+    tool = await graph_tool()
+    assert tool._extras == {}
     assert await tool(x=8) == '16'
     assert LOG.flow_state == {'region': 'west'}
 

@@ -11,6 +11,9 @@ from magic_agents.mcp.errors import MCPTransportError
 
 logger = logging.getLogger(__name__)
 
+# Pages of tools/list one discovery requests: bounds the requests (and time)
+# spent on a server whose pagination never ends. Reaching it fails discovery;
+# a partial tool list is never offered to the model.
 MAX_DISCOVERY_PAGES = 100
 MAX_DISCOVERY_CURSOR_BYTES = 4096
 MAX_DISCOVERY_TOOLS = 1024
@@ -132,13 +135,13 @@ class MCPToolDiscovery:
                     cursor[:20] + "..." if cursor else None
                 )
                 
-                # Safety limit: don't loop forever
-                if not coordinated and page_count > 100:
-                    logger.warning(
-                        "MCPToolDiscovery:%s exceeded 100 pages, stopping",
-                        self._session._node_id
-                    )
-                    break
+                # The page bound (MAX_DISCOVERY_PAGES): fail, never offer a partial list.
+                if not coordinated and page_count >= MAX_DISCOVERY_PAGES:
+                    raise MCPTransportError(
+                        message=(f"Tool discovery stopped at {MAX_DISCOVERY_PAGES} pages of tools/list and the "
+                                 f"server still returned a next cursor; no partial tool list is used"),
+                        server=self._session.server_key,
+                        transport_type=self._session._config.transport)
             
             # Cache discovered tools
             self._cached_tools = all_tools

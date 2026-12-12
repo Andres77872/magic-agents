@@ -223,26 +223,43 @@ async def test_recovered_child_diagnostic_is_not_a_failure(monkeypatch):
     assert graph.nodes["fmt"].outputs["handle_parser_output"]["content"] == "GOT[R-ok]"
 
 
-async def test_message_names_the_root_cause_not_downstream_timeouts(monkeypatch):
-    """A silent producer's diagnostic comes first; the TimeoutErrors after it are effects."""
+def reporting_producer(monkeypatch, *, severity=None):
+    """``t-parser`` reports NetworkError and delivers nothing."""
     original = NodeParser.process
 
     async def silent(self, chat_log):
         if self.node_id == "t-parser":
-            yield self.yield_debug_error(error_type="NetworkError", error_message="upstream unreachable")
+            report = self.yield_debug_error(error_type="NetworkError", error_message="upstream unreachable")
+            if severity:
+                report["content"]["severity"] = severity
+            yield report
             return
         async for item in original(self, chat_log):
             yield item
 
     monkeypatch.setattr(NodeParser, "process", silent)
-    sub = parser_subflow("t", "R-{{ value }}", timeout=1,
-                         extra_nodes=[{"id": "t-next", "type": "parser", "data": {"text": "{{ v }}"}}],
-                         extra_edges=[edge("t-e3", "t-parser", "t-next", "handle_parser_output", "v")])
-    graph = top_graph(sub, message="ok")
+    return parser_subflow("t", "R-{{ value }}", timeout=1,
+                          extra_nodes=[{"id": "t-next", "type": "parser", "data": {"text": "{{ v }}"}}],
+                          extra_edges=[edge("t-e3", "t-parser", "t-next", "handle_parser_output", "v")])
+
+
+async def test_message_names_the_root_cause_not_downstream_timeouts(monkeypatch):
+    """A producer that reports an error and delivers nothing fails; its consumers never wait."""
+    graph = top_graph(reporting_producer(monkeypatch), message="ok")
     events = await wait_for(collect(graph), 5)
     inner = [c for path, c in error_frames(events) if path == ["inner"]]
     assert inner[0]["error_message"] == "Sub-flow step 't-parser' failed: NetworkError: upstream unreachable"
-    assert {"t-end", "t-next"} <= {path[-1] for path, c in error_frames(events) if c["error_type"] == "TimeoutError"}
+    assert not [c for path, c in error_frames(events) if c["error_type"] == "TimeoutError"]
+
+
+async def test_a_warning_is_not_a_failure_and_its_silent_outputs_skip_their_consumers(monkeypatch):
+    """A producer that only warns and delivers nothing completes: its consumers are skipped at once
+    (no input wait times out) and the sub-flow succeeds with no result."""
+    graph = top_graph(reporting_producer(monkeypatch, severity="warning"), message="ok")
+    events = await wait_for(collect(graph), 5)
+    assert [(path, c["error_type"]) for path, c in error_frames(events)] == [(["inner", "t-parser"], "NetworkError")]
+    assert subgraph_ends(events) == ["completed"]
+    assert graph.nodes["end"].inputs == {"handle_flow_input": "GOT[]"}
 
 
 def recovered_then_failed_subflow(prefix):
@@ -539,8 +556,8 @@ async def test_a_failure_the_subflow_tolerates_still_fails_the_inner(subflow, me
 
 @pytest.mark.parametrize("subflow, message, rendered", [
     (degrading_subflow, "go", "GOT[A||C]"),
-    # The parent Parser reads the adopted JSON text as a list.
-    (looping_subflow, '["a", "bad", "c"]', "GOT[['R-a', None, 'R-c']]"),
+    # The parent Parser writes the adopted JSON text out as it is.
+    (looping_subflow, '["a", "bad", "c"]', 'GOT[["R-a", null, "R-c"]]'),
 ], ids=["fan-in", "loop"])
 async def test_on_error_hook_can_adopt_the_partial_result(subflow, message, rendered):
     hook = {"id": "adopt", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_id": "inner",

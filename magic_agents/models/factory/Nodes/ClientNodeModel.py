@@ -1,36 +1,8 @@
-from typing import Optional, Literal, Any
+from typing import Optional, Literal
 
 from pydantic import model_validator
 
-from magic_llm.engine import (EngineOpenAI,
-                              EngineAnthropic,
-                              EngineGoogle,
-                              EngineAzure,
-                              EngineAmazon,
-                              EngineCohere,
-                              EngineCloudFlare)
-
 from magic_agents.models.factory.Nodes.BaseNodeModel import BaseNodeModel
-
-ModelClientAvailableType = Literal[
-    EngineOpenAI.engine,
-    EngineAnthropic.engine,
-    EngineGoogle.engine,
-    EngineAzure.engine,
-    EngineAmazon.engine,
-    EngineCohere.engine,
-    EngineCloudFlare.engine
-]
-
-
-class ClientEngineAvailableModel:
-    OPENAI = EngineOpenAI.engine
-    ANTHROPIC = EngineAnthropic.engine
-    GOOGLE = EngineGoogle.engine
-    AZURE = EngineAzure.engine
-    AMAZON = EngineAmazon.engine
-    COHERE = EngineCohere.engine
-    CLOUDFLARE = EngineCloudFlare.engine
 
 
 class ClientNodeModel(BaseNodeModel):
@@ -46,6 +18,21 @@ class ClientNodeModel(BaseNodeModel):
     model: Optional[str] = None
     model_name: Optional[str] = None  # alias for model
     endpoint: Optional[Literal['chat_completions', 'responses']] = None
+    # A model role (graph JSON version 2): build(..., clients={ref: binding})
+    # replaces the node's config with the binding. Nothing else may be set.
+    ref: Optional[str] = None
+
+    @model_validator(mode='after')
+    def validate_ref(self):
+        if self.ref is None:
+            return self
+        if not isinstance(self.ref, str) or not self.ref.strip():
+            raise ValueError('ref must be a non-empty role name')
+        others = sorted(name for name in self.model_fields_set if name != 'ref')
+        if others:
+            raise ValueError(f"A client with ref '{self.ref}' takes its settings from the role binding; "
+                             f"remove {others}")
+        return self
 
     @model_validator(mode='after')
     def resolve_aliases(self):

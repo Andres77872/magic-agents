@@ -39,8 +39,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed pipeline.
 
 `run_agent()` delegates to the reactive executor.
 
-- normal graphs use `execute_graph_reactive()`
-- graphs containing a `loop` node use `execute_graph_loop_reactive()`
+- every graph uses `execute_graph_reactive()`; a `loop` node is an ordinary node task that runs its body once per item
 - graph/node hooks can observe execution lifecycle events
 - debug events are emitted as structured dict events
 - streaming content is emitted as `type: "content"`
@@ -60,7 +59,6 @@ See [NODE_REFERENCE.md](NODE_REFERENCE.md) and [../nodes/README.md](../nodes/REA
 - exactly one `user_input` node is required by `validate_graph()`
 - `loop` has dedicated executor semantics; it is not a generic cycle mechanism
 - `mcp` is v1-limited to **exactly one server per node at runtime**
-- `master` may appear in older specs, but the current build/runtime path does **not** read it
 - a hidden `void` sink node is added during build for unrouted outputs
 - graph-level `timeout` defaults to 60 seconds for input waiting
 - contract validation defaults to `warn`; stricter runtime enforcement is only partially implemented today

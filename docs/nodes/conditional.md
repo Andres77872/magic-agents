@@ -15,6 +15,19 @@ instead (`jev.base_url`, default `https://api.typesafe.ai/v1`, and an optional
 - `NodeConditional`
 - model: `ConditionalNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| in | `input` | ANY | one value (several edges only from exclusive routes) |
+| in | `client` | MODEL | one edge |
+| in | *context* | ANY | names chosen by the graph; one value each |
+| out | *routes* | JSON | names chosen by the graph |
+
+Context inputs and routes keep the names the node's config gives them.
+
 ## Default input
 
 - `handle_input`

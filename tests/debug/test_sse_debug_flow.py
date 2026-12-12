@@ -45,12 +45,7 @@ async def _run_node_through_sse_queue():
 async def test_full_node_observer_chain_emits_start_then_end():
     yielded, envelopes = await _run_node_through_sse_queue()
 
-    assert [event["type"] for event in yielded] == [
-        "content",
-        "streaming",
-        "end",
-        "content",
-    ]
+    assert [event["type"] for event in yielded] == ["streaming", "end"]
     assert [event["event_type"] for event in envelopes] == [
         "node_start",
         "node_end",

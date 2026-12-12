@@ -484,20 +484,3 @@ class TestHookContextDeprecationWarning:
             assert len(factory_warnings) == 0, (
                 "Factory construction must not emit HookContext deprecation warning"
             )
-
-    def test_dead_context_extensions_exist(self):
-        """3 dead context extensions still exist (not removed, backward compatible)."""
-        from magic_agents.hooks.flow_hooks import (
-            NodeLLMHookContext,
-            NodeMcpHookContext,
-            NodeLoopHookContext,
-        )
-
-        assert NodeLLMHookContext is not None
-        assert NodeMcpHookContext is not None
-        assert NodeLoopHookContext is not None
-
-        # They still extend HookContext
-        ctx = NodeLLMHookContext(execution_id="test", model="gpt-4")
-        assert ctx.execution_id == "test"
-        assert ctx.model == "gpt-4"

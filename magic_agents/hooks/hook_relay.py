@@ -21,19 +21,34 @@ import json
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from magic_llm.agent.hooks import AgentHooks
 from magic_llm.agent.types import AgentState, ToolResult
 from magic_llm.model import ModelChatResponse
 
 from magic_agents.hooks.flow_hooks import FlowHooks, HookContext
+from magic_agents.util.llm_usage import merge_provider_extra
 
 if TYPE_CHECKING:
     from magic_agents.hooks.emit_context import EmitInterface
     from magic_agents.hooks.hook_registry import HookRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _output_limit_fields(result: Any) -> Dict[str, Any]:
+    """``output_limit_exceeded``, ``output_chars`` and ``output_limit_chars`` of a tool result over its limit.
+
+    magic-llm sets them on the ``ToolResult`` when a tool's output was over its
+    size limit (which keeps tool results within the model's context window):
+    the model got a ``ToolOutputLimitError`` result (or a fitter's smaller
+    output) instead. Empty for a result within its limit.
+    """
+    if not getattr(result, 'output_limit_exceeded', False):
+        return {}
+    return {'output_limit_exceeded': True, 'output_chars': getattr(result, 'output_chars', None),
+            'output_limit_chars': getattr(result, 'output_limit_chars', None)}
 
 
 class HookRelay(AgentHooks):
@@ -77,6 +92,7 @@ class HookRelay(AgentHooks):
         skills_available_ids: Optional[list[str]] = None,
         skills_source_node_ids: Optional[list[str]] = None,
         skills_source_by_id: Optional[dict[str, str]] = None,
+        client_tool_names: Optional[Any] = None,
     ):
         """Initialize HookRelay with flow hooks and execution context.
 
@@ -129,12 +145,38 @@ class HookRelay(AgentHooks):
         self._nested_depth: int = nested_depth
         self._nested_request_id: str = nested_request_id or uuid.uuid4().hex
 
+        # Every executed call and result of the loop (never cleared).
         self._collected_tool_calls: List[Dict[str, Any]] = []
         self._collected_tool_results: List[Dict[str, Any]] = []
+        # The tool events not yet drained, in the order they happened (see
+        # get_collected_tool_data_for_yield).
+        self._tool_events: List[Dict[str, Any]] = []
+        # What the tools reported while they ran (ready debug events: usage of
+        # a sub-flow, hook records), collected when the batch's results arrive:
+        # it happened after the calls started and before their results.
+        self.collect_tool_side_events: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None
+        # ``{tool_call_id: code}`` of failures tool graphs declared (an error
+        # end), reported by the tools as ``tool_failure`` side events.
+        self._tool_failure_codes: Dict[str, str] = {}
 
         # Usage of the current streamed LLM call, taken from its chunks. The
         # agent loop's synthetic stream response carries no usage of its own.
         self._stream_usage: Any = None
+
+        # Tools the caller runs (schema-only): the loop stops at a turn that
+        # calls one, so they get no tool hooks and are not collected here.
+        self.client_tool_names = frozenset(client_tool_names or ())
+        # What the llm node reports about the loop's responses.
+        self.reasoning_parts: List[str] = []
+        self.provider_extra: Dict[str, Any] = {}
+        self.last_response: Any = None
+        self.final_response: Any = None
+        # Every assistant turn that called tools, in order: (text, calls in
+        # OpenAI format), and each executed call's result message by call id.
+        self._turns: List[tuple] = []
+        self._turn_step: Optional[int] = None
+        self._results_by_call: Dict[str, Dict[str, Any]] = {}
+        self._last_state: Optional[AgentState] = None
 
     @staticmethod
     def _iteration_from_state(state: AgentState, fallback: int = 0) -> int:
@@ -471,6 +513,12 @@ class HookRelay(AgentHooks):
             response: The raw LLM response.
             state: The current agent state (read-only).
         """
+        self.last_response = response
+        self._turn_step = None
+        reasoning = getattr(response, 'reasoning_content', None)
+        if isinstance(reasoning, str) and reasoning:
+            self.reasoning_parts.append(reasoning)
+        self.provider_extra = merge_provider_extra(self.provider_extra, getattr(response, 'provider_extra', None))
         usage = getattr(response, 'usage', None) or {}
         usage_outputs = self._usage_detail_outputs(usage, response_id=getattr(response, 'id', None))
         request_id = usage_outputs.get("provider_request_id")
@@ -522,6 +570,9 @@ class HookRelay(AgentHooks):
             arguments: The parsed tool arguments.
             state: The current agent state (read-only).
         """
+        self._record_turn_call(tool_name, tool_call_id, arguments, state)
+        if tool_name in self.client_tool_names:
+            return  # Run by the caller: no tool hooks, not a runtime tool call.
         private_skills = bool(self._skills_marker_fields) and tool_name == 'skills_load'
         marker = {}
         if private_skills:
@@ -543,7 +594,7 @@ class HookRelay(AgentHooks):
         context.metadata.update(marker)
         self._safe_invoke_sync("on_tool_start", context)
 
-        self._collected_tool_calls.append({
+        tool_call = {
             **marker,
             "id": tool_call_id,
             "type": "function",
@@ -551,8 +602,18 @@ class HookRelay(AgentHooks):
                 "name": tool_name,
                 "arguments": json.dumps(arguments) if isinstance(arguments, dict) else str(arguments),
             },
+            **self._extra_content(tool_call_id, state),
             "provider_request_id": provider_request_id,
             "iteration": iteration,
+        }
+        self._collected_tool_calls.append(tool_call)
+        self._tool_events.append({
+            "type": "tool_call",
+            "data": {
+                "role": "assistant",
+                "tool_calls": [tool_call],
+                **({key: tool_call[key] for key in ('source', 'ephemeral', 'skills_source_node_id', 'skills_source_node_ids', 'skill_sources') if key in tool_call}),
+            },
         })
 
     def on_tool_complete(self, result: ToolResult, state: AgentState) -> None:
@@ -606,6 +667,10 @@ class HookRelay(AgentHooks):
         context.outputs["provider_request_id"] = provider_request_id
         context.outputs["tool_call_id"] = tool_call_id
         context.outputs["iteration"] = iteration
+        # An output over its size limit (it protects the model's context
+        # window) was not sent: the model got the limit error or a fitted output.
+        limit_fields = _output_limit_fields(result)
+        context.outputs.update(limit_fields)
         context.metadata.update(marker)
         context.outputs.update(marker)
         self._safe_invoke_sync("on_tool_end", context)
@@ -623,7 +688,25 @@ class HookRelay(AgentHooks):
         }
         if result.is_error and result.error:
             entry["tool_error"] = result.error
+        if result.is_error and getattr(result, 'error_type', None):
+            entry["error_type"] = result.error_type
+        entry.update(limit_fields)
         self._collected_tool_results.append(entry)
+        if self.collect_tool_side_events is not None:
+            try:
+                side_events = list(self.collect_tool_side_events() or ())
+            except Exception as error:  # a tool's buffer must never fail the loop
+                logger.warning("HookRelay could not collect tool events: %s", error, exc_info=True)
+                side_events = []
+            for event in side_events:
+                if isinstance(event, dict) and event.get("type") == "tool_failure":
+                    self._tool_failure_codes[str(event.get("tool_call_id"))] = event.get("error_code")
+                else:
+                    self._tool_events.append({"type": "event", "event": event})
+        code = self._tool_failure_codes.pop(entry["tool_call_id"], None) if result.is_error else None
+        self._tool_events.append({"type": "tool_result", "data": entry, **({"error_code": code} if code else {})})
+        self._results_by_call[entry["tool_call_id"]] = {
+            "role": "tool", "tool_call_id": entry["tool_call_id"], "content": result.content}
 
     def on_loop_complete(
         self, final_response: ModelChatResponse, state: AgentState
@@ -648,6 +731,7 @@ class HookRelay(AgentHooks):
             final_response: The final LLM response.
             state: The final agent state (read-only).
         """
+        self.final_response = final_response
         iteration = self._iteration_from_state(state)
         usage = getattr(final_response, 'usage', None) or {}
         usage_outputs = self._usage_detail_outputs(usage, response_id=getattr(final_response, 'id', None))
@@ -667,6 +751,60 @@ class HookRelay(AgentHooks):
 
         # Clear cached provider_request_id to prevent stale values between loops
         self._current_provider_request_id = None
+
+    # === Calls the caller runs (schema-only tools beside executed ones) ===
+
+    def _record_turn_call(self, tool_name: str, tool_call_id: str, arguments: Any, state: AgentState) -> None:
+        """Group the calls of one model turn (all on_tool_start calls between two responses)."""
+        self._last_state = state
+        if self._turn_step is None:
+            content = getattr(self.last_response, 'content', None)
+            self._turns.append((content if isinstance(content, str) and content else None, []))
+            self._turn_step = self._iteration_from_state(state)
+        self._turns[-1][1].append({
+            "id": tool_call_id, "type": "function",
+            "function": {"name": tool_name,
+                         "arguments": json.dumps(arguments) if isinstance(arguments, dict) else str(arguments)},
+            **self._extra_content(tool_call_id, state),
+        })
+
+    @staticmethod
+    def _extra_content(tool_call_id: str, state: AgentState) -> Dict[str, Any]:
+        """``{"extra_content": ...}`` of the call as the loop recorded it, or ``{}``.
+
+        A call goes back to the provider with its ``extra_content`` (Google's
+        ``{"google": {"thought_signature": ...}}``), as the model made it: the
+        loop keeps it on the assistant message's tool call, which is in
+        ``state.messages`` before the call's tools run.
+        """
+        for message in reversed(getattr(state, 'messages', None) or []):
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            for call in message.get('tool_calls') or []:
+                if isinstance(call, dict) and call.get('id') == tool_call_id:
+                    extra = call.get('extra_content')
+                    return {'extra_content': copy.deepcopy(extra)} if isinstance(extra, dict) else {}
+        return {}
+
+    def complete_pending_turn(self, results: List[ToolResult]) -> None:
+        """Report the executed results of the turn the loop stopped at (it never reached on_tool_complete)."""
+        state = self._last_state if self._last_state is not None else AgentState()
+        for result in results:
+            self.on_tool_complete(result, state)
+
+    def pending_tool_calls(self, pending: List[Any]) -> List[Dict[str, Any]]:
+        """The pending calls, in OpenAI format, in the order the model made them."""
+        ids = {getattr(call, 'id', None) for call in pending}
+        return [dict(call) for call in (self._turns[-1][1] if self._turns else []) if call["id"] in ids]
+
+    def client_messages(self) -> List[Dict[str, Any]]:
+        """Every tool-calling turn of the loop and its executed results, in OpenAI format."""
+        messages: List[Dict[str, Any]] = []
+        for content, calls in self._turns:
+            messages.append({"role": "assistant", "content": content, "tool_calls": [dict(call) for call in calls]})
+            messages.extend(dict(self._results_by_call[call["id"]]) for call in calls
+                            if call["id"] in self._results_by_call)
+        return messages
 
     def on_budget_exceeded(self, budget_type: str, details: str) -> None:
         """Called when a budget constraint is violated.
@@ -861,51 +999,32 @@ class HookRelay(AgentHooks):
             )
 
     def get_collected_tool_data_for_yield(self, clear: bool = True) -> List[Dict[str, Any]]:
-        """Return tool call/result data as yieldable events.
+        """Return the tool events not yet drained, in the order they happened.
 
-        Each event dict has ``type`` ('tool_call' or 'tool_result') and ``data``
-        containing the structured payload for insert_tool_messages().
+        Each event dict has ``type`` and its payload: ``tool_call`` and
+        ``tool_result`` carry ``data`` (the structured payload for
+        insert_tool_messages()); ``event`` carries a ready debug ``event``
+        from ``collect_tool_side_events``. The loop starts every call of a
+        turn, runs them, then reports their results, so a turn's calls come
+        first, then what its tools reported, then its results, then the next
+        turn's.
 
-        When clear=True (default), internal lists are emptied after read to
-        prevent duplicate accumulation across iterations (F18 fix).
+        When clear=True (default), the returned events are dropped, so each is
+        returned once (F18 fix). ``collected_tool_calls`` keeps every call.
 
         Args:
-            clear: If True, clear internal collections after reading.
+            clear: If True, drop the returned events.
                 Use clear=False for inspection/debugging purposes.
 
         Returns:
-            list of event dicts with type and data keys.
+            list of event dicts.
         """
-        events: List[Dict[str, Any]] = []
-
-        # Snapshot tool calls
-        tool_calls_copy = list(self._collected_tool_calls)
-        for tc in tool_calls_copy:
-            events.append({
-                "type": "tool_call",
-                "data": {
-                    "role": "assistant",
-                    "tool_calls": [tc],
-                    **({key: tc[key] for key in ('source', 'ephemeral', 'skills_source_node_id', 'skills_source_node_ids', 'skill_sources') if key in tc}),
-                },
-            })
-
-        # Snapshot tool results
-        tool_results_copy = list(self._collected_tool_results)
-        for tr in tool_results_copy:
-            events.append({
-                "type": "tool_result",
-                "data": tr,
-            })
-
-        # Clear if requested (prevents double-accumulation, F18)
+        events = list(self._tool_events)
         if clear:
-            self._collected_tool_calls.clear()
-            self._collected_tool_results.clear()
-
+            self._tool_events.clear()
         return events
 
     @property
     def collected_tool_calls(self) -> List[Dict[str, Any]]:
-        """Raw collected tool call dicts (OpenAI format)."""
+        """Every executed tool call of the loop (OpenAI format), drained or not."""
         return list(self._collected_tool_calls)

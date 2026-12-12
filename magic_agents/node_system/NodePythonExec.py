@@ -28,6 +28,8 @@ from magic_agents.models.factory.Nodes import PythonExecNodeModel
 from magic_agents.node_system.Node import Node
 from magic_agents.node_system.python_code_runner import CodeRunner
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
+from magic_agents.registry import (NodeDefinition, NodeMode, Port, PortFamily, PortType as T, all_of,
+                                   field_equals, field_nonblank, not_, register_node)
 
 logger = logging.getLogger(__name__)
 
@@ -51,12 +53,18 @@ class PythonExecToolWrapper:
         node_code: Optional[str] = None,
         node_id: Optional[str] = None,
         tool_name: str = "execute_python",
+        max_output_chars: int = 8000,
+        output_limit: str = 'error',
     ):
         self._executor = executor
         self._code_runner = code_runner
         self._node_code = node_code
         self._node_id = node_id
         self._tool_name = tool_name
+        # The result goes back to the model: max_output_chars keeps it within
+        # the model's context window (magic_agents.util.tool_output).
+        self._max_output_chars = max_output_chars
+        self._output_limit = output_limit
 
     @property
     def __name__(self) -> str:
@@ -159,7 +167,9 @@ class PythonExecToolWrapper:
             raise RuntimeError(result["error"])
 
         import json
-        return json.dumps(result)
+        from magic_agents.util.tool_output import limit_tool_output
+        # Whole, a labelled preview (output_limit 'preview') or ToolOutputLimitError: never a cut.
+        return limit_tool_output(self._tool_name, json.dumps(result), self._max_output_chars, self._output_limit)
 
 
 class NodePythonExec(Node):
@@ -192,6 +202,8 @@ class NodePythonExec(Node):
         # to accept only its declared runtime-configuration handles.
         self.accepts_dynamic_input_handles = self._has_code() and data.tool_mode is not True
         self._data = data
+        # data.approval: each call of this tool waits for a person's approval.
+        self.can_interrupt = getattr(data, 'approval', None) is not None
         self._tool_name = data.tool_name or "execute_python"
         self._default_safety_mode = getattr(data, 'safety_mode', 'subprocess')
         self._default_timeout = getattr(data, 'timeout', 30.0)
@@ -222,6 +234,11 @@ class NodePythonExec(Node):
                 self._default_timeout,
                 self._default_max_output_chars,
             )
+
+    def rebuilds_outputs_on_restore(self) -> bool:
+        """In tool mode its output is a tool built from config and inputs, without effects:
+        a continued run builds it again instead of reading it from the record."""
+        return not (self._has_code() and self._data.tool_mode is not True)
 
     def _has_code(self) -> bool:
         """Check if the node has user code configured for node mode.
@@ -260,10 +277,13 @@ class NodePythonExec(Node):
     def _refresh_executor(self, safety_mode: str, timeout: float, max_output_chars: int) -> None:
         from magic_llm.util.python_executor import PythonExecutor
 
+        # max_output_chars keeps the printed output (the tool result) within the
+        # model's context window; output_limit says what an over-limit output gives.
         self.executor = PythonExecutor(
             safety_mode=safety_mode,
             timeout=timeout,
             max_output_chars=max_output_chars,
+            output_limit=self._data.output_limit,
         )
         self._resolved_safety_mode = safety_mode
         self._resolved_timeout = timeout
@@ -287,6 +307,13 @@ class NodePythonExec(Node):
             timeout = coerce_primitive_by_type(self.inputs[self.INPUT_HANDLE_TIMEOUT], 'float', field_name=self.INPUT_HANDLE_TIMEOUT)
         if input_has_value(self.inputs, self.INPUT_HANDLE_MAX_OUTPUT_CHARS):
             max_output_chars = coerce_primitive_by_type(self.inputs[self.INPUT_HANDLE_MAX_OUTPUT_CHARS], 'int', field_name=self.INPUT_HANDLE_MAX_OUTPUT_CHARS)
+            from magic_agents.hooks.invocation_control import OperationFailure
+            from magic_agents.util.tool_output import check_tool_output_limit
+            try:
+                check_tool_output_limit(max_output_chars, 'the max_output_chars input')
+            except ValueError as error:
+                raise OperationFailure('PYTHON_OUTPUT_LIMIT_INVALID',
+                                       f"python_exec node '{self.node_id}': {error}") from None
 
         return safety_mode, timeout, max_output_chars
 
@@ -315,12 +342,13 @@ class NodePythonExec(Node):
         if self._has_code() and self._data.tool_mode is True:
             from magic_agents.node_system.authored_tools import FixedPythonTool
             safety_mode, timeout, max_output_chars = self._resolve_runtime_config()
-            yield self.yield_static(FixedPythonTool(
+            from magic_agents.execution.interrupts import mark_approval
+            yield self.yield_static(mark_approval(FixedPythonTool(
                 code=self._code, name=self._tool_name,
                 description=self._data.tool_description, parameters=self._data.tool_parameters,
                 node_id=self.node_id, safety_mode=safety_mode, timeout=timeout,
-                max_output_chars=max_output_chars,
-            ), content_type=self.OUTPUT_HANDLE)
+                max_output_chars=max_output_chars, output_limit=self._data.output_limit,
+            ), self._data.approval), content_type=self.OUTPUT_HANDLE)
             return
         # ─── Node Mode ───────────────────────────────────────────────
         if self._has_code():
@@ -339,10 +367,11 @@ class NodePythonExec(Node):
                 or runtime_timeout != self._resolved_timeout
                 or runtime_max_output_chars != self._resolved_max_output_chars
             ):
+                # A graph step delivers run()'s value whole: max_output_chars
+                # bounds tool results (what the model reads), not graph values.
                 self._code_runner = CodeRunner(
                     safety_mode=runtime_safety_mode,
                     timeout=runtime_timeout,
-                    max_output_chars=runtime_max_output_chars,
                 )
                 self._resolved_safety_mode = runtime_safety_mode
                 self._resolved_timeout = runtime_timeout
@@ -383,7 +412,6 @@ class NodePythonExec(Node):
             self._code_runner = CodeRunner(
                 safety_mode=runtime_safety_mode,
                 timeout=runtime_timeout,
-                max_output_chars=runtime_max_output_chars,
             )
             self._tool_runner_config = runner_config
 
@@ -394,6 +422,45 @@ class NodePythonExec(Node):
             node_code=self._code,
             node_id=self.node_id,
             tool_name=self._tool_name,
+            max_output_chars=runtime_max_output_chars,
+            output_limit=self._data.output_limit,
         )
 
-        yield self.yield_static(wrapped_tool, content_type=self.OUTPUT_HANDLE)
+        from magic_agents.execution.interrupts import mark_approval
+        yield self.yield_static(mark_approval(wrapped_tool, self._data.approval), content_type=self.OUTPUT_HANDLE)
+
+
+_PYTHON_SETTINGS = (
+    Port(NodePythonExec.DEFAULT_INPUT_SAFETY_MODE, T.TEXT, 'Safety mode for this run.', cardinality='one',
+         rename=('safety_mode',), setting='safety_mode', name='safety_mode'),
+    Port(NodePythonExec.DEFAULT_INPUT_TIMEOUT, T.JSON, 'Timeout in seconds for this run.', cardinality='one',
+         rename=('timeout',), setting='timeout', name='timeout'),
+    Port(NodePythonExec.DEFAULT_INPUT_MAX_OUTPUT_CHARS, T.JSON,
+         "Size limit of the tool's result for this run (it keeps tool results within the model's context window).",
+         cardinality='one', rename=('max_output_chars',), setting='max_output_chars', name='max_output_chars'),
+)
+
+register_node(NodeDefinition(
+    type='python_exec',
+    title='Python',
+    category='capabilities',
+    description=('Python code as an llm tool (no code, or tool_mode with fixed code), or as a graph '
+                 'step whose run(handler) receives every data input (code without tool_mode).'),
+    node_class=NodePythonExec,
+    config_model=PythonExecNodeModel,
+    inputs=_PYTHON_SETTINGS,
+    outputs=(
+        Port(NodePythonExec.DEFAULT_OUTPUT_HANDLE, T.TOOL, 'The Python tool.', rename=('output',), name='tool'),
+    ),
+    modes=(
+        NodeMode('code', all_of(field_nonblank('code'), not_(field_equals('tool_mode', True))),
+                 'code without tool_mode: runs run(handler) as a graph step.',
+                 input_families=(
+                     PortFamily('handler', T.ANY, 'Keys of the handler dict passed to run(handler).', open=True),
+                 ),
+                 outputs=(
+                     Port(NodePythonExec.DEFAULT_OUTPUT_HANDLE_CODE_RESULT, T.ANY, 'The value run() returned.',
+                          rename=('output',), name='result'),
+                 )),
+    ),
+))

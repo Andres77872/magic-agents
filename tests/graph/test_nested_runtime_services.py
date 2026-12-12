@@ -19,7 +19,7 @@ def _child_graph():
 
 @pytest.mark.parametrize('alias', ['magic_flow', 'flow', 'graph', 'subgraph'])
 @pytest.mark.parametrize('wrapped', [False, True])
-def test_inner_graph_inherits_host_dependencies_and_history(alias, wrapped):
+def test_inner_graph_inherits_host_dependencies_and_takes_history_by_wire(alias, wrapped):
     child = _child_graph()
     if wrapped:
         child = {'type': 'graph', 'content': child}
@@ -40,8 +40,12 @@ def test_inner_graph_inherits_host_dependencies_and_history(alias, wrapped):
     assert memory._vector_db is vector_db
     assert memory._embedding_client is embedding
     assert memory._history_messages == history
-    assert nested.nodes['child-chat']._history_messages == history
-    assert nested.nodes['child-llm']._history_messages == history
+    # The run's conversation reaches a subgraph only through the inner node's history input, which the v1
+    # bridge wired from the chat input; nothing is given at build time.
+    assert nested.nodes['child-chat']._history_messages == []
+    assert nested.nodes['child-llm']._history_messages == []
+    assert [(e.source, e.sourceHandle, e.target, e.targetHandle) for e in graph.edges
+            if e.target == 'inner'] == [('input', 'handle_user_history', 'inner', 'handle_inner_history')]
 
 
 def test_chat_factory_preserves_json_handle_overrides():

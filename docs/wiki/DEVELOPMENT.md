@@ -15,7 +15,8 @@ This page is for contributors touching docs or runtime internals.
 | `magic_agents/mcp/` | MCP integration |
 | `magic_agents/util/aio.py` | `wait_for`, the timeout helper to use instead of `asyncio.wait_for` |
 | `tests/` | The test suite, organized by area (`graph`, `execution`, `hooks`, `nodes/<node>`, `flows`, `live`, ...) |
-| `tests/fixtures/graphs/` | Complete graph JSON used by tests and referenced by docs |
+| `tests/fixtures/graphs/` | Complete graph JSON (version 2) used by tests and referenced by docs; `v1/` keeps the version 1 originals the build() bridge tests use |
+| `library/` | The standard library of custom nodes (`library/nodes/`) and examples that use them (`library/examples/`); see [CUSTOM_NODES.md](CUSTOM_NODES.md) |
 | `tests/support/` | Helpers tests import (`RecordingHook`, `load_fixture_graph`, `debug_errors`, credential helpers) |
 
 `examples/`, `Makefile` and `scripts/check_node_coverage.py` are local
@@ -67,7 +68,7 @@ command on Python 3.11, 3.12 and 3.13.
 - Put conceptual material under `docs/wiki/` and per-node material under `docs/nodes/`.
 - Record problems that belong to another repository under `docs/external/`.
 - If runtime code and older prose disagree, update the docs from the code.
-- Link only to tracked files; use `tests/fixtures/graphs/` for complete example graphs.
+- Link only to tracked files; use `tests/fixtures/graphs/` or `library/` for complete example graphs.
 
 ## When editing docs
 

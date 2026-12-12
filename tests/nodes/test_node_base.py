@@ -4,7 +4,6 @@ Unit tests for the Node base class.
 Tests cover:
 - add_parent() routing
 - get_input() with defaults/required
-- mark_bypassed()
 - yield_static output format
 - Error handling in __call__
 """
@@ -75,23 +74,6 @@ class TestNodeGetInput:
         with pytest.raises(ValueError) as exc_info:
             node.get_input("missing", required=True)
         assert "Required input 'missing' not found" in str(exc_info.value)
-
-
-class TestNodeMarkBypassed:
-    """Test mark_bypassed() behavior."""
-
-    def test_mark_bypassed_sets_flags(self):
-        """was_bypassed=True, was_executed=False (only in debug mode)."""
-        node = ConcreteNode(node_id="test", debug=True)
-        node.mark_bypassed()
-        assert node._debug_info.was_bypassed is True
-        assert node._debug_info.was_executed is False
-
-    def test_mark_bypassed_noop_without_debug(self):
-        """mark_bypassed does nothing when debug=False."""
-        node = ConcreteNode(node_id="test", debug=False)
-        node.mark_bypassed()
-        assert node._debug_info is None
 
 
 class TestNodeYieldStatic:

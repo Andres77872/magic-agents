@@ -21,7 +21,7 @@ def image_graph():
 
 
 def _node_id(graph_def, node_type):
-    return next(node["id"] for node in graph_def["content"]["nodes"] if node["type"] == node_type)
+    return next(node["id"] for node in graph_def["nodes"] if node["type"] == node_type)
 
 
 def _streamed_text(events):
@@ -45,9 +45,9 @@ def test_chat_tracker_waits_for_system_context_message_and_images(image_graph):
 async def test_system_context_reaches_chat_regardless_of_authoring_order(image_graph, mock_magic_llm, ordering):
     graph_def = copy.deepcopy(image_graph)
     if ordering == "reversed_edges":
-        graph_def["content"]["edges"].reverse()
+        graph_def["edges"].reverse()
     elif ordering == "reversed_nodes":
-        graph_def["content"]["nodes"].reverse()
+        graph_def["nodes"].reverse()
     graph = build(graph_def, "Hi", load_chat=None)
     chat_node = graph.nodes[_node_id(image_graph, "chat")]
 

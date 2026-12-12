@@ -369,11 +369,15 @@ class TestStandaloneHookRelayCollector:
             state,
         )
 
+        # In the order they happened: each call, then its result.
         events = relay.get_collected_tool_data_for_yield()
-        assert len(events) == 4
+        assert [event["type"] for event in events] == ["tool_call", "tool_result", "tool_call", "tool_result"]
         assert events[0]["data"]["tool_calls"][0]["function"]["name"] == "tool_a"
-        assert events[1]["data"]["tool_calls"][0]["function"]["name"] == "tool_b"
+        assert events[1]["data"]["content"] == "a"
+        assert events[2]["data"]["tool_calls"][0]["function"]["name"] == "tool_b"
         assert events[3]["data"]["content"] == "b"
+        # Draining keeps every call for the node's tool_calls output.
+        assert [call["id"] for call in relay.collected_tool_calls] == ["call-1", "call-2"]
 
     def test_standalone_relay_invoke_is_noop(self):
         relay = HookRelay(node_id="test-node")

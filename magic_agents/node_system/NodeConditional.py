@@ -21,6 +21,7 @@ from magic_agents.execution.condition_evaluator_jev import evaluate_jev
 from magic_agents.execution.condition_judgment_contract import validate_judgment_answers
 from magic_agents.util.llm_usage import usage_detail_outputs
 from magic_agents.util.aio import wait_for
+from magic_agents.registry import NodeDefinition, Port, PortFamily, PortType as T, register_node
 
 logger = logging.getLogger(__name__)
 
@@ -146,13 +147,11 @@ class NodeConditional(Node):
         
         super().__init__(**kwargs)
 
-        # Pre-compile template for efficiency (only if condition is valid)
-        # This is kept for backward compatibility — the evaluator handles actual evaluation.
+        # Compile once so a condition that names an unknown filter fails when
+        # the graph is built (ConditionalNodeModel only checks syntax). The
+        # evaluator renders the condition at run time.
         if self.condition_template:
-            env = SandboxedEnvironment()
-            self._template = env.from_string(self.condition_template)
-        else:
-            self._template = None
+            SandboxedEnvironment().from_string(self.condition_template)
 
     def _parse_input_data(self, raw_data: Any) -> Any:
         """Parse input data, attempting JSON decode for strings."""
@@ -710,3 +709,34 @@ class NodeConditional(Node):
             })
         
         return result
+
+
+def _create_conditional(data, extra, context):
+    # NodeConditional takes its validated fields as keyword arguments.
+    return NodeConditional(**extra, **ConditionalNodeModel(**data).model_dump(exclude_none=True))
+
+
+register_node(NodeDefinition(
+    type='conditional',
+    title='Conditional',
+    category='control',
+    description=('Merges its inputs into one context and routes it to one output, chosen by a Jinja '
+                 'condition or by a model judgment (evaluation_mode llm or jev).'),
+    node_class=NodeConditional,
+    config_model=ConditionalNodeModel,
+    factory=_create_conditional,
+    inputs=(
+        Port(NodeConditional.DEFAULT_INPUT_HANDLE_CTX, T.ANY, 'Context to evaluate (JSON strings are parsed).',
+             cardinality='one', rename=('input', 'context'), name='input'),
+        Port(NodeConditional.DEFAULT_INPUT_HANDLE_CLIENT, T.MODEL, 'Client for evaluation_mode llm.',
+             cardinality='one', rename=('client_provider', 'client'), name='client'),
+    ),
+    input_families=(
+        PortFamily('context', T.ANY, 'More context inputs, merged by port name (one value each).', open=True),
+    ),
+    output_families=(
+        PortFamily('routes', T.JSON, ('One output per route; the selected one carries the merged context. '
+                                      'Any name unless output_handles lists them.'),
+                   names_from=('output_handles',)),
+    ),
+))

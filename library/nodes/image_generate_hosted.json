@@ -1,0 +1,986 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "image_generate_hosted",
+    "title": "Generate an image and publish it",
+    "description": "Generate an image from a prompt with one of several named models (models: {name: model id}, model picks one, default_model when it is not given) through a queued job (fal.ai's queue protocol: submit, poll the status, fetch the result), then publish it to a file host. A queue that refuses a submission (429, 503) or fails a poll (429, 5xx, network) is asked again, up to three times; a job that fails, answers an unknown status or runs past timeout (it is then cancelled) fails the node with a typed ImageGenError (IMAGEGEN_*). Returns an object: url (the file host's, or the provider's when publishing fails), prompt, width, height, media_type and duration_ms (from the call to the result)."
+  },
+  "nodes": [
+    {
+      "id": "prompt",
+      "type": "user_input",
+      "data": {
+        "input": "prompt",
+        "port": "JSON",
+        "description": "What the image shows (its surrounding spaces are removed)."
+      }
+    },
+    {
+      "id": "model",
+      "type": "user_input",
+      "data": {
+        "input": "model",
+        "port": "JSON",
+        "required": false,
+        "description": "The name of the model that makes the image, one of models (for example a style: anime, realistic, general); case and surrounding spaces do not matter. Default default_model."
+      }
+    },
+    {
+      "id": "models",
+      "type": "user_input",
+      "data": {
+        "input": "models",
+        "port": "JSON",
+        "description": "The models by name: {name: the queue's model id}, for example {\"anime\": \"fal-ai/...\", \"general\": \"...\"}."
+      }
+    },
+    {
+      "id": "default_model",
+      "type": "user_input",
+      "data": {
+        "input": "default_model",
+        "port": "JSON",
+        "default": "general",
+        "description": "The model name used when model is not given. Default general."
+      }
+    },
+    {
+      "id": "queue_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "queue_endpoint",
+        "port": "TEXT",
+        "default": "https://queue.fal.run",
+        "description": "The queue API (fal.ai's): a job is submitted to <queue_endpoint>/<model id> (POST), then its status_url is polled until COMPLETED and its response_url fetched; its queue URLs must be on this origin."
+      }
+    },
+    {
+      "id": "headers",
+      "type": "user_input",
+      "data": {
+        "input": "headers",
+        "port": "JSON",
+        "default": {
+          "Authorization": "Key {{env.FAL_AI_API_KEY}}",
+          "Content-Type": "application/json"
+        },
+        "description": "Headers of every queue request (fal.ai: Authorization: Key <key>, by env reference)."
+      }
+    },
+    {
+      "id": "parameters",
+      "type": "user_input",
+      "data": {
+        "input": "parameters",
+        "port": "JSON",
+        "default": {
+          "quality": "low",
+          "image_size": {
+            "width": 1024,
+            "height": 1024
+          },
+          "output_format": "webp",
+          "output_compression": 85,
+          "num_images": 1,
+          "enable_safety_checker": false
+        },
+        "description": "The other fields of the job, sent after the prompt as given: the image's size, quality and format."
+      }
+    },
+    {
+      "id": "poll_interval",
+      "type": "user_input",
+      "data": {
+        "input": "poll_interval",
+        "port": "JSON",
+        "default": 1,
+        "description": "Seconds between two status polls. Default 1."
+      }
+    },
+    {
+      "id": "timeout",
+      "type": "user_input",
+      "data": {
+        "input": "timeout",
+        "port": "JSON",
+        "default": 60,
+        "description": "Seconds the job may run, from its submission: a job still queued or in progress when the next poll would start later is cancelled (PUT its cancel_url) and the node fails with IMAGEGEN_TIMEOUT. Default 60."
+      }
+    },
+    {
+      "id": "upload_endpoint",
+      "type": "user_input",
+      "data": {
+        "input": "upload_endpoint",
+        "port": "TEXT",
+        "default": "https://shr.arz.ai/file",
+        "description": "The file host the image is published to (POST multipart/form-data, the image as the part \"file\"; it answers the file's url). When it fails or answers no URL, the result is the provider's URL."
+      }
+    },
+    {
+      "id": "upload_fields",
+      "type": "user_input",
+      "data": {
+        "input": "upload_fields",
+        "port": "JSON",
+        "default": {
+          "expires_in": "4320",
+          "max_downloads": "0"
+        },
+        "description": "The other form fields of the upload (Shr: expires_in minutes, max_downloads)."
+      }
+    },
+    {
+      "id": "upload_headers",
+      "type": "user_input",
+      "data": {
+        "input": "upload_headers",
+        "port": "JSON",
+        "default": {
+          "accept": "application/json"
+        },
+        "description": "Headers of the upload request."
+      }
+    },
+    {
+      "id": "check",
+      "type": "parser",
+      "data": {
+        "text": "{%- set started = now().epoch_ms -%}{%- set text = prompt.strip() if prompt is string else '' -%}{%- set chosen = model if model is not none else default_model -%}{%- set name = chosen.strip().lower() if chosen is string else none -%}{%- if not text -%}{{ {'route': 'invalid', 'failure': {'code': 'IMAGEGEN_INTERNAL_ERROR', 'message': 'prompt must be non-empty', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- elif name is none or name not in models -%}{{ {'route': 'invalid', 'failure': {'code': 'IMAGEGEN_INTERNAL_ERROR', 'message': \"Invalid model: '\" ~ chosen ~ \"'. Must be one of: \" ~ (models | list | join(', ')), 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- elif poll_interval is not number or poll_interval <= 0 or timeout is not number or timeout <= 0 -%}{{ {'route': 'invalid', 'failure': {'code': 'IMAGEGEN_INTERNAL_ERROR', 'message': 'poll_interval and timeout must be positive numbers of seconds', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- else -%}{%- set body = {'prompt': text} -%}{%- set _ = body.update(parameters) -%}{{ {'route': 'ok', 'prompt': text, 'submit_url': queue_endpoint.rstrip('/') ~ '/' ~ models[name].lstrip('/'), 'body': body, 'queue': queue_endpoint | urlsplit, 'upload_url': upload_endpoint, 'upload_fields': upload_fields, 'started_ms': started, 'deadline_ms': started + (timeout * 1000) | int, 'interval_ms': (poll_interval * 1000) | int, 'max_polls': (timeout / poll_interval) | int + 2} | tojson }}{%- endif -%}"
+      }
+    },
+    {
+      "id": "route",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "ok",
+          "invalid"
+        ]
+      }
+    },
+    {
+      "id": "submit_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.submit_url }}"
+      }
+    },
+    {
+      "id": "submit_body",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.body | tojson }}"
+      }
+    },
+    {
+      "id": "submit",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "timeout": 30,
+          "on_error": "route",
+          "retry": {
+            "max_attempts": 3,
+            "backoff_s": 1,
+            "backoff_multiplier": 2,
+            "max_backoff_s": 4,
+            "statuses": [
+              429,
+              503
+            ],
+            "on": []
+          }
+        }
+      }
+    },
+    {
+      "id": "after_submit",
+      "type": "parser",
+      "data": {
+        "text": "{%- set out = dict(job) -%}{%- set base = job.queue -%}{%- if error -%}{%- set e = error -%}{%- set d = e.details if e.details is mapping else {} -%}{%- set status = d.http_status if e.code == 'HTTP_ERROR' else none -%}{%- set body = (d.response_body | fromjson(none)) if d.response_body is string else none -%}{%- set detail = (body.detail or body.error or body.message) if body is mapping else none -%}{%- if status in [401, 403] -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_INVALID', 'message': 'The image provider returned an authentication error.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status in [400, 422] -%}{%- set f = {'code': 'IMAGEGEN_INVALID_PROMPT', 'message': detail if detail is string and detail else 'The image provider rejected the input.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status == 429 -%}{%- set f = {'code': 'IMAGEGEN_RATE_LIMITED', 'message': 'The image generation provider is rate limited. Please try again later.', 'type': 'ImageGenError', 'retryable': true} -%}{%- elif status -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'The image provider returned status ' ~ status ~ '.', 'type': 'ImageGenError', 'retryable': status >= 500} -%}{%- elif e.code == 'NODE_TIMEOUT' -%}{%- set f = {'code': 'IMAGEGEN_TIMEOUT', 'message': 'The image generation request timed out.', 'type': 'ImageGenError', 'retryable': true} -%}{%- else -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Network error communicating with the image provider.', 'type': 'ImageGenError', 'retryable': true} -%}{%- endif -%}{%- set _ = out.update({'route': 'failed', 'failure': f}) -%}{%- elif response is not mapping -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Invalid response from image provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- elif 'images' in response -%}{%- set _ = out.update({'route': 'done', 'answer': response}) -%}{%- elif response.request_id is not string or not response.request_id -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Image provider did not return a queue request identifier.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- else -%}{%- set u = response.status_url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set q = none -%}{%- if parts and parts.hostname and '@' not in parts.netloc and parts.scheme == base.scheme and parts.hostname == base.hostname and (parts.port or (443 if parts.scheme == 'https' else 80)) == (base.port or (443 if base.scheme == 'https' else 80)) -%}{%- set q = u -%}{%- endif -%}{%- set status_url = q -%}{%- set u = response.response_url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set q = none -%}{%- if parts and parts.hostname and '@' not in parts.netloc and parts.scheme == base.scheme and parts.hostname == base.hostname and (parts.port or (443 if parts.scheme == 'https' else 80)) == (base.port or (443 if base.scheme == 'https' else 80)) -%}{%- set q = u -%}{%- endif -%}{%- set result_url = q -%}{%- set u = response.cancel_url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set q = none -%}{%- if parts and parts.hostname and '@' not in parts.netloc and parts.scheme == base.scheme and parts.hostname == base.hostname and (parts.port or (443 if parts.scheme == 'https' else 80)) == (base.port or (443 if base.scheme == 'https' else 80)) -%}{%- set q = u -%}{%- endif -%}{%- set cancel_url = q -%}{%- if not status_url or not result_url or (response.cancel_url and not cancel_url) -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Invalid queue URL from image provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- else -%}{%- set _ = out.update({'route': 'queued', 'status_url': status_url, 'result_url': result_url, 'cancel_url': cancel_url}) -%}{%- endif -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "submitted",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "queued",
+          "done",
+          "failed"
+        ]
+      }
+    },
+    {
+      "id": "status_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.status_url }}"
+      }
+    },
+    {
+      "id": "max_polls",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.max_polls }}"
+      }
+    },
+    {
+      "id": "interval",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.interval_ms / 1000 }}"
+      }
+    },
+    {
+      "id": "poll",
+      "type": "loop",
+      "data": {
+        "until": "(value | fromjson).state != 'running'"
+      }
+    },
+    {
+      "id": "status",
+      "type": "fetch",
+      "data": {
+        "method": "GET",
+        "policy": {
+          "timeout": 30,
+          "on_error": "route",
+          "retry": {
+            "max_attempts": 3,
+            "backoff_s": 1,
+            "backoff_multiplier": 2,
+            "max_backoff_s": 4,
+            "statuses": [
+              429,
+              500,
+              502,
+              503,
+              504
+            ],
+            "on": [
+              "timeout",
+              "unavailable"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "look",
+      "type": "parser",
+      "data": {
+        "text": "{%- set base = job.queue -%}{%- if error -%}{%- set e = error -%}{%- set d = e.details if e.details is mapping else {} -%}{%- set status = d.http_status if e.code == 'HTTP_ERROR' else none -%}{%- set body = (d.response_body | fromjson(none)) if d.response_body is string else none -%}{%- set detail = (body.detail or body.error or body.message) if body is mapping else none -%}{%- if status in [401, 403] -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_INVALID', 'message': 'The image provider returned an authentication error.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status in [400, 422] -%}{%- set f = {'code': 'IMAGEGEN_INVALID_PROMPT', 'message': detail if detail is string and detail else 'The image provider rejected the input.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status == 429 -%}{%- set f = {'code': 'IMAGEGEN_RATE_LIMITED', 'message': 'The image generation provider is rate limited. Please try again later.', 'type': 'ImageGenError', 'retryable': true} -%}{%- elif status -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'The image provider returned status ' ~ status ~ '.', 'type': 'ImageGenError', 'retryable': status >= 500} -%}{%- elif e.code == 'NODE_TIMEOUT' -%}{%- set f = {'code': 'IMAGEGEN_TIMEOUT', 'message': 'The image generation request timed out.', 'type': 'ImageGenError', 'retryable': true} -%}{%- else -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Network error communicating with the image provider.', 'type': 'ImageGenError', 'retryable': true} -%}{%- endif -%}{{ {'state': 'timeout' if e.code == 'NODE_TIMEOUT' else 'failed', 'failure': f} | tojson }}{%- elif response is not mapping -%}{{ {'state': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Invalid response from image provider.', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- elif response.status == 'COMPLETED' -%}{%- if response.error -%}{{ {'state': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'The image provider failed to process the queued request.', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- else -%}{%- set u = response.response_url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set q = none -%}{%- if parts and parts.hostname and '@' not in parts.netloc and parts.scheme == base.scheme and parts.hostname == base.hostname and (parts.port or (443 if parts.scheme == 'https' else 80)) == (base.port or (443 if base.scheme == 'https' else 80)) -%}{%- set q = u -%}{%- endif -%}{%- if response.response_url and not q -%}{{ {'state': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Invalid queue URL from image provider.', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- else -%}{{ {'state': 'completed', 'result_url': q or job.result_url} | tojson }}{%- endif -%}{%- endif -%}{%- elif response.status in ['IN_QUEUE', 'IN_PROGRESS'] -%}{{ {'state': 'timeout' if now().epoch_ms + job.interval_ms > job.deadline_ms else 'running'} | tojson }}{%- else -%}{{ {'state': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Unexpected image provider queue status.', 'type': 'ImageGenError', 'retryable': false}} | tojson }}{%- endif -%}"
+      }
+    },
+    {
+      "id": "polled_job",
+      "type": "parser",
+      "data": {
+        "text": "{%- set last = (statuses | last) | fromjson -%}{%- set out = dict(job) -%}{%- set _ = out.update(last) -%}{%- if last.state == 'timeout' -%}{%- set _ = out.update({'route': 'cancel' if job.cancel_url else 'timeout'}) -%}{%- else -%}{%- set _ = out.update({'route': last.state}) -%}{%- endif -%}{{ out | tojson }}",
+        "parse_json": [
+          "statuses"
+        ]
+      }
+    },
+    {
+      "id": "polled",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "completed",
+          "failed",
+          "cancel",
+          "timeout"
+        ]
+      }
+    },
+    {
+      "id": "result_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.result_url }}"
+      }
+    },
+    {
+      "id": "result",
+      "type": "fetch",
+      "data": {
+        "method": "GET",
+        "policy": {
+          "timeout": 30,
+          "on_error": "route",
+          "retry": {
+            "max_attempts": 3,
+            "backoff_s": 1,
+            "backoff_multiplier": 2,
+            "max_backoff_s": 4,
+            "statuses": [
+              429,
+              500,
+              502,
+              503,
+              504
+            ],
+            "on": [
+              "timeout",
+              "unavailable"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "cancel_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.cancel_url }}"
+      }
+    },
+    {
+      "id": "cancel",
+      "type": "fetch",
+      "data": {
+        "method": "PUT",
+        "policy": {
+          "timeout": 2,
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "after_result",
+      "type": "parser",
+      "data": {
+        "text": "{%- set job = direct if direct else completed -%}{%- set out = dict(job) -%}{%- set answer = direct.answer if direct else fetched -%}{%- set base = job.queue -%}{%- if fetch_error -%}{%- set e = fetch_error -%}{%- set d = e.details if e.details is mapping else {} -%}{%- set status = d.http_status if e.code == 'HTTP_ERROR' else none -%}{%- set body = (d.response_body | fromjson(none)) if d.response_body is string else none -%}{%- set detail = (body.detail or body.error or body.message) if body is mapping else none -%}{%- if status in [401, 403] -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_INVALID', 'message': 'The image provider returned an authentication error.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status in [400, 422] -%}{%- set f = {'code': 'IMAGEGEN_INVALID_PROMPT', 'message': detail if detail is string and detail else 'The image provider rejected the input.', 'type': 'ImageGenError', 'retryable': false} -%}{%- elif status == 429 -%}{%- set f = {'code': 'IMAGEGEN_RATE_LIMITED', 'message': 'The image generation provider is rate limited. Please try again later.', 'type': 'ImageGenError', 'retryable': true} -%}{%- elif status -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'The image provider returned status ' ~ status ~ '.', 'type': 'ImageGenError', 'retryable': status >= 500} -%}{%- elif e.code == 'NODE_TIMEOUT' -%}{%- set f = {'code': 'IMAGEGEN_TIMEOUT', 'message': 'The image generation request timed out.', 'type': 'ImageGenError', 'retryable': true} -%}{%- else -%}{%- set f = {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Network error communicating with the image provider.', 'type': 'ImageGenError', 'retryable': true} -%}{%- endif -%}{%- set _ = out.update({'route': 'failed', 'failure': f}) -%}{%- elif answer is not mapping -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Failed to parse the image ' ~ 'generation' ~ ' provider response.' if answer is string else 'Unexpected response format from image ' ~ 'generation' ~ ' provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- elif not answer.images or answer.images is not sequence or answer.images is string or answer.images is mapping -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'No images returned by the image ' ~ 'generation' ~ ' provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- elif answer.images[0] is not mapping -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Unexpected image format from provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- elif answer.images[0].url is not string or not answer.images[0].url -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'No image URL in provider response.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- else -%}{%- set first = answer.images[0] -%}{%- set u = first.url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set public = parts and parts.scheme in ['http', 'https'] and parts.hostname and '@' not in parts.netloc -%}{%- if not public -%}{%- set _ = out.update({'route': 'failed', 'failure': {'code': 'IMAGEGEN_PROVIDER_ERROR', 'message': 'Invalid image URL from provider.', 'type': 'ImageGenError', 'retryable': false}}) -%}{%- else -%}{%- set _ = out.update({'route': 'image', 'provider_url': first.url, 'width': (first.width | int) if first.width is not none else none, 'height': (first.height | int) if first.height is not none else none}) -%}{%- endif -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "received",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "image",
+          "failed"
+        ]
+      }
+    },
+    {
+      "id": "download_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.provider_url }}"
+      }
+    },
+    {
+      "id": "download",
+      "type": "fetch",
+      "data": {
+        "method": "GET",
+        "policy": {
+          "timeout": 15,
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "pack",
+      "type": "parser",
+      "data": {
+        "text": "{%- set out = dict(image) -%}{%- set image_url = image.provider_url -%}{%- set content_type = downloaded.content_type if downloaded is mapping else '' -%}{%- set x = namespace(ext=none) -%}{%- for key, value in [['image/png', 'png'], ['image/webp', 'webp'], ['image/jpeg', 'jpeg'], ['image/jpg', 'jpeg'], ['image/gif', 'gif']] -%}{%- if x.ext is none and key in (content_type or '').lower() -%}{%- set x.ext = value -%}{%- endif -%}{%- endfor -%}{%- set path_ext = (image_url.split('?')[0].rpartition('/')[2].rpartition('.')[2] | lower) if '.' in image_url.split('?')[0].rpartition('/')[2] else '' -%}{%- set ext = x.ext or (path_ext if path_ext in ['png', 'webp', 'jpg', 'jpeg', 'gif'] else 'png') -%}{%- set _ = out.update({'media_type': 'image/' ~ ext}) -%}{%- if downloaded is mapping and downloaded.base64 is string -%}{%- set _ = out.update({'route': 'upload', 'file': {'file': {'content_type': 'image/jpeg' if ext == 'jpg' else 'image/' ~ ext, 'base64': downloaded.base64, 'filename': 'img.' ~ ext}}}) -%}{%- else -%}{%- set _ = out.update({'route': 'fallback'}) -%}{%- endif -%}{{ out | tojson }}"
+      }
+    },
+    {
+      "id": "uploadable",
+      "type": "conditional",
+      "data": {
+        "condition": "{{ route }}",
+        "output_handles": [
+          "upload",
+          "fallback"
+        ]
+      }
+    },
+    {
+      "id": "upload_url",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.upload_url }}"
+      }
+    },
+    {
+      "id": "upload_form",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.upload_fields | tojson }}"
+      }
+    },
+    {
+      "id": "upload_file",
+      "type": "parser",
+      "data": {
+        "text": "{{ job.file | tojson }}"
+      }
+    },
+    {
+      "id": "upload",
+      "type": "fetch",
+      "data": {
+        "method": "POST",
+        "policy": {
+          "timeout": 90,
+          "on_error": "route"
+        }
+      }
+    },
+    {
+      "id": "render",
+      "type": "parser",
+      "data": {
+        "text": "{%- set d = sent if sent else fallback -%}{%- set url = d.provider_url -%}{%- if sent and published is mapping -%}{%- set u = published.url -%}{%- set parts = u | urlsplit if u is string and u else none -%}{%- set public = parts and parts.scheme in ['http', 'https'] and parts.hostname and '@' not in parts.netloc -%}{%- if public -%}{%- set url = published.url -%}{%- endif -%}{%- endif -%}{%- set result = {'url': url, 'prompt': d.prompt, 'width': d.width, 'height': d.height, 'media_type': d.media_type, 'duration_ms': now().epoch_ms - d.started_ms} -%}{{ result | tojson }}",
+        "port": "JSON"
+      }
+    },
+    {
+      "id": "fail",
+      "type": "parser",
+      "data": {
+        "text": "{%- if cancelled or cancel_failed or timed_out -%}{{ {'code': 'IMAGEGEN_TIMEOUT', 'message': 'The image ' ~ 'generation' ~ ' request timed out.', 'type': 'ImageGenError', 'retryable': true} | tojson }}{%- else -%}{{ (checked or submitted or polled or received).failure | tojson }}{%- endif -%}"
+      }
+    },
+    {
+      "id": "failed",
+      "type": "end",
+      "data": {
+        "error": true
+      }
+    },
+    {
+      "id": "out",
+      "type": "end",
+      "data": {
+        "output": "result"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "check-prompt",
+      "source": "prompt",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "prompt"
+    },
+    {
+      "id": "check-model",
+      "source": "model",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "model"
+    },
+    {
+      "id": "check-models",
+      "source": "models",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "models"
+    },
+    {
+      "id": "check-default",
+      "source": "default_model",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "default_model"
+    },
+    {
+      "id": "check-queue",
+      "source": "queue_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "queue_endpoint"
+    },
+    {
+      "id": "check-parameters",
+      "source": "parameters",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "parameters"
+    },
+    {
+      "id": "check-interval",
+      "source": "poll_interval",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "poll_interval"
+    },
+    {
+      "id": "check-timeout",
+      "source": "timeout",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "timeout"
+    },
+    {
+      "id": "check-upload",
+      "source": "upload_endpoint",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "upload_endpoint"
+    },
+    {
+      "id": "check-fields",
+      "source": "upload_fields",
+      "sourceHandle": "value",
+      "target": "check",
+      "targetHandle": "upload_fields"
+    },
+    {
+      "id": "checked",
+      "source": "check",
+      "sourceHandle": "text",
+      "target": "route",
+      "targetHandle": "input"
+    },
+    {
+      "id": "submit-url-job",
+      "source": "route",
+      "sourceHandle": "ok",
+      "target": "submit_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "submit-body-job",
+      "source": "route",
+      "sourceHandle": "ok",
+      "target": "submit_body",
+      "targetHandle": "job"
+    },
+    {
+      "id": "submit-url",
+      "source": "submit_url",
+      "sourceHandle": "text",
+      "target": "submit",
+      "targetHandle": "url"
+    },
+    {
+      "id": "submit-body",
+      "source": "submit_body",
+      "sourceHandle": "text",
+      "target": "submit",
+      "targetHandle": "json_data"
+    },
+    {
+      "id": "submit-headers",
+      "source": "headers",
+      "sourceHandle": "value",
+      "target": "submit",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "after-submit-job",
+      "source": "route",
+      "sourceHandle": "ok",
+      "target": "after_submit",
+      "targetHandle": "job"
+    },
+    {
+      "id": "after-submit-response",
+      "source": "submit",
+      "sourceHandle": "response",
+      "target": "after_submit",
+      "targetHandle": "response"
+    },
+    {
+      "id": "after-submit-error",
+      "source": "submit",
+      "sourceHandle": "error",
+      "target": "after_submit",
+      "targetHandle": "error"
+    },
+    {
+      "id": "submit-answered",
+      "source": "after_submit",
+      "sourceHandle": "text",
+      "target": "submitted",
+      "targetHandle": "input"
+    },
+    {
+      "id": "status-url-job",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "status_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "max-polls-job",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "max_polls",
+      "targetHandle": "job"
+    },
+    {
+      "id": "interval-job",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "interval",
+      "targetHandle": "job"
+    },
+    {
+      "id": "poll-start",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "poll",
+      "targetHandle": "start"
+    },
+    {
+      "id": "poll-bound",
+      "source": "max_polls",
+      "sourceHandle": "text",
+      "target": "poll",
+      "targetHandle": "max_iterations"
+    },
+    {
+      "id": "poll-delay",
+      "source": "interval",
+      "sourceHandle": "text",
+      "target": "poll",
+      "targetHandle": "delay"
+    },
+    {
+      "id": "poll-item",
+      "source": "poll",
+      "sourceHandle": "item",
+      "target": "status",
+      "targetHandle": "input"
+    },
+    {
+      "id": "status-url",
+      "source": "status_url",
+      "sourceHandle": "text",
+      "target": "status",
+      "targetHandle": "url"
+    },
+    {
+      "id": "status-headers",
+      "source": "headers",
+      "sourceHandle": "value",
+      "target": "status",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "look-job",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "look",
+      "targetHandle": "job"
+    },
+    {
+      "id": "look-response",
+      "source": "status",
+      "sourceHandle": "response",
+      "target": "look",
+      "targetHandle": "response"
+    },
+    {
+      "id": "look-error",
+      "source": "status",
+      "sourceHandle": "error",
+      "target": "look",
+      "targetHandle": "error"
+    },
+    {
+      "id": "looked",
+      "source": "look",
+      "sourceHandle": "text",
+      "target": "poll",
+      "targetHandle": "loop"
+    },
+    {
+      "id": "polled-statuses",
+      "source": "poll",
+      "sourceHandle": "end",
+      "target": "polled_job",
+      "targetHandle": "statuses"
+    },
+    {
+      "id": "polled-job",
+      "source": "submitted",
+      "sourceHandle": "queued",
+      "target": "polled_job",
+      "targetHandle": "job"
+    },
+    {
+      "id": "polled-decided",
+      "source": "polled_job",
+      "sourceHandle": "text",
+      "target": "polled",
+      "targetHandle": "input"
+    },
+    {
+      "id": "result-url-job",
+      "source": "polled",
+      "sourceHandle": "completed",
+      "target": "result_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "result-url",
+      "source": "result_url",
+      "sourceHandle": "text",
+      "target": "result",
+      "targetHandle": "url"
+    },
+    {
+      "id": "result-headers",
+      "source": "headers",
+      "sourceHandle": "value",
+      "target": "result",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "cancel-url-job",
+      "source": "polled",
+      "sourceHandle": "cancel",
+      "target": "cancel_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "cancel-url",
+      "source": "cancel_url",
+      "sourceHandle": "text",
+      "target": "cancel",
+      "targetHandle": "url"
+    },
+    {
+      "id": "cancel-headers",
+      "source": "headers",
+      "sourceHandle": "value",
+      "target": "cancel",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "after-result-completed",
+      "source": "polled",
+      "sourceHandle": "completed",
+      "target": "after_result",
+      "targetHandle": "completed"
+    },
+    {
+      "id": "after-result-direct",
+      "source": "submitted",
+      "sourceHandle": "done",
+      "target": "after_result",
+      "targetHandle": "direct"
+    },
+    {
+      "id": "after-result-fetched",
+      "source": "result",
+      "sourceHandle": "response",
+      "target": "after_result",
+      "targetHandle": "fetched"
+    },
+    {
+      "id": "after-result-error",
+      "source": "result",
+      "sourceHandle": "error",
+      "target": "after_result",
+      "targetHandle": "fetch_error"
+    },
+    {
+      "id": "result-answered",
+      "source": "after_result",
+      "sourceHandle": "text",
+      "target": "received",
+      "targetHandle": "input"
+    },
+    {
+      "id": "download-url-job",
+      "source": "received",
+      "sourceHandle": "image",
+      "target": "download_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "download-url",
+      "source": "download_url",
+      "sourceHandle": "text",
+      "target": "download",
+      "targetHandle": "url"
+    },
+    {
+      "id": "pack-image",
+      "source": "received",
+      "sourceHandle": "image",
+      "target": "pack",
+      "targetHandle": "image"
+    },
+    {
+      "id": "pack-downloaded",
+      "source": "download",
+      "sourceHandle": "response",
+      "target": "pack",
+      "targetHandle": "downloaded"
+    },
+    {
+      "id": "pack-failed",
+      "source": "download",
+      "sourceHandle": "error",
+      "target": "pack",
+      "targetHandle": "download_error"
+    },
+    {
+      "id": "packed",
+      "source": "pack",
+      "sourceHandle": "text",
+      "target": "uploadable",
+      "targetHandle": "input"
+    },
+    {
+      "id": "upload-file-job",
+      "source": "uploadable",
+      "sourceHandle": "upload",
+      "target": "upload_file",
+      "targetHandle": "job"
+    },
+    {
+      "id": "upload-file",
+      "source": "upload_file",
+      "sourceHandle": "text",
+      "target": "upload",
+      "targetHandle": "files"
+    },
+    {
+      "id": "upload-url-job",
+      "source": "uploadable",
+      "sourceHandle": "upload",
+      "target": "upload_url",
+      "targetHandle": "job"
+    },
+    {
+      "id": "upload-url",
+      "source": "upload_url",
+      "sourceHandle": "text",
+      "target": "upload",
+      "targetHandle": "url"
+    },
+    {
+      "id": "upload-form-job",
+      "source": "uploadable",
+      "sourceHandle": "upload",
+      "target": "upload_form",
+      "targetHandle": "job"
+    },
+    {
+      "id": "upload-form",
+      "source": "upload_form",
+      "sourceHandle": "text",
+      "target": "upload",
+      "targetHandle": "data"
+    },
+    {
+      "id": "upload-headers",
+      "source": "upload_headers",
+      "sourceHandle": "value",
+      "target": "upload",
+      "targetHandle": "headers"
+    },
+    {
+      "id": "render-sent",
+      "source": "uploadable",
+      "sourceHandle": "upload",
+      "target": "render",
+      "targetHandle": "sent"
+    },
+    {
+      "id": "render-published",
+      "source": "upload",
+      "sourceHandle": "response",
+      "target": "render",
+      "targetHandle": "published"
+    },
+    {
+      "id": "render-upload-failed",
+      "source": "upload",
+      "sourceHandle": "error",
+      "target": "render",
+      "targetHandle": "upload_error"
+    },
+    {
+      "id": "render-fallback",
+      "source": "uploadable",
+      "sourceHandle": "fallback",
+      "target": "render",
+      "targetHandle": "fallback"
+    },
+    {
+      "id": "rendered",
+      "source": "render",
+      "sourceHandle": "text",
+      "target": "out",
+      "targetHandle": "input"
+    },
+    {
+      "id": "fail-checked",
+      "source": "route",
+      "sourceHandle": "invalid",
+      "target": "fail",
+      "targetHandle": "checked"
+    },
+    {
+      "id": "fail-submitted",
+      "source": "submitted",
+      "sourceHandle": "failed",
+      "target": "fail",
+      "targetHandle": "submitted"
+    },
+    {
+      "id": "fail-polled",
+      "source": "polled",
+      "sourceHandle": "failed",
+      "target": "fail",
+      "targetHandle": "polled"
+    },
+    {
+      "id": "fail-received",
+      "source": "received",
+      "sourceHandle": "failed",
+      "target": "fail",
+      "targetHandle": "received"
+    },
+    {
+      "id": "fail-cancelled",
+      "source": "cancel",
+      "sourceHandle": "response",
+      "target": "fail",
+      "targetHandle": "cancelled"
+    },
+    {
+      "id": "fail-cancel-failed",
+      "source": "cancel",
+      "sourceHandle": "error",
+      "target": "fail",
+      "targetHandle": "cancel_failed"
+    },
+    {
+      "id": "fail-timed-out",
+      "source": "polled",
+      "sourceHandle": "timeout",
+      "target": "fail",
+      "targetHandle": "timed_out"
+    },
+    {
+      "id": "failure",
+      "source": "fail",
+      "sourceHandle": "text",
+      "target": "failed",
+      "targetHandle": "input"
+    }
+  ]
+}

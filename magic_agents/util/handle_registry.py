@@ -13,11 +13,12 @@ The registry defines:
 Individual node instances may override handles via data.handles in JSON, which
 is validated separately after node instantiation.
 """
-from typing import Dict, List, Set, Optional, Literal
+from typing import Dict, FrozenSet, List, Literal, Mapping, Sequence, Set
 from dataclasses import dataclass
 
 from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
-from magic_agents.util.const import HANDLE_VOID
+from magic_agents.registry import registry
+from magic_agents.registry.views import DerivedMapping, DerivedSequence
 
 
 @dataclass
@@ -38,263 +39,57 @@ class CardinalityInfo:
     multi_compatible: bool = False  # True = explicit multi-compatibility declaration
 
 
+def _output_handles() -> Dict[str, FrozenSet[str]]:
+    return {
+        definition.type: frozenset(port.handle for port in definition.all_outputs())
+        for definition in registry.definitions()
+    }
+
+
+def _input_handles() -> Dict[str, FrozenSet[str]]:
+    return {
+        definition.type: frozenset(port.handle for port in definition.all_inputs())
+        for definition in registry.definitions()
+    }
+
+
+def _cardinality(port) -> CardinalityInfo:
+    if port.cardinality == 'many':
+        return CardinalityInfo(cardinality="many", exclusive=False,
+                               merge_policy=port.merge_policy or "first-wins", multi_compatible=True)
+    return CardinalityInfo(cardinality="one", exclusive=True)
+
+
+def _port_cardinality() -> Dict[str, Dict[str, CardinalityInfo]]:
+    return {
+        definition.type: {
+            port.handle: _cardinality(port)
+            for port in definition.all_inputs() if port.cardinality is not None
+        }
+        for definition in registry.definitions()
+    }
+
+
+# The three tables below are computed from the node registry
+# (magic_agents.registry): each node type's declared ports, in every mode.
+# They are read-only and recompute when a node type is registered.
+
 # Canonical output handles per node type (defaults, not including overrides)
 # These are the handles nodes emit by default. Custom handles via data.handles
 # are validated against the actual node instance after creation.
-CANONICAL_OUTPUT_HANDLES: Dict[str, Set[str]] = {
-    ModelAgentFlowTypesModel.SKILLS: {'handle-skills'},
-    # Source/output handles per node type
-    ModelAgentFlowTypesModel.USER_INPUT: {
-        'handle_user_message',
-        'handle_user_files',
-        'handle_user_images',
-        'handle_client_extras',
-    },
-    ModelAgentFlowTypesModel.TEXT: {
-        'handle_text_output',
-    },
-    ModelAgentFlowTypesModel.CONSTANT: {
-        'handle_constant_output',
-    },
-    ModelAgentFlowTypesModel.PARSER: {
-        'handle_parser_output',
-    },
-    ModelAgentFlowTypesModel.FETCH: {
-        'handle_fetch_output',
-        'handle-tool-definition',  # In tool_mode
-    },
-    ModelAgentFlowTypesModel.CLIENT: {
-        'handle-client-provider',
-    },
-    ModelAgentFlowTypesModel.LLM: {
-        'handle_streaming_content',
-        'handle_generated_content',
-        'handle-tool-calls',
-    },
-    ModelAgentFlowTypesModel.CHAT: {
-        'handle_chat_output',
-    },
-    ModelAgentFlowTypesModel.SEND_MESSAGE: {
-        'handle_message_output',
-        'content',  # Internal streaming handle
-    },
-    ModelAgentFlowTypesModel.LOOP: {
-        'handle_item',
-        'handle_end',
-    },
-    ModelAgentFlowTypesModel.CONDITIONAL: set(),  # Dynamic - validated via output_handles declaration
-    ModelAgentFlowTypesModel.INNER: {
-        'handle_content_stream',
-        'handle_execution_content',
-        'handle_execution_extras',
-    },
-    ModelAgentFlowTypesModel.END: {
-        'handle_end_output',
-    },
-    ModelAgentFlowTypesModel.VOID: set(),  # Terminal node - no outputs
-    ModelAgentFlowTypesModel.PYTHON_EXEC: {
-        'handle-tool-definition',
-        'handle-python_exec-result',
-    },
-    ModelAgentFlowTypesModel.MCP: {
-        'handle-tool-definition',
-    },
-    ModelAgentFlowTypesModel.TOOL: {
-        'handle-tool-definition',
-    },
-    # Phase 6: NodeHook output handles
-    ModelAgentFlowTypesModel.HOOK: {
-        'handle-user-output',
-        'handle-debug-output',
-        'handle-feedback-output',
-    },
-    # Phase 2: NodeCodex output handles
-    ModelAgentFlowTypesModel.CODEX: {
-        'handle_user_message',
-    },
-    # Phase 2: NodeMemory output handles
-    ModelAgentFlowTypesModel.MEMORY: {
-        'handle_memory_output',
-    },
-}
+CANONICAL_OUTPUT_HANDLES: Mapping[str, FrozenSet[str]] = DerivedMapping(_output_handles)
 
-# NEW: Canonical input handles per node type (Phase 1)
-# These are the handles nodes consume as inputs.
-CANONICAL_INPUT_HANDLES: Dict[str, Set[str]] = {
-    ModelAgentFlowTypesModel.SKILLS: set(),
-    # Input handles per node type
-    ModelAgentFlowTypesModel.USER_INPUT: set(),  # Source node - no inputs
-    ModelAgentFlowTypesModel.TEXT: {
-        'handle_flow_input',
-    },
-    ModelAgentFlowTypesModel.CONSTANT: set(),  # No inputs
-    ModelAgentFlowTypesModel.PARSER: {
-        'handle_parser_input',  # Primary input (templates may have multiple)
-    },
-    ModelAgentFlowTypesModel.FETCH: {
-        'handle-url',
-        'handle-fetch-data',
-        'handle-fetch-json_data',
-        'handle-fetch-method',
-        'handle-fetch-headers',
-        'handle_fetch_input',  # documented template-context alias for existing browsing examples
-    },
-    ModelAgentFlowTypesModel.CLIENT: {
-        'handle-client-model',
-        'handle-client-engine',
-    },
-    ModelAgentFlowTypesModel.LLM: {
-        'handle-skills',
-        'handle_user_message',        # Primary user message input
-        'handle-client-provider',     # Client provider input (actual handle)
-        'handle-tool-definition',     # Tool definition inputs (variadic)
-        'handle-chat',                # Chat history input
-        'handle-system-context',      # System context input
-        'handle-llm-reasoning_effort', # Runtime reasoning effort override
-    },
-    ModelAgentFlowTypesModel.CHAT: set(),  # Source node variant
-    ModelAgentFlowTypesModel.SEND_MESSAGE: {
-        'handle_send_extra',  # Extra context input
-    },
-    ModelAgentFlowTypesModel.LOOP: {
-        'handle_list',  # Primary input for iteration
-        'handle_loop',  # Per-iteration result aggregation input
-    },
-    ModelAgentFlowTypesModel.CONDITIONAL: {
-        'handle_input',  # Primary context input for evaluation
-        'handle-client-provider',  # LLM judgment client; never part of state
-    },
-    ModelAgentFlowTypesModel.INNER: {
-        'handle_user_message',  # Primary input for inner graph
-        'handle_client_extras',  # Optional parent/client extras input
-    },
-    ModelAgentFlowTypesModel.END: {
-        'handle_flow_input',  # Standard input for END nodes
-    },
-    ModelAgentFlowTypesModel.VOID: set(),  # Terminal sink - no inputs validated
-    ModelAgentFlowTypesModel.PYTHON_EXEC: {
-        'handle-python_exec-safety_mode',
-        'handle-python_exec-timeout',
-        'handle-python_exec-max_output_chars',
-    },
-    ModelAgentFlowTypesModel.MCP: set(),  # No input handles
-    ModelAgentFlowTypesModel.TOOL: set(),  # Schema-only tool source, no inputs
-    # Phase 6: NodeHook input handles
-    ModelAgentFlowTypesModel.HOOK: {
-        'handle-hook-context',
-    },
-    # Phase 2: NodeCodex input handles
-    ModelAgentFlowTypesModel.CODEX: {
-        'handle_codex_input',
-    },
-    # Phase 2: NodeMemory input handles
-    ModelAgentFlowTypesModel.MEMORY: {
-        'handle_memory_input',
-        'handle-client-provider',
-    },
-}
+# Canonical input handles per node type: the handles nodes consume as inputs.
+# Port families (llm tool slots, parser variables, conditional context inputs,
+# python_exec handler keys) are not listed; see DYNAMIC_HANDLE_PATTERNS.
+CANONICAL_INPUT_HANDLES: Mapping[str, FrozenSet[str]] = DerivedMapping(_input_handles)
 
-# NEW: Port cardinality metadata (Phase 2)
-# Defines fan-in semantics for input ports per node type.
-# Ports without explicit declaration default to CardinalityInfo(cardinality="ambiguous")
-PORT_CARDINALITY: Dict[str, Dict[str, CardinalityInfo]] = {
-    # LLM node: tool definition handles accept multiple tools (multi-compatible)
-    ModelAgentFlowTypesModel.LLM: {
-        'handle-skills': CardinalityInfo(cardinality="many", exclusive=False, multi_compatible=True, merge_policy="collect"),
-        'handle_user_message': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-client-provider': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-tool-definition': CardinalityInfo(
-            cardinality="many", 
-            exclusive=False, 
-            multi_compatible=True,
-            merge_policy="collect"
-        ),
-        'handle-chat': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-system-context': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-llm-reasoning_effort': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Text node: single input
-    ModelAgentFlowTypesModel.TEXT: {
-        'handle_flow_input': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Parser node: can accept multiple template inputs
-    ModelAgentFlowTypesModel.PARSER: {
-        'handle_parser_input': CardinalityInfo(cardinality="many", exclusive=False, multi_compatible=True),
-    },
-    # END node: multiple alternate terminal paths may converge here
-    ModelAgentFlowTypesModel.END: {
-        'handle_flow_input': CardinalityInfo(
-            cardinality="many",
-            exclusive=False,
-            multi_compatible=True,
-            merge_policy="collect",
-        ),
-    },
-    # Conditional: primary context input; additional custom merge handles are runtime-supported.
-    ModelAgentFlowTypesModel.CONDITIONAL: {
-        'handle_input': CardinalityInfo(cardinality="many", exclusive=False, multi_compatible=True, merge_policy="merge"),
-        'handle-client-provider': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Loop: list input plus many-compatible feedback aggregation input
-    ModelAgentFlowTypesModel.LOOP: {
-        'handle_list': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle_loop': CardinalityInfo(cardinality="many", exclusive=False, multi_compatible=True, merge_policy="collect"),
-    },
-    # Inner: user message plus optional extras
-    ModelAgentFlowTypesModel.INNER: {
-        'handle_user_message': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle_client_extras': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Send message: single extra input
-    ModelAgentFlowTypesModel.SEND_MESSAGE: {
-        'handle_send_extra': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Fetch: runtime-supported request component inputs
-    ModelAgentFlowTypesModel.FETCH: {
-        'handle-url': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-fetch-data': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-fetch-json_data': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-fetch-method': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-fetch-headers': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle_fetch_input': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # VOID: sink node, no cardinality restrictions; every END node and every
-    # edge without a targetHandle converges on its single port.
-    ModelAgentFlowTypesModel.VOID: {
-        HANDLE_VOID: CardinalityInfo(cardinality="many", exclusive=False, multi_compatible=True),
-    },
-    # Source nodes (user_input, constant, chat): no inputs
-    ModelAgentFlowTypesModel.USER_INPUT: {},
-    ModelAgentFlowTypesModel.CLIENT: {
-        'handle-client-model': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-client-engine': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    ModelAgentFlowTypesModel.CONSTANT: {},
-    ModelAgentFlowTypesModel.CHAT: {},
-    ModelAgentFlowTypesModel.PYTHON_EXEC: {
-        'handle-python_exec-safety_mode': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-python_exec-timeout': CardinalityInfo(cardinality="one", exclusive=True),
-        'handle-python_exec-max_output_chars': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    ModelAgentFlowTypesModel.MCP: {},
-    ModelAgentFlowTypesModel.TOOL: {},
-    # Phase 6: NodeHook cardinality
-    ModelAgentFlowTypesModel.HOOK: {
-        'handle-hook-context': CardinalityInfo(
-            cardinality="one", exclusive=True
-        ),
-    },
-    # Phase 2: NodeCodex cardinality
-    ModelAgentFlowTypesModel.CODEX: {
-        'handle_codex_input': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-    # Phase 2: NodeMemory cardinality
-    # NOTE: handle-client-provider does NOT get a PORT_CARDINALITY entry.
-    # Per spec: the default (ambiguous) allows the edge without additional enforcement.
-    ModelAgentFlowTypesModel.MEMORY: {
-        'handle_memory_input': CardinalityInfo(cardinality="one", exclusive=True),
-    },
-}
+# Port cardinality metadata: fan-in semantics of the input ports that declare
+# a cardinality ('one' is exclusive; 'many' is multi-compatible and carries
+# its merge policy). Ports without a declaration default to
+# CardinalityInfo(cardinality="ambiguous") in get_port_cardinality().
+PORT_CARDINALITY: Mapping[str, Mapping[str, CardinalityInfo]] = DerivedMapping(_port_cardinality)
+
 
 
 def get_port_cardinality(node_type: str, handle: str, node_instance=None) -> CardinalityInfo:
@@ -311,6 +106,9 @@ def get_port_cardinality(node_type: str, handle: str, node_instance=None) -> Car
         CardinalityInfo for the port, or default ambiguous if not declared
     """
     node_cardinality = PORT_CARDINALITY.get(node_type, {})
+    # An input the node collects from every edge (an inner node's TOOL inputs).
+    if handle in (getattr(node_instance, 'collected_inputs', None) or ()):
+        return CardinalityInfo(cardinality="many", exclusive=False, merge_policy="collect", multi_compatible=True)
     if node_type == ModelAgentFlowTypesModel.LLM and node_instance is not None:
         if handle == getattr(node_instance, 'INPUT_HANDLER_SKILLS', None):
             return node_cardinality['handle-skills']
@@ -351,13 +149,20 @@ LEGACY_REJECTED_HANDLES: Set[str] = {
     'handle_generated_end',
 }
 
-# Handle patterns that are dynamically generated and should pass validation
-# These patterns are prefixes that can have arbitrary suffixes
-DYNAMIC_HANDLE_PATTERNS: List[str] = [
-    'handle-tool-definition-',  # Tool handles auto-generated: handle-tool-definition-0, -1, etc.
-    'handle_parser_input_',     # Parser input handles: handle_parser_input_0, handle_parser_input_1, etc.
-    'handle-tool-',             # General tool input prefix for LLM nodes
-]
+def _dynamic_handle_patterns() -> List[str]:
+    patterns = set()
+    for definition in registry.definitions():
+        for family in (*definition.all_input_families(), *definition.all_output_families()):
+            patterns.update(p for p in (family.prefix, family.generated_prefix) if p)
+    # Longest first, so the most specific prefix is tried first.
+    return sorted(patterns, key=lambda pattern: (-len(pattern), pattern))
+
+
+# Handle patterns that are dynamically generated and should pass validation.
+# These are the prefixes of the registry's port families: the llm tool slots
+# ('handle-tool-', and 'handle-tool-definition-' that build() assigns) and the
+# parser template variables ('handle_parser_input_'). Longest first.
+DYNAMIC_HANDLE_PATTERNS: Sequence[str] = DerivedSequence(_dynamic_handle_patterns)
 
 
 def is_dynamic_handle(handle: str) -> bool:
@@ -533,6 +338,14 @@ def is_valid_target_handle(
     # Check canonical handles
     if target_handle in canonical_handles:
         return True, "Canonical input handle"
+
+    # A port family whose names the graph chooses (parser variables,
+    # python_exec handler keys...) takes the name as written.
+    from magic_agents.registry import get_definition
+    definition = get_definition(target_node_type)
+    if definition is not None and any(family.derived_from is None and family.matches(target_handle, None)
+                                      for family in definition.all_input_families()):
+        return True, "Port family member"
     
     # Rule 5: Legacy synthesis - unknown handles pass with warning in shadow/warn mode
     # In strict mode, this would be False (deferred to follow-up)

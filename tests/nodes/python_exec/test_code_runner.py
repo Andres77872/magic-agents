@@ -214,12 +214,12 @@ class TestCodeRunnerExecute:
         assert handler == {"items": [1]}
 
     @pytest.mark.asyncio
-    async def test_max_output_chars_truncates_string_results(self):
-        runner = CodeRunner(max_output_chars=5)
+    async def test_long_string_results_are_returned_whole(self):
+        runner = CodeRunner()
 
-        result = await runner.execute("def run(handler): return 'abcdefgh'", {})
+        result = await runner.execute("def run(handler): return 'abcdefgh' * 2000", {})
 
-        assert result == {"result": "abcde\n... [truncated 3 chars]"}
+        assert result == {"result": "abcdefgh" * 2000}
 
     @pytest.mark.asyncio
     async def test_restricted_mode_blocks_import_while_in_process_allows_it(self):

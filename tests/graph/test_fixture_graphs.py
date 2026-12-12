@@ -1,7 +1,9 @@
 """Contract checks for every tracked graph fixture in ``tests/fixtures/graphs``.
 
 These graphs are linked from the docs as complete authored examples, so they
-must stay credential-free and build without error diagnostics.
+must stay credential-free and build without error diagnostics. They are graph
+JSON version 2; ``tests/fixtures/graphs/v1`` keeps their version 1 originals
+as the fixtures of the build() bridge.
 """
 
 import json
@@ -11,7 +13,9 @@ import pytest
 
 from magic_agents.agt_flow import build
 from magic_agents.execution.event_dispatcher import GraphEventDispatcher
-from tests.support import FIXTURE_GRAPHS, load_fixture_graph
+from magic_agents.spec import migrate_v1_to_v2
+from magic_agents.spec import validate_spec
+from tests.support import FIXTURE_GRAPHS, V1_FIXTURE_GRAPHS, load_fixture_graph, load_v1_fixture_graph
 
 FIXTURES = sorted(path.name for path in FIXTURE_GRAPHS.glob("*.json"))
 
@@ -34,11 +38,20 @@ def _content(graph):
 
 def test_fixture_set_is_the_documented_one():
     assert FIXTURES == ["browsing.json", "browsing_provider_fallback.json", "deep_research.json", "image.json"]
+    assert sorted(path.name for path in V1_FIXTURE_GRAPHS.glob("*.json")) == FIXTURES
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_fixture_contains_no_embedded_credentials(name):
-    text = (FIXTURE_GRAPHS / name).read_text(encoding="utf-8")
+def test_fixture_is_a_strictly_valid_version_2_graph(name):
+    graph = load_fixture_graph(name)
+    assert graph["schema_version"] == 2
+    assert validate_spec(graph) == []
+
+
+@pytest.mark.parametrize("directory", [FIXTURE_GRAPHS, V1_FIXTURE_GRAPHS], ids=["v2", "v1"])
+@pytest.mark.parametrize("name", FIXTURES)
+def test_fixture_contains_no_embedded_credentials(name, directory):
+    text = (directory / name).read_text(encoding="utf-8")
     graph = json.loads(text)
 
     assert [pattern.pattern for pattern in CREDENTIAL_PATTERNS if pattern.search(text)] == []
@@ -72,14 +85,20 @@ def test_fixture_builds_with_clean_contract_and_preserved_edge_identity(name):
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_off_mode_skips_contract_diagnostics(name):
-    graph_def = load_fixture_graph(name)
-    graph_def["contract_config"] = {"mode": "off"}
+def test_version_1_fixture_carries_one_deprecation_notice_and_its_migration_none(name):
+    # The bridge fixtures are graph JSON version 1; build() migrates them and says so once.
+    graph_def = load_v1_fixture_graph(name)
+    graph_def["contract_config"] = {"mode": "off"}  # version 1 only; the migration drops it
 
-    graph = build(graph_def, message="hello", load_chat=None)
+    v1 = build(graph_def, message="hello", load_chat=None)
+    v2 = build(migrate_v1_to_v2(graph_def), message="hello", load_chat=None)
 
-    assert graph.contract_report.mode == "off"
-    assert graph.contract_report.diagnostics == []
+    def notices(graph):
+        return [d for d in graph.contract_report.diagnostics if d["code"] == "GRAPH_FORMAT_V1_DEPRECATED"]
+
+    assert [d["severity"] for d in notices(v1)] == ["info"]
+    assert notices(v2) == []
+    assert v1.contract_report.mode == v2.contract_report.mode == "warn"
 
 
 def test_deep_research_exposes_its_fetch_nodes_as_llm_tools():

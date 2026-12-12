@@ -8,6 +8,8 @@ from magic_agents.models.factory.Nodes.PythonExecNodeModel import PythonExecNode
 from magic_agents.models.factory.Nodes.ToolNodeModel import ToolNodeModel
 from magic_agents.models.factory.Nodes.SendMessageNodeModel import SendMessageNodeModel
 from magic_agents.models.factory.Nodes.TextNodeModel import TextNodeModel
+from magic_agents.models.factory.Nodes.UniqueIdNodeModel import UniqueIdNodeModel
+from magic_agents.models.factory.Nodes.StoreNodeModel import StoreNodeModel
 from magic_agents.models.factory.Nodes.UserInputNodeModel import UserInputNodeModel
 from magic_agents.models.factory.Nodes.LoopNodeModel import LoopNodeModel
 from magic_agents.models.factory.Nodes.InnerNodeModel import InnerNodeModel

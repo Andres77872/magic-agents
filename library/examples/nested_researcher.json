@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "title": "Nested custom nodes",
+    "description": "A custom node defined inline (data.flow) and used as a tool: 'research' runs agent_loop (by ref, as a node) whose tools are web_search and web_read (by ref, as tools). Three levels: the assistant calls research, research's agent calls the web tools. Model roles: assistant, agent."
+  },
+  "nodes": [
+    {"id": "in", "type": "user_input"},
+    {"id": "endpoint", "type": "user_input", "data": {
+      "input": "search_endpoint", "port": "TEXT",
+      "description": "The search endpoint URL (it takes the query as its q parameter)."}},
+    {"id": "research", "type": "inner", "data": {"tool_mode": true, "flow": {
+      "schema_version": 2,
+      "metadata": {
+        "id": "research",
+        "title": "Research",
+        "description": "Research a question on the web and return findings with their sources."
+      },
+      "nodes": [
+        {"id": "question", "type": "user_input", "data": {
+          "input": "question", "port": "TEXT", "description": "The question to research."}},
+        {"id": "endpoint", "type": "user_input", "data": {
+          "input": "endpoint", "port": "TEXT", "description": "The search endpoint URL."}},
+        {"id": "search", "type": "inner", "data": {"ref": "web_search", "tool_mode": true}},
+        {"id": "read", "type": "inner", "data": {"ref": "web_read", "tool_mode": true}},
+        {"id": "brief", "type": "text", "data": {
+          "text": "You are a researcher. Search, read the best pages and report the findings as short notes, each with its source URL."}},
+        {"id": "agent", "type": "inner", "data": {"ref": "agent_loop"}},
+        {"id": "findings", "type": "end", "data": {"output": "findings"}}
+      ],
+      "edges": [
+        {"id": "fix-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "search", "targetHandle": "endpoint"},
+        {"id": "tool-search", "source": "search", "sourceHandle": "tool", "target": "agent", "targetHandle": "tools"},
+        {"id": "tool-read", "source": "read", "sourceHandle": "tool", "target": "agent", "targetHandle": "tools"},
+        {"id": "instruct", "source": "brief", "sourceHandle": "text", "target": "agent", "targetHandle": "system"},
+        {"id": "ask", "source": "question", "sourceHandle": "value", "target": "agent", "targetHandle": "message"},
+        {"id": "report", "source": "agent", "sourceHandle": "reply", "target": "findings", "targetHandle": "input"}
+      ]
+    }}},
+    {"id": "model", "type": "client", "data": {"ref": "assistant"}},
+    {"id": "assistant", "type": "llm", "data": {}},
+    {"id": "reply", "type": "end", "data": {"output": "reply"}}
+  ],
+  "edges": [
+    {"id": "fix-endpoint", "source": "endpoint", "sourceHandle": "value", "target": "research", "targetHandle": "endpoint"},
+    {"id": "tool-research", "source": "research", "sourceHandle": "tool", "target": "assistant", "targetHandle": "tools"},
+    {"id": "use-model", "source": "model", "sourceHandle": "client", "target": "assistant", "targetHandle": "client"},
+    {"id": "ask", "source": "in", "sourceHandle": "message", "target": "assistant", "targetHandle": "message"},
+    {"id": "converse", "source": "in", "sourceHandle": "history", "target": "assistant", "targetHandle": "chat"},
+    {"id": "answer", "source": "assistant", "sourceHandle": "content", "target": "reply", "targetHandle": "input"}
+  ]
+}

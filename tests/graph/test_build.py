@@ -277,8 +277,8 @@ class TestBuildMessageInjection:
         assert ui_node._text == "test message"
 
     @pytest.mark.asyncio
-    async def test_build_injects_history_into_chat_and_no_chat_llm(self):
-        """``history_messages`` becomes the Chat base and the no-Chat LLM history."""
+    async def test_build_gives_history_to_chat_nodes_only(self):
+        """``history_messages`` becomes the Chat base; an llm without a chat gets none (MA-04)."""
         history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
         agt = {
             "type": "graph",
@@ -302,7 +302,7 @@ class TestBuildMessageInjection:
 
         chat = next(e["content"]["content"] for e in events if e["type"] == chat_node.OUTPUT_HANDLE)
         assert [m["content"] for m in chat.messages] == ["earlier", "reply", "now"]
-        assert result.nodes["llm"]._history_messages == history
+        assert result.nodes["llm"]._history_messages == []
         assert history == [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
 
     def test_build_injects_images_into_user_input(self):

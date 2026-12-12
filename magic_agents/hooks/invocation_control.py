@@ -52,12 +52,180 @@ class OperationFailure(Exception):
         self.outcome = failure(code, message, retryable=retryable, details=details)
 
 
+class GraphFailure(OperationFailure):
+    """The failure a graph declares with an error end (``end`` with ``error: true``).
+
+    Its typed outcome carries the graph's own ``code``, ``message``, ``type``,
+    ``retryable`` and ``details``. An ``inner`` node running the graph fails
+    with the same one, and so does a tool (``declared_tool_failure``).
+    """
+
+    def __init__(self, code, message, *, error_type="GraphError", retryable=False, details=None):
+        super().__init__(code, message, retryable=retryable, details=details)
+        self.outcome["error"] = {"code": code, "message": message, "type": error_type,
+                                 "retryable": retryable, "details": self.outcome["error"]["details"]}
+        self.error_type = error_type
+
+    @property
+    def declared(self) -> dict:
+        """The failure as the graph declared it: what an enclosing graph fails with."""
+        return copy.deepcopy(self.outcome["error"])
+
+
+# Node record entries of one attempt's provider work (an llm's checkpoint and
+# calls): a new attempt starts without them.
+PER_ATTEMPT_RECORD = ("llm_checkpoint", "llm_response", "provider_attempts", "confirmed_attempts")
+
+
+class _DurableAttempts:
+    """The attempts of one durably recorded node invocation with a retry policy.
+
+    Before each attempt the record gets ``attempt_start`` (its number), after
+    each failed one ``attempt_failed`` (its typed outcome and when the next
+    attempt may start). A continuation restarts the attempt that was running
+    under the same number, or waits out the rest of the backoff it was in, and
+    then goes on; attempts are never counted twice.
+    """
+
+    def __init__(self, scope, invocation):
+        self.scope, self.invocation = scope, invocation
+        self.saved_attempt = None
+        self.retry_at_ms = None
+
+    @classmethod
+    def of(cls, node_id, policy):
+        if policy is None or policy.retry is None:
+            return None
+        from magic_agents.execution.recorder import current_node, current_scope
+        scope, invocation = current_scope(), current_node()
+        if scope is None or invocation is None or invocation.node_id != node_id:
+            return None
+        return cls(scope, invocation)
+
+    def restored(self):
+        """``(attempts already failed, their outcomes)`` from the record being continued."""
+        kept = (self.invocation.saved or {}).get("retry") or {}
+        failed = [snapshot(outcome) for outcome in kept.get("failed") or ()]
+        self.saved_attempt = kept.get("attempt")
+        if kept.get("state") == "waiting":
+            self.retry_at_ms = kept.get("retry_at_ms")
+        return len(failed), failed
+
+    async def wait_backoff(self):
+        if self.retry_at_ms is not None:
+            remaining = self.retry_at_ms / 1000 - time.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+    async def start(self, attempt):
+        if attempt != self.saved_attempt and self.invocation.saved:
+            # Not the attempt the record was in: none of its provider work is this one's.
+            self.invocation.saved = {key: value for key, value in self.invocation.saved.items()
+                                     if key not in PER_ATTEMPT_RECORD}
+        self.invocation.attempt = attempt
+        await self.scope.record("attempt_start", {"attempt": attempt, "execution_id": self.invocation.execution_id,
+                                                  "parent_execution_id": self.scope.execution_id},
+                                node_id=self.invocation.node_id)
+
+    async def failed(self, attempt, outcome, wait):
+        retry_at_ms = int((time.time() + wait) * 1000)
+        await self.scope.record("attempt_failed", {"attempt": attempt, "code": outcome["error"]["code"],
+                                                   "retry_at_ms": retry_at_ms,
+                                                   "execution_id": self.invocation.execution_id,
+                                                   "parent_execution_id": self.scope.execution_id},
+                                node_id=self.invocation.node_id, private_state=snapshot(outcome))
+
+
+def failure_from_outcome(error: dict) -> OperationFailure:
+    """The exception of a typed error outcome: a ``GraphFailure`` when a graph declared it (it has a type)."""
+    if isinstance(error.get("type"), str):
+        return GraphFailure(error["code"], error["message"], error_type=error["type"],
+                            retryable=error["retryable"], details=error["details"])
+    return OperationFailure(error["code"], error["message"], retryable=error["retryable"], details=error["details"])
+
+
+_TOOL_FAILURE_CLASSES: dict = {}
+
+
+def declared_tool_failure(declared: dict) -> GraphFailure:
+    """A ``GraphFailure`` whose class is named after the declared ``type``.
+
+    A tool's exception reaches the model as ``{"error": str(exc), "type": <class
+    name>}`` (magic-llm's ToolExecutor), so the class name is the declared type.
+    """
+    name = declared["type"]
+    cls = _TOOL_FAILURE_CLASSES.get(name)
+    if cls is None:
+        cls = _TOOL_FAILURE_CLASSES[name] = type(name, (GraphFailure,), {"__module__": __name__})
+    return cls(declared["code"], declared["message"], error_type=name, retryable=declared["retryable"],
+               details=declared["details"])
+
+
+class PolicySkipped(OperationFailure):
+    """A failure the node's policy skips (``on_error: "skip"``): the node is skipped and the run goes on.
+
+    It carries the failure's own typed outcome; the executor marks the node
+    bypassed instead of failed.
+    """
+
+    def __init__(self, outcome):
+        error = outcome["error"]
+        super().__init__(error["code"], error["message"], retryable=error["retryable"], details=error["details"])
+
+
+def policy_timeout(node_id, seconds):
+    """The typed failure of an attempt that ran past its policy ``timeout``."""
+    return OperationFailure("NODE_TIMEOUT", f"Node '{node_id}' did not finish within its policy timeout of {seconds:g} s",
+                            retryable=True, details={"timeout_s": seconds})
+
+
+#: ModelChat's refusal when system messages and the current turn exceed max_input_tokens.
+CONTEXT_LIMIT_CODE = "COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT"
+
+
+def provider_failure(error):
+    """magic-llm's ``ProviderFailure`` of a provider failure, or None.
+
+    A ``ChatException`` or ``HttpError`` carries it as ``.failure``; only a
+    safe provider classification (a ``MESSAGES`` code such as
+    ``PROVIDER_RATE_LIMITED``) counts. Its ``retry_class`` says whether the
+    same request may succeed later.
+    """
+    from magic_llm.exception.ChatException import ChatException
+    from magic_llm.util.http import HttpError
+    from magic_llm.util.provider_errors import MESSAGES
+    if not isinstance(error, (ChatException, HttpError)):
+        return None
+    try:
+        failure = error.failure
+    except Exception:  # an exception subclass with a broken chain: untyped
+        return None
+    return failure if getattr(failure, 'code', None) in MESSAGES else None
+
+
+def provider_outcome(error):
+    """The typed outcome of a provider failure (``provider_failure``), or None."""
+    failure_ = provider_failure(error)
+    if failure_ is None:
+        return None
+    details = {"exception_type": type(error).__name__, "retry_class": failure_.retry_class}
+    for key in ("status_code", "error_type", "retry_after"):
+        value = getattr(failure_, key, None)
+        if value is not None:
+            details[key] = value
+    return failure(failure_.code, str(error) or type(error).__name__,
+                   retryable=failure_.retry_class is not None, details=details)
+
+
 def error_code(error):
     """The typed outcome code of a node failure, or None for an untyped exception."""
     outcome = getattr(error, "outcome", None)
     if isinstance(outcome, dict) and isinstance(outcome.get("error"), dict):
         code = outcome["error"].get("code")
         return code if isinstance(code, str) else None
+    typed = provider_failure(error)
+    if typed is not None:
+        return typed.code
     # Keep safe provider classifications when a failed LLM crosses an Inner
     # Flow boundary. Its exception cause and provider body are not portable.
     from magic_llm.engine.attempt_control import ProviderAttemptControlError
@@ -66,10 +234,19 @@ def error_code(error):
     if isinstance(error, ProviderAttemptControlError):
         return provider_error_detail(error)['code']
     # A request refused by the caller's own limits names which limit it passed
-    # (EXECUTION_INPUT_LIMIT_EXCEEDED). Keep that across an Inner Flow boundary
-    # too; any other validation code stays unclassified.
-    if isinstance(error, RequestValidationError) and getattr(error, 'code', None) in MESSAGES:
+    # (EXECUTION_INPUT_LIMIT_EXCEEDED), and so does a conversation whose system
+    # messages and current turn exceed the chat's token budget (ModelChat,
+    # COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT). Keep those across an Inner Flow
+    # boundary too; any other validation code stays unclassified.
+    if isinstance(error, RequestValidationError) and getattr(error, 'code', None) in (
+            *MESSAGES, CONTEXT_LIMIT_CODE):
         return error.code
+    # Refusals raised before any request (an option the provider cannot honour,
+    # options that contradict each other) and a reply that breaks its schema.
+    from magic_llm.exception.ChatException import (RequestOptionsError, StructuredOutputValidationError,
+                                                   UnsupportedFeatureError)
+    if isinstance(error, (UnsupportedFeatureError, RequestOptionsError, StructuredOutputValidationError)):
+        return error.error_code
     return None
 
 
@@ -158,12 +335,29 @@ def error_retryable(error):
     if isinstance(outcome, dict) and isinstance(outcome.get("error"), dict):
         retryable = outcome["error"].get("retryable")
         return retryable if type(retryable) is bool else None
+    typed = provider_failure(error)
+    if typed is not None:
+        return typed.retry_class is not None
     from magic_agents.node_system.fetch_request import FetchError, operation_failure_for
     if isinstance(error, FetchError):
         mapped = operation_failure_for(error)
         if mapped is not error:
             return mapped.outcome["error"]["retryable"]
     return None
+
+
+def _apply_on_error(policy, outcome, frame):
+    """The outcome ``policy.on_error`` makes of a failure no onError Hook recovered."""
+    from magic_agents.registry.definition import ERROR_PORT
+    action = policy.on_error
+    if action == "skip":
+        frame["policy"] = {"on_error": "skip"}
+        return outcome
+    if action == "route":
+        frame["policy"] = {"on_error": "route"}
+        return success({ERROR_PORT.handle: outcome["error"]})
+    frame["policy"] = {"on_error": "fallback"}
+    return success(action.fallback)
 
 
 def _close_open_subgraphs(outputs, error):
@@ -246,9 +440,7 @@ class ControlledTool:
         if outcome["status"] == "success":
             return outcome["content"]
         if outcome["status"] == "error":
-            error = outcome["error"]
-            raise OperationFailure(error["code"], error["message"],
-                                   retryable=error["retryable"], details=error["details"])
+            raise failure_from_outcome(outcome["error"])
         raise asyncio.CancelledError()
 
     def drain_events(self):
@@ -299,6 +491,9 @@ class InvocationControl:
     def controlled(self, node_id, edge=None):
         if any(node_id in hook.target_node_ids for hook in self.bindings):
             return True
+        policy = getattr(self.nodes.get(node_id), "policy", None)
+        if edge is None and policy is not None and policy.changes_outcome:
+            return True  # a retried or replaced failure must not have leaked output
         candidates = [edge] if edge is not None else [
             item for item in self.edges if item.target == node_id
             and not self.tool_definition_edge(item)]
@@ -379,9 +574,6 @@ class InvocationControl:
                     raise OperationFailure("INVALID_INPUT", "Fetch operation arguments must be an object")
                 if target_handle is not None:
                     node.inputs = snapshot(content)
-                    # A child call or redirect is an explicit request: it is
-                    # sent even with empty content (no "no inputs" skip).
-                    node._explicit_invocation = True
                 result = {}
                 try:
                     async for item in node.process(chat_log):
@@ -487,7 +679,14 @@ class InvocationControl:
 
     async def invoke(self, node_id, content, chat_log, *, caller=None, parent=None,
                      state=None, stack=(), tool=None, event="onStart", target_handle=None, raw_events=None, delivery=False,
-                     admit_delivery=False, record_id=None):
+                     admit_delivery=False, record_id=None, policy=None):
+        """One controlled invocation of a node: lifecycle phases around its operation.
+
+        ``policy`` (the node's ``data.policy``, given only when the node runs as
+        a step of the graph) bounds each attempt with its ``timeout``, repeats
+        a failed attempt its ``retry`` lists, and applies ``on_error`` once the
+        ``onError`` Hooks are done.
+        """
         caller, content = snapshot(caller or {}), snapshot(content)
         state = state or {"deadline": time.monotonic() + self.timeout, "admissions": [0]}
         scope = getattr(chat_log, "coordination", None)
@@ -572,7 +771,23 @@ class InvocationControl:
                     outcome = await phase(event, None, admission)
                 if authority is not None:
                     authority.check(node_id)
-                if outcome is None:
+                # A durably recorded node with a retry policy records each attempt;
+                # a continuation goes on from the attempts its record kept.
+                durable = _DurableAttempts.of(node_id, policy) if parent is None and not delivery else None
+                attempt = 0
+                if durable is not None:
+                    attempt, kept = durable.restored()
+                    if kept:
+                        frame["attempts"] = kept
+                    await durable.wait_backoff()
+                while outcome is None:
+                    attempt += 1
+                    if durable is not None:
+                        await durable.start(attempt)
+                    if policy is not None and (policy.timeout is not None or attempt > 1):
+                        # Each attempt has its own budget: the policy timeout, else the graph's.
+                        state["deadline"] = time.monotonic() + (policy.timeout or self.timeout)
+                    trace_start = len(raw_events) if raw_events is not None else 0
                     frame["executed"] = True
                     dispatch_task = None
                     try:
@@ -608,17 +823,35 @@ class InvocationControl:
                         if authority is not None and expired:
                             from magic_agents.coordination.service import CoordinationError
                             raise CoordinationError("deadline_exceeded", "Node invocation deadline exhausted")
-                        outcome = failure("NODE_TIMEOUT", "Node operation exceeded its invocation budget", retryable=True)
+                        if policy is not None and policy.timeout is not None:
+                            outcome = snapshot(policy_timeout(node_id, policy.timeout).outcome)
+                        else:
+                            outcome = failure("NODE_TIMEOUT", "Node operation exceeded its invocation budget", retryable=True)
                     except Exception as exc:
                         if authority is not None and _protected_failure(exc):
                             raise authority.protect(exc)
-                        from magic_agents.node_system.fetch_request import error_context
-                        details = {"exception_type": type(exc).__name__}
-                        context = error_context(exc)  # sanitized Fetch diagnostics
-                        if context:
-                            details["context"] = context
-                        outcome = failure("NODE_EXCEPTION", str(exc) or type(exc).__name__,
-                                          details=details)
+                        outcome = provider_outcome(exc)
+                        if outcome is None:
+                            from magic_agents.node_system.fetch_request import error_context
+                            details = {"exception_type": type(exc).__name__}
+                            context = error_context(exc)  # sanitized Fetch diagnostics
+                            if context:
+                                details["context"] = context
+                            outcome = failure("NODE_EXCEPTION", str(exc) or type(exc).__name__,
+                                              details=details)
+                    retry = policy.retry if policy is not None else None
+                    if (retry is not None and outcome["status"] == "error" and attempt < retry.max_attempts
+                            and retry.covers(outcome["error"])):
+                        # A failed attempt's output is never delivered; its trace stays.
+                        frame.setdefault("attempts", []).append(snapshot(outcome))
+                        if raw_events is not None:
+                            raw_events[trace_start:] = [item for item in raw_events[trace_start:]
+                                                        if item.get("type") in ("debug", "debug_summary")]
+                        wait = retry.wait(attempt)
+                        if durable is not None:
+                            await durable.failed(attempt, outcome, wait)
+                        await asyncio.sleep(wait)
+                        outcome = None
             frame["original_outcome"] = snapshot(outcome)
             # Rejected work is a diagnostic record, not a lifecycle admission.
             # Keep its phase facts without redispatching callbacks that could
@@ -626,6 +859,8 @@ class InvocationControl:
             selected = None if admitted else []
             if outcome["status"] == "error":
                 outcome = await phase("onError", outcome, selected)
+            if outcome["status"] == "error" and policy is not None and policy.on_error != "fail":
+                outcome = _apply_on_error(policy, outcome, frame)
             outcome = await phase("onFinish", outcome, selected)
             if authority is not None:
                 authority.check(node_id)
@@ -869,7 +1104,8 @@ class InvocationControl:
             except (ValueError, TypeError):
                 continue  # Clients/callable tools are operational resources.
         raw_events = []
-        frame = await self.invoke(node.node_id, inputs, chat_log, caller=caller, raw_events=raw_events)
+        frame = await self.invoke(node.node_id, inputs, chat_log, caller=caller, raw_events=raw_events,
+                                  policy=getattr(node, "policy", None))
         node._last_invocation_record = frame
         outcome = frame["outcome"]
         yield {"type": "debug", "content": {"event_type": "HOOK_RESULT", "node_id": node.node_id,
@@ -898,6 +1134,6 @@ class InvocationControl:
             for item in raw_events:
                 if item.get("type") in ("debug", "debug_summary"):
                     yield item
-            error = outcome["error"]
-            raise OperationFailure(error["code"], error["message"],
-                                   retryable=error["retryable"], details=error["details"])
+            if (frame.get("policy") or {}).get("on_error") == "skip":
+                raise PolicySkipped(outcome)
+            raise failure_from_outcome(outcome["error"])

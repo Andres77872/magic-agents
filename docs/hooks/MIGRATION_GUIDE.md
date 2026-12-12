@@ -66,105 +66,12 @@ Edge hook dispatch is determined **solely by `hook_node_id`**. The `hook_type` f
 
 ---
 
-## 3. `NodeLLMHookContext` → `HookContext.metadata`
+## 3. Node-specific `HookContext` subclasses (removed)
 
-**Status**: ⚠️ Deprecated.
+**Status**: Removed. `NodeLLMHookContext`, `NodeMcpHookContext` and `NodeLoopHookContext` no longer exist in `flow_hooks.py`; nothing in the runtime built them.
 
-**Evidence**: `flow_hooks.py` — class docstring says "[DEPRECATED]".
-
-### Before (deprecated)
-
-```python
-ctx = NodeLLMHookContext(
-    execution_id="abc",
-    model="gpt-4",
-    provider="openai",
-    streaming=True,
-)
-```
-
-### After
-
-```python
-ctx = HookContextFactory.build_llm_context(
-    execution_id="abc",
-    model="gpt-4",
-    streaming=True,
-)
-# Additional fields go into metadata or are factory parameters
-```
-
-LLM-specific fields (`model`, `streaming`, `iteration`) are now first-class factory parameters (`context_factory.py`). Node-specific fields go into `HookContext.metadata`.
-
----
-
-## 4. `NodeMcpHookContext` → `HookContext.metadata`
-
-**Status**: ⚠️ Deprecated.
-
-**Evidence**: `flow_hooks.py` — class docstring says "[DEPRECATED]".
-
-### Before
-
-```python
-ctx = NodeMcpHookContext(
-    execution_id="abc",
-    session_id="sess-1",
-    tools_discovered=5,
-)
-```
-
-### After
-
-```python
-ctx = HookContextFactory.build_node_context(
-    execution_id="abc",
-    node_id="mcp-node",
-    node_type="MCP",
-    node_class="NodeMcp",
-)
-# build_node_context() has no metadata parameter: an unknown keyword would
-# land in ctx.inputs. Set metadata on the context instead.
-ctx.metadata = {
-    "session_id": "sess-1",
-    "tools_discovered": 5,
-}
-```
-
----
-
-## 5. `NodeLoopHookContext` → `HookContext.metadata`
-
-**Status**: ⚠️ Deprecated.
-
-**Evidence**: `flow_hooks.py` — class docstring says "[DEPRECATED]".
-
-### Before
-
-```python
-ctx = NodeLoopHookContext(
-    execution_id="abc",
-    items_count=10,
-    item_index=3,
-)
-```
-
-### After
-
-```python
-ctx = HookContextFactory.build_node_context(
-    execution_id="abc",
-    node_id="loop-node",
-    node_type="LOOP",
-    node_class="NodeLoop",
-)
-# build_node_context() has no metadata parameter: an unknown keyword would
-# land in ctx.inputs. Set metadata on the context instead.
-ctx.metadata = {
-    "items_count": 10,
-    "item_index": 3,
-}
-```
+- LLM fields (`model`, `streaming`, `iteration`): `HookContextFactory.build_llm_context()` parameters.
+- MCP and loop fields (`session_id`, `tools_discovered`, `items_count`, `item_index`, ...): build the context with `HookContextFactory.build_node_context()` and set them in `ctx.metadata` (that factory has no `metadata` parameter; an unknown keyword would land in `ctx.inputs`).
 
 ---
 
@@ -174,6 +81,6 @@ ctx.metadata = {
 |------------|-------------|---------------------|
 | `HookContext()` constructor | `HookContextFactory.build_*_context()` | Easy — find/replace pattern |
 | `EdgeHookConfig.hook_type` | `EdgeHookConfig.hook_node_id` | Easy — field rename |
-| `NodeLLMHookContext` subclass | `HookContextFactory.build_llm_context()` | Medium — restructure to factory |
-| `NodeMcpHookContext` subclass | `HookContext` + `metadata` | Medium — move fields to metadata |
-| `NodeLoopHookContext` subclass | `HookContext` + `metadata` | Medium — move fields to metadata |
+| `NodeLLMHookContext` subclass (removed) | `HookContextFactory.build_llm_context()` | Medium — restructure to factory |
+| `NodeMcpHookContext` subclass (removed) | `HookContext` + `metadata` | Medium — move fields to metadata |
+| `NodeLoopHookContext` subclass (removed) | `HookContext` + `metadata` | Medium — move fields to metadata |

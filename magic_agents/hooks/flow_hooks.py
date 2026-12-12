@@ -14,7 +14,7 @@ Contracts:
 from __future__ import annotations
 
 import warnings
-from typing import Protocol, runtime_checkable, Optional, Any, Dict, List
+from typing import Protocol, runtime_checkable, Optional, Any, Dict
 from dataclasses import dataclass, field
 from datetime import datetime, UTC
 
@@ -73,14 +73,14 @@ class FlowHooks(Protocol):
     async def on_node_start(self, context: HookContext) -> None:
         """Called when a node begins execution.
         
-        Invoked BEFORE _start_debug_tracking() and process().
+        Invoked BEFORE the debug observer's on_node_start and process().
         """
         ...
     
     async def on_node_end(self, context: HookContext) -> None:
         """Called when a node completes execution successfully.
         
-        Invoked AFTER process() yields outputs and _end_debug_tracking().
+        Invoked AFTER process() yields outputs and the debug observer's on_node_end.
         """
         ...
     
@@ -249,48 +249,3 @@ class HookContext:
             "metadata": self.metadata,
             "parent_run_id": self.parent_run_id,
         }
-
-
-# === Node-Specific Context Extensions ===
-
-
-@dataclass
-class NodeLLMHookContext(HookContext):
-    """[DEPRECATED] Extended context for NodeLLM-specific hooks.
-    
-    Provides LLM-specific fields: model, provider, streaming, tokens, tools.
-    This extension is deprecated. Use HookContext with metadata fields instead.
-    """
-    
-    model: Optional[str] = None
-    provider: Optional[str] = None
-    streaming: bool = False
-    token_count: Optional[Dict[str, int]] = None
-    tool_calls: Optional[List[Dict[str, Any]]] = None
-    chunk_index: Optional[int] = None  # For streaming chunk hooks
-
-
-@dataclass
-class NodeMcpHookContext(HookContext):
-    """[DEPRECATED] Extended context for NodeMcp-specific hooks.
-    
-    Provides MCP-specific fields: session, tools discovered, bundle.
-    This extension is deprecated. Use HookContext with metadata fields instead.
-    """
-    
-    session_id: Optional[str] = None
-    tools_discovered: Optional[int] = None
-    bundle: Optional[Dict[str, Any]] = None
-
-
-@dataclass
-class NodeLoopHookContext(HookContext):
-    """[DEPRECATED] Extended context for NodeLoop-specific hooks.
-    
-    Provides loop-specific fields: items count, current index, aggregation.
-    This extension is deprecated. Use HookContext with metadata fields instead.
-    """
-    
-    items_count: int = 0
-    item_index: Optional[int] = None
-    aggregated_result: Optional[Any] = None

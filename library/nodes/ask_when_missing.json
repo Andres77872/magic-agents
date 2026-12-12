@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "id": "ask_when_missing",
+    "title": "Ask when missing",
+    "description": "Return the value when it is given; when it is blank, stop the run and ask a person for it (an interrupt of kind input), then return the answer. The run must be recorded so it can be continued with the answer."
+  },
+  "nodes": [
+    {"id": "value", "type": "user_input", "data": {
+      "input": "value", "port": "TEXT", "default": "",
+      "description": "The value, blank when it is missing."}},
+    {"id": "question", "type": "user_input", "data": {
+      "input": "question", "port": "TEXT",
+      "description": "What the person is asked when the value is missing."}},
+    {"id": "check", "type": "conditional", "data": {
+      "condition": "{{ 'given' if value and value | trim else 'missing' }}",
+      "output_handles": ["given", "missing"]}},
+    {"id": "keep", "type": "parser", "data": {"text": "{{ route.value }}"}},
+    {"id": "ask", "type": "interrupt", "data": {"kind": "input"}},
+    {"id": "result", "type": "end", "data": {"output": "value"}}
+  ],
+  "edges": [
+    {"id": "check-value", "source": "value", "sourceHandle": "value", "target": "check", "targetHandle": "value"},
+    {"id": "given", "source": "check", "sourceHandle": "given", "target": "keep", "targetHandle": "route"},
+    {"id": "missing", "source": "check", "sourceHandle": "missing", "target": "ask", "targetHandle": "payload"},
+    {"id": "ask-question", "source": "question", "sourceHandle": "value", "target": "ask", "targetHandle": "message"},
+    {"id": "kept", "source": "keep", "sourceHandle": "text", "target": "result", "targetHandle": "input"},
+    {"id": "answered", "source": "ask", "sourceHandle": "answer", "target": "result", "targetHandle": "input"}
+  ]
+}

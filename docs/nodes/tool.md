@@ -11,6 +11,16 @@ The backend **does not execute** this function. When the provider returns a tool
 - `NodeTool`
 - model: `ToolNodeModel`
 
+## Version 2
+
+Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+
+| Direction | Port | Type | Notes |
+| --- | --- | --- | --- |
+| out | `tool` | TOOL |  |
+
+Connect `tool` to an llm's `tools` input.
+
 ## Data contract
 
 ```json
@@ -31,8 +41,11 @@ Validation is strict at model/graph build time:
 - `tool.type` must be `"function"`
 - `tool.function` must be an object
 - `tool.function.name` must match `^[a-zA-Z0-9_-]{1,64}$`
-- `tool.function.description` is required and non-empty
-- `tool.function.parameters` must be an object JSON Schema with `type: "object"`
+- `tool.function.description` is optional; when given it must be a string
+- `tool.function.parameters` is optional; when given it must be an object JSON Schema with `type: "object"`
+- `tool.function.strict` is optional; when given it must be a boolean, and it is passed to the provider as given
+
+The smallest valid tool is `{"type": "function", "function": {"name": "ping"}}`. The same rules apply to every item of a TOOL-typed named input (`user_input` with `"port": "TOOL"`). The object is passed to magic-llm unchanged; magic-llm's engines fill a missing `description` with `""` and a missing `parameters` with an empty object schema in the request they send.
 
 ## Handles
 
