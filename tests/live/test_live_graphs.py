@@ -40,6 +40,7 @@ async def _run(graph):
 
 async def test_single_llm_graph_streams_an_answer(api_keys):
     graph = build({
+        "schema_version": 2,
         "type": "graph",
         "nodes": [
             {"id": "user_input", "type": "user_input"},
@@ -49,11 +50,11 @@ async def test_single_llm_graph_streams_an_answer(api_keys):
         ],
         "edges": [
             {"id": "e1", "source": "user_input", "target": "llm",
-             "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+             "sourceHandle": "message", "targetHandle": "message"},
             {"id": "e2", "source": "client", "target": "llm",
-             "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
+             "sourceHandle": "client", "targetHandle": "client"},
             {"id": "e3", "source": "llm", "target": "finish",
-             "sourceHandle": "handle_generated_content", "targetHandle": "handle_generated_content"},
+             "sourceHandle": "content", "targetHandle": "handle_generated_content"},
         ],
     }, message="Reply with the single word: pong", load_chat=None)
 
@@ -65,6 +66,7 @@ async def test_single_llm_graph_streams_an_answer(api_keys):
 
 async def test_loop_runs_the_llm_once_per_item_and_aggregates(api_keys):
     graph = build({
+        "schema_version": 2,
         "type": "graph",
         "nodes": [
             {"id": "input", "type": "user_input"},
@@ -76,16 +78,16 @@ async def test_loop_runs_the_llm_once_per_item_and_aggregates(api_keys):
         ],
         "edges": [
             {"id": "e1", "source": "input", "target": "describe",
-             "sourceHandle": "handle_user_message", "targetHandle": "handle-system-context"},
+             "sourceHandle": "message", "targetHandle": "system"},
             {"id": "e2", "source": "client", "target": "describe",
-             "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
+             "sourceHandle": "client", "targetHandle": "client"},
             {"id": "e3", "source": "items", "target": "loop",
-             "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+             "sourceHandle": "text", "targetHandle": "list"},
             {"id": "e4", "source": "loop", "target": "describe",
-             "sourceHandle": "handle_item", "targetHandle": "handle_user_message"},
+             "sourceHandle": "item", "targetHandle": "message"},
             {"id": "e5", "source": "describe", "target": "loop",
-             "sourceHandle": "handle_generated_content", "targetHandle": "handle_loop"},
-            {"id": "e6", "source": "loop", "target": "end", "sourceHandle": "handle_end", "targetHandle": "h1"},
+             "sourceHandle": "content", "targetHandle": "loop"},
+            {"id": "e6", "source": "loop", "target": "end", "sourceHandle": "end", "targetHandle": "h1"},
         ],
     }, message="Describe the given fruit in one word.", load_chat=None)
 

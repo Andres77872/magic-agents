@@ -6,7 +6,7 @@ This page documents the current build-side architecture from the codebase.
 
 | Path | Role |
 | --- | --- |
-| `magic_agents/agt_flow.py` | Graph normalization, validation, node factory, recursive inner-flow build |
+| `magic_agents/agt_flow.py` | Graph validation, lowering, node factory, recursive inner-flow build |
 | `magic_agents/node_system/` | Node implementations, their registry definitions, and graph sorting helpers |
 | `magic_agents/registry/` | Node registry: one definition per node type (config model, runtime class, typed ports), port-type compatibility, catalog export |
 | `magic_agents/models/factory/` | Pydantic-style graph/node/edge models |
@@ -20,34 +20,24 @@ This page documents the current build-side architecture from the codebase.
 
 ```mermaid
 flowchart TD
-  A[raw graph dict] --> B[normalize content wrapper]
-  B --> C[require_valid_coordination]
-  C --> D[private deep copy]
-  D --> E[resolve env placeholders in MCP connection fields]
-  E --> F[drop JSON 'hooks' key with a warning]
-  F --> G[validate_skills_topology]
-  G --> H[validate_graph]
-  H --> I[filter invalid/self-loop edges]
-  I --> J[auto-assign tool handles + edge ids]
-  J --> J2[port-type check of the edges]
-  J2 --> K[sort nodes and edges]
-  K --> L[inject internal void node; missing targetHandle -> handle-void]
-  L --> M[instantiate node classes]
-  M --> N[build inner graphs]
-  N --> O[ConditionalEdgeValidator + validate_edge_handles]
-  O --> P[instantiate AgentFlowModel]
-  P --> Q[contract validation chain + port-type warnings unless mode is off]
-  Q --> R[attach validation report]
+  A[Flat graph JSON] --> B[Resolve referenced v2 graphs]
+  B --> C[Validate schema, nodes, ports, inputs and roles]
+  C --> D[Lower public ports and model bindings]
+  D --> E[Check coordination and skills]
+  E --> F[Assign missing edge IDs and order dependencies]
+  F --> G[Inject run inputs and synthetic END sink]
+  G --> H[Construct runtime nodes and child graphs]
+  H --> I[Check internal connections and attach report]
 ```
 
-## Build details worth knowing
+## Build details
 
-### 1. Input normalization
+### 1. Authored document
 
-`build()` accepts either:
-
-- a flat graph dict with `nodes` and `edges`
-- a nested wrapper with `content.nodes` and `content.edges`
+`build()` accepts a graph with `"schema_version": 2`, `nodes` and `edges`.
+Every embedded flow and loaded reference follows that contract. Failed
+validation raises `GraphValidationError` before node construction. The
+runtime works on a private, lowered graph and leaves the input unchanged.
 
 ### 2. Environment placeholder resolution
 
@@ -59,59 +49,21 @@ cannot read the server's environment through a node's output.
 
 Other Jinja-like placeholders such as `{{ handle_user_message }}` are preserved for runtime templating.
 
-### 3. Structural validation
+### 3. Wiring
 
-`validate_graph()` currently enforces:
+Both endpoints name public ports. Lowering resolves them against each
+node’s active mode and maps them to the handles its class uses. It numbers
+LLM tool slots in edge order. Each edge gets its own ID for readiness
+tracking, including each automatic connection from an End node to the
+internal sink. The sorter orders dependencies where possible and preserves
+insertion order for cyclic graphs. Use a Loop node for iteration.
 
-- exactly one `user_input` node
-- no duplicate edges with the same `(source, target, sourceHandle, targetHandle)`
-- existing source/target node references
-- self-loop detection
-- Fetch request templates (`FetchTemplateValidationError`)
-- Hook `function_template` code (`HookValidationError`)
-- edge `hooks.hook_node_id` references an existing `hook` node, with at most one enabled edge per Hook
-- lifecycle Hook bindings (`validate_lifecycle_hooks`)
+### 4. Node factory
 
-Those are only the first-pass structural checks. After node/edge instantiation, the build path also runs conditional validation plus the broader contract-validation chain documented in [VALIDATION.md](VALIDATION.md).
-
-### 4. Tool-edge backfilling
-
-Before node creation, `_assign_tool_handles()` inspects edges from tool-capable nodes (`fetch` in `tool_mode`, tool-mode `python_exec`, `inner` in `tool_mode`, `mcp`, and `node_tool`) into `llm` nodes. Both sides come from the node registry: a tool provider is a type with a `TOOL` output in its current mode, and a tool target is a type with a numbered `TOOL` port family (`llm`).
-
-It auto-fills:
-
-- `sourceHandle` based on the provider node
-- `targetHandle` as `handle-tool-definition-N` when missing
-
-Exception: `python_exec` runs as a normal graph node when `tool_mode` is `false`, or when it has `data.code` and `tool_mode` is not `true`; `_assign_tool_handles()` then skips automatic tool-handle assignment and existing handles are preserved so the result routes through graph edges. Without `code` it is a model-written-code tool; with `code` and `tool_mode: true` it is a fixed tool.
-
-### 5. Edge order
-
-`sort_edges()` orders the edges by the topological order of their source nodes (`perform_topological_sort()`). build() assigns no node positions: layout is editor work (`arrange_with_sizes()`, on request).
-
-Important nuance: `perform_topological_sort()` falls back to graph insertion order when `networkx.topological_sort()` is unfeasible. That is why cycle behavior needs careful documentation; see [VALIDATION.md](VALIDATION.md).
-
-### 6. Internal `void` sink injection
-
-Build always appends an internal `void` node and rewrites edges targeting `handle-void` to that node. An edge that still has no `targetHandle` after tool-handle backfilling defaults to `handle-void`, so it is routed to the sink and delivers nothing.
-
-`end` nodes also get an automatic edge to the internal sink.
-
-### 7. Node factory
-
-`create_node()` looks up the node's `type` in the node registry and builds the node through its `NodeDefinition`:
-
-- the config model validates `data` (unknown fields fail; `end` and `void` have none)
-- `data.handles` goes to the constructor, which reads the handle renames
-- the runtime class is constructed, or the definition's factory for constructors with another signature (`loop`, `conditional`, `inner`, `memory`, `skills`)
-
-This is also where aliases such as `json_mode -> json_output` or `provider -> engine` get normalized through node models.
-
-The registry holds **21** built-in node types, including `codex`, `memory`, `node_tool` and `skills`; a type registered with `register_node()` builds the same way. See [NODE_REGISTRY.md](NODE_REGISTRY.md).
-
-### 8. Recursive inner graphs
-
-`inner` nodes carry embedded `magic_flow` JSON. During build, each valid nested graph is built recursively and attached as `node.inner_graph`.
+`create_node()` looks up the node type in the [registry](NODE_REGISTRY.md).
+The definition validates the lowered settings, supplies run dependencies
+and constructs the node. Each `inner` receives its own built `inner_graph`.
+An Inner Flow used as a tool gets a fresh graph on every call.
 
 ## Runtime-relevant architecture pieces
 

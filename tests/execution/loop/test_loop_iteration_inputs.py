@@ -37,18 +37,18 @@ def loop_graph(items, *, consume="got:{{ r }}", item_into_consumer=False, static
         {"id": "end", "type": "end"},
     ]
     edges = [
-        edge("e1", "input", "loop", "handle_user_message", "handle_list"),
-        edge("e2", "loop", "produce", "handle_item", "value"),
-        edge("e3", "produce", "consume", "handle_parser_output", "r"),
-        edge("e4", "consume", "loop", "handle_parser_output", "handle_loop"),
-        edge("e5", "loop", "end", "handle_end", "handle_flow_input"),
+        edge("e1", "input", "loop", "message", "list"),
+        edge("e2", "loop", "produce", "item", "value"),
+        edge("e3", "produce", "consume", "text", "r"),
+        edge("e4", "consume", "loop", "text", "loop"),
+        edge("e5", "loop", "end", "end", "input"),
     ]
     if item_into_consumer:
-        edges.append(edge("e6", "loop", "consume", "handle_item", "item"))
+        edges.append(edge("e6", "loop", "consume", "item", "item"))
     if static_into_consumer:
         nodes.append({"id": "label", "type": "text", "data": {"text": "LBL"}})
-        edges.append(edge("e7", "label", "consume", "handle_text_output", "label"))
-    return build({"type": "graph", "timeout": 3, "nodes": nodes, "edges": edges}, message=items)
+        edges.append(edge("e7", "label", "consume", "text", "label"))
+    return build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": nodes, "edges": edges}, message=items)
 
 
 class GraphStatus(FlowHooks):
@@ -130,7 +130,7 @@ async def test_llm_with_a_pre_loop_client_is_skipped_when_its_message_producer_f
         yield self.yield_static(f"A:{message}", content_type="handle_generated_content")
 
     monkeypatch.setattr(NodeLLM, "process", answer)
-    graph = build({"type": "graph", "timeout": 3, "nodes": [
+    graph = build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"},
         {"id": "loop", "type": "loop"},
         {"id": "client", "type": "client", "data": {
@@ -139,12 +139,12 @@ async def test_llm_with_a_pre_loop_client_is_skipped_when_its_message_producer_f
         {"id": "llm", "type": "llm", "data": {"stream": False, "iterate": True}},
         {"id": "end", "type": "end"},
     ], "edges": [
-        edge("e1", "input", "loop", "handle_user_message", "handle_list"),
-        edge("e2", "loop", "produce", "handle_item", "value"),
-        edge("e3", "produce", "llm", "handle_parser_output", "handle_user_message"),
-        edge("e4", "client", "llm", "handle-client-provider", "handle-client-provider"),
-        edge("e5", "llm", "loop", "handle_generated_content", "handle_loop"),
-        edge("e6", "loop", "end", "handle_end", "handle_flow_input"),
+        edge("e1", "input", "loop", "message", "list"),
+        edge("e2", "loop", "produce", "item", "value"),
+        edge("e3", "produce", "llm", "text", "message"),
+        edge("e4", "client", "llm", "client", "client"),
+        edge("e5", "llm", "loop", "content", "loop"),
+        edge("e6", "loop", "end", "end", "input"),
     ]}, message='["ok", "bad", "ok3"]')
     status = GraphStatus()
     values, outcome = await run(graph, status)
@@ -182,17 +182,17 @@ async def test_failure_outside_the_iterations_is_reported_as_upstream_error(phas
         {"id": "end", "type": "end"},
     ]
     edges = [
-        edge("e1", "input", "loop", "handle_user_message", "handle_list"),
-        edge("e2", "loop", "body", "handle_item", "value"),
-        edge("e3", "body", "loop", "handle_parser_output", "handle_loop"),
-        edge("e5", "broken", "after", "handle_parser_output", "v"),
-        edge("e6", "after", "end", "handle_parser_output", "handle_flow_input"),
+        edge("e1", "input", "loop", "message", "list"),
+        edge("e2", "loop", "body", "item", "value"),
+        edge("e3", "body", "loop", "text", "loop"),
+        edge("e5", "broken", "after", "text", "v"),
+        edge("e6", "after", "end", "text", "input"),
     ]
     if phase == "static":
-        edges.append(edge("e4", "input", "broken", "handle_user_message", "x"))
+        edges.append(edge("e4", "input", "broken", "message", "x"))
     else:
-        edges.append(edge("e4", "loop", "broken", "handle_end", "x"))
-    graph = build({"type": "graph", "timeout": 3, "nodes": nodes, "edges": edges}, message='["a"]')
+        edges.append(edge("e4", "loop", "broken", "end", "x"))
+    graph = build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": nodes, "edges": edges}, message='["a"]')
     status = GraphStatus()
     values, outcome = await run(graph, status)
     assert values == ["b-a"] and outcome == "error"

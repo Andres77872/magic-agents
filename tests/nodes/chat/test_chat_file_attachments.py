@@ -26,16 +26,16 @@ def extract(outputs):
 
 
 def graph_definition(files=None):
-    return {'type': 'graph', 'contract_config': {'mode': 'strict'}, 'nodes': [
+    return {'schema_version': 2, 'type': 'graph', 'nodes': [
         {'id': 'input', 'type': 'user_input', 'data': {'files': files or []}},
         {'id': 'chat', 'type': 'chat'}, {'id': 'end', 'type': 'end'},
     ], 'edges': [
         {'id': 'message', 'source': 'input', 'target': 'chat',
-         'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
+         'sourceHandle': 'message', 'targetHandle': 'message'},
         {'id': 'files', 'source': 'input', 'target': 'chat',
-         'sourceHandle': 'handle_user_files', 'targetHandle': 'handle_user_files'},
+         'sourceHandle': 'files', 'targetHandle': 'files'},
         {'id': 'output', 'source': 'chat', 'target': 'end',
-         'sourceHandle': 'handle_chat_output', 'targetHandle': 'handle_flow_input'},
+         'sourceHandle': 'chat', 'targetHandle': 'input'},
     ]}
 
 
@@ -60,6 +60,16 @@ def parser_mock(monkeypatch, *, markdown='PDF text', ocr_markdown='OCR text'):
         return_value=SimpleNamespace(markdown=ocr_markdown, pages_routed_to_ocr=[1], page_count=1)))
     monkeypatch.setitem(sys.modules, 'pdf_inspector', parser)
     return parser, paths
+
+
+@pytest.mark.parametrize('files', [
+    ['notes.txt'], [{'text': 'not a file'}], [['text', 'https://example.invalid/file.png']],
+    [attachment()] * 5, [{**attachment(), 'data': 'data:application/pdf;base64,aaaa'}],
+])
+def test_old_or_invalid_file_defaults_fail_graph_validation(files):
+    from magic_agents.spec import validate_spec
+    errors = validate_spec(graph_definition(files))
+    assert [(e['code'], e['node_id']) for e in errors] == [('INVALID_DATA', 'input')]
 
 
 @pytest.mark.asyncio

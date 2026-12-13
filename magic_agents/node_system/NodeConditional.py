@@ -31,15 +31,14 @@ class NodeConditional(Node):
 
     """Route state deterministically, optionally after typed Jev or LLM judgments.
     
-    Handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+
 
     The *condition* template must render to the **name of the output handle** that
     should continue execution. All other outgoing handles are considered bypassed.
 
     Supports multiple inputs that are merged into a single context for evaluation.
 
-    Inputs (configurable via data.handles)
+    Internal inputs
     ------
     handle_input (default): Any (required)
         Primary JSON string or Python object used as the context when evaluating
@@ -76,7 +75,7 @@ class NodeConditional(Node):
         'default' routes original state to the declared default_handle when
         judgment evaluation fails. Condition and graph routing errors still fail.
     """
-    # Default handle name - can be overridden by JSON data.handles
+    # Default handle name
     DEFAULT_INPUT_HANDLE_CTX = "handle_input"
     DEFAULT_INPUT_HANDLE_CLIENT = "handle-client-provider"
 
@@ -121,7 +120,7 @@ class NodeConditional(Node):
         self._key_sources: Dict[str, str] = {}
         self._merge_collisions: List[Dict[str, Any]] = []
         
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE_CTX = handles.get('input', handles.get('context', self.DEFAULT_INPUT_HANDLE_CTX))
         self.INPUT_HANDLE_CLIENT = handles.get('client_provider', handles.get('client', self.DEFAULT_INPUT_HANDLE_CLIENT))

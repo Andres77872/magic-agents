@@ -160,6 +160,7 @@ class TestIsEmptyScoping:
     async def test_loop_graph_auto_wires_debug_sse_exactly_once(self):
         """A loop graph run must not omit or duplicate auto-wired hooks."""
         graph = build({
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "input", "type": "user_input"},
@@ -170,15 +171,15 @@ class TestIsEmptyScoping:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "items",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "items", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }, message="run")
         sink = asyncio.Queue()

@@ -95,8 +95,7 @@ class McpNodeModel(BaseNodeModel):
 
     An MCP node connects to exactly one MCP server and exposes its discovered
     tools to downstream LLM nodes via MCPToolBundle. ``servers`` is a list of
-    one: ``validate_spec`` refuses another count (``MCP_SERVER_COUNT``; a
-    version 1 graph keeps building and the node fails when it runs).
+    one: ``validate_spec`` refuses another count (``MCP_SERVER_COUNT``).
     """
 
     servers: list[MCPServerConfig] = Field(..., min_length=1, json_schema_extra={'maxItems': 1})

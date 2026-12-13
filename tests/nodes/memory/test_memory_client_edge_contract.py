@@ -1,15 +1,15 @@
-"""Memory's LLM client edge is a declared input, including when renamed."""
+"""Memory's LLM client edge is a declared input, with a fixed public name."""
 import pytest
 
 from magic_agents.agt_flow import build
 
 
-def memory_graph(client_handle='handle-client-provider', handles=None):
+def memory_graph(client_handle='client', handles=None):
     memory_data = {'instructions': 'Extract key points'}
     if handles:
         memory_data['handles'] = handles
     return {
-        'contract_config': {'mode': 'strict'},
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input', 'data': {}},
             {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'api_info': {'api_key': 'test-only'}}},
@@ -18,10 +18,10 @@ def memory_graph(client_handle='handle-client-provider', handles=None):
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
-            {'source': 'input', 'target': 'memory', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_memory_input'},
-            {'source': 'client', 'target': 'memory', 'sourceHandle': 'handle-client-provider', 'targetHandle': client_handle},
-            {'source': 'memory', 'target': 'chat', 'sourceHandle': 'handle_memory_output', 'targetHandle': 'handle_user_message'},
-            {'source': 'chat', 'target': 'end', 'sourceHandle': 'handle_chat_output', 'targetHandle': 'handle_flow_input'},
+            {'source': 'input', 'target': 'memory', 'sourceHandle': 'message', 'targetHandle': 'input'},
+            {'source': 'client', 'target': 'memory', 'sourceHandle': 'client', 'targetHandle': client_handle},
+            {'source': 'memory', 'target': 'chat', 'sourceHandle': 'output', 'targetHandle': 'message'},
+            {'source': 'chat', 'target': 'end', 'sourceHandle': 'chat', 'targetHandle': 'input'},
         ],
     }
 
@@ -30,11 +30,12 @@ def unknown_targets(graph):
     return [d for d in graph._contract_report.diagnostics if d.get('code') == 'PORT_TARGET_HANDLE_UNKNOWN']
 
 
-@pytest.mark.parametrize('client_handle,handles', [
-    ('handle-client-provider', None),
-    ('memory-llm', {'client': 'memory-llm'}),
-])
-def test_memory_client_edge_is_a_known_input(client_handle, handles):
-    graph = build(memory_graph(client_handle, handles), message='hello')
+def test_memory_client_edge_is_a_known_input():
+    graph = build(memory_graph(), message='hello')
     assert unknown_targets(graph) == []
-    assert graph.nodes['memory'].CLIENT_HANDLE == client_handle
+    assert graph.nodes['memory'].CLIENT_HANDLE == 'handle-client-provider'
+
+
+def test_memory_client_cannot_be_renamed():
+    with pytest.raises(ValueError, match='UNKNOWN_DATA_FIELD'):
+        build(memory_graph('private', {'client': 'private'}), message='hello')

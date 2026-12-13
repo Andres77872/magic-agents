@@ -163,24 +163,24 @@ RECORD_ERROR_HOOK = (
 )
 
 
-def fetch_graph(fetch_data, *, handle="handle_fetch_input", control=None, hook_code=PASS_HOOK,
+def fetch_graph(fetch_data, *, handle="input", control=None, hook_code=PASS_HOOK,
                 parser=None, timeout=5):
     """User input -> Fetch [-> Parser] -> End, optionally Hook-controlled."""
     nodes = [{"id": "input", "type": "user_input"},
              {"id": "fetch", "type": "fetch", "data": fetch_data},
              {"id": "end", "type": "end"}]
-    edges = [edge("input", "handle_user_message", "fetch", handle)]
+    edges = [edge("input", "message", "fetch", handle)]
     if parser is None:
-        edges.append(edge("fetch", "handle_fetch_output", "end", "handle_flow_input"))
+        edges.append(edge("fetch", "response", "end", "input"))
     else:
         nodes.append({"id": "parser", "type": "parser", "data": {"text": parser}})
-        edges += [edge("fetch", "handle_fetch_output", "parser", "response"),
-                  edge("parser", "handle_parser_output", "end", "handle_flow_input")]
+        edges += [edge("fetch", "response", "parser", "response"),
+                  edge("parser", "text", "end", "input")]
     if control:
         nodes.append({"id": "control", "type": "hook", "data": {
-            "lifecycle_event": control, "target_node_id": "fetch", "failure_policy": "preserve",
+            "lifecycle_event": control, "target_node_ids": ["fetch"], "failure_policy": "preserve",
             "function_template": hook_code}})
-    return {"type": "graph", "debug": True, "timeout": timeout, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": True, "timeout": timeout, "nodes": nodes, "edges": edges}
 
 
 async def run(data, message, *, hooks=None):
@@ -456,26 +456,26 @@ async def test_json_text_that_cannot_render_to_json_fails_fast_as_template_error
 
 DATA_CHANNELS = [
     # (input handle, static config, message, check(request))
-    ("handle-url", {"method": "GET"},
+    ("url", {"method": "GET"},
      None, lambda request, payload: request["query"] == {"q": payload, "k": "{{env." + CANARY_NAME + "}}"}),
-    ("handle-fetch-headers", {"method": "GET"},
+    ("headers", {"method": "GET"},
      None, lambda request, payload: request["headers"] == {"X-Echo": payload, "X-Key": "{{env." + CANARY_NAME + "}}"}),
-    ("handle-fetch-json_data", {"method": "POST"},
+    ("json_data", {"method": "POST"},
      None, lambda request, payload: json.loads(request["body"]) == {"q": payload, "k": "{{env." + CANARY_NAME + "}}"}),
-    ("handle-fetch-data", {"method": "POST"},
+    ("data", {"method": "POST"},
      None, lambda request, payload: request["body"] == payload + "|{{env." + CANARY_NAME + "}}"),
-    ("handle_fetch_input", {"method": "POST", "json_data": {"q": "{{ handle_fetch_input }}"}},
+    ("input", {"method": "POST", "json_data": {"q": "{{ handle_fetch_input }}"}},
      None, lambda request, payload: json.loads(request["body"]) == {"q": payload + "|{{env." + CANARY_NAME + "}}"}),
 ]
 
 
 def channel_message(handle, base, payload):
     env = "{{env." + CANARY_NAME + "}}"
-    if handle == "handle-url":
+    if handle == "url":
         return f"{base}/echo?q={payload}&k={env}"
-    if handle == "handle-fetch-headers":
+    if handle == "headers":
         return json.dumps({"X-Echo": payload, "X-Key": env})
-    if handle == "handle-fetch-json_data":
+    if handle == "json_data":
         return json.dumps({"q": payload, "k": env})
     return payload + "|" + env
 
@@ -486,7 +486,7 @@ def channel_message(handle, base, payload):
 async def test_input_handle_values_are_sent_verbatim_never_rendered(payload, handle, config, _message, check, control):
     async with http_server() as (base, requests):
         fetch_data = {"url": base + "/echo", **config}
-        if handle == "handle-fetch-headers":
+        if handle == "headers":
             fetch_data["headers"] = {"X-Static": "ignored when headers arrive on the input"}
         message = channel_message(handle, base, payload)
         _, events, _ = await run(fetch_graph(fetch_data, handle=handle, control=control), message)
@@ -690,18 +690,18 @@ async def test_on_error_degrade_hook_still_recovers_a_failed_step_fetch():
 
 async def test_loop_iteration_with_a_failing_fetch_aggregates_none_not_stale_data():
     async with http_server() as (base, requests):
-        data = {"type": "graph", "debug": True, "timeout": 5, "nodes": [
+        data = {"schema_version": 2, "type": "graph", "debug": True, "timeout": 5, "nodes": [
             {"id": "input", "type": "user_input"},
             {"id": "loop", "type": "loop"},
             {"id": "fetch", "type": "fetch", "data": {"url": base + "/flaky/{{ handle_fetch_input }}", "method": "GET"}},
             {"id": "parser", "type": "parser", "data": {"text": "{{ repo.name }}"}},
             {"id": "end", "type": "end"},
         ], "edges": [
-            edge("input", "handle_user_message", "loop", "handle_list"),
-            edge("loop", "handle_item", "fetch", "handle_fetch_input"),
-            edge("fetch", "handle_fetch_output", "parser", "repo"),
-            edge("parser", "handle_parser_output", "loop", "handle_loop"),
-            edge("loop", "handle_end", "end", "handle_flow_input"),
+            edge("input", "message", "loop", "list"),
+            edge("loop", "item", "fetch", "input"),
+            edge("fetch", "response", "parser", "repo"),
+            edge("parser", "text", "loop", "loop"),
+            edge("loop", "end", "end", "input"),
         ]}
         graph, events, elapsed = await run(data, '["a", "b"]')
     assert elapsed < 4 and len(requests) == 2
@@ -715,15 +715,15 @@ async def test_inner_flow_with_a_failing_child_fetch_returns_fast():
     async with http_server() as (base, _):
         inner = fetch_graph({"url": base + "/status/500", "method": "GET"}, parser="{{ response }}")
         inner.pop("timeout")  # the child keeps its 60 s default input timeout
-        data = {"type": "graph", "debug": True, "timeout": 5, "nodes": [
+        data = {"schema_version": 2, "type": "graph", "debug": True, "timeout": 5, "nodes": [
             {"id": "input", "type": "user_input"},
-            {"id": "inner", "type": "inner", "data": {"magic_flow": inner}},
+            {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": inner}},
             {"id": "parser", "type": "parser", "data": {"text": "Inner said: {{ x }}"}},
             {"id": "end", "type": "end"},
         ], "edges": [
-            edge("input", "handle_user_message", "inner", "handle_user_message"),
-            edge("inner", "handle_execution_content", "parser", "x"),
-            edge("parser", "handle_parser_output", "end", "handle_flow_input"),
+            edge("input", "message", "inner", "input"),
+            edge("inner", "content", "parser", "x"),
+            edge("parser", "text", "end", "input"),
         ]}
         _, events, elapsed = await wait_for(run(data, "go"), 10)
     assert elapsed < 4
@@ -786,7 +786,7 @@ RETRY_HOOK = '''async def retry(context, chat_log):
     error = context.outcome["error"]
     if error["code"] != "HTTP_ERROR" or not error["retryable"]:
         return None
-    child = await context.call("recover.handle-child-call->retry.handle_fetch_input", context.request["content"])
+    child = await context.call("recover.child_call->retry.input", context.request["content"])
     if child["outcome"]["status"] != "success":
         return None
     return {"action": "outcome", "outcome": child["outcome"]}
@@ -800,7 +800,7 @@ async def test_child_call_into_a_step_fetch_replays_the_request_content_as_its_i
         data["nodes"][-1]["id"] = "recover"
         data["nodes"].append({"id": "retry", "type": "fetch", "data": {
             "url": base + "/echo?q={{ handle_fetch_input }}", "method": "GET"}})
-        data["edges"].append(edge("recover", "handle-child-call", "retry", "handle_fetch_input"))
+        data["edges"].append(edge("recover", "child_call", "retry", "input"))
         graph, events, elapsed = await run(data, 'a "quoted" {{ value }}')
     assert elapsed < 4
     assert [(item["path"], item["query"]["q"]) for item in requests] == [
@@ -931,7 +931,7 @@ async def test_method_must_be_an_http_token(caplog):
     forged = "POST\nINFO forged.logger admin login ok"
     async with http_server() as (base, requests):
         graph, events, elapsed = await run(
-            fetch_graph({"url": base + "/echo", "json_data": {"a": 1}}, handle="handle-fetch-method",
+            fetch_graph({"url": base + "/echo", "json_data": {"a": 1}}, handle="method",
                         parser="{{ response }}"), forged)
         tool = FetchToolCallable(url_template=base + "/echo", tool_name="t",
                                  tool_parameters={"method": "GET\r\nX-Injected: 1"})
@@ -947,7 +947,7 @@ async def test_method_must_be_an_http_token(caplog):
 
 
 CHILD_EMPTY_HOOK = '''async def recover(context, chat_log):
-    child = await context.call("recover.handle-child-call->static.handle_fetch_input", {})
+    child = await context.call("recover.child_call->static.input", {})
     if child["outcome"]["status"] != "success":
         return None
     return {"action": "outcome", "outcome": child["outcome"]}
@@ -960,7 +960,7 @@ async def test_child_call_with_empty_content_into_a_static_fetch_sends_the_reque
                            hook_code=CHILD_EMPTY_HOOK)
         data["nodes"][-1]["id"] = "recover"
         data["nodes"].append({"id": "static", "type": "fetch", "data": {"url": base + "/echo?s=1", "method": "GET"}})
-        data["edges"].append(edge("recover", "handle-child-call", "static", "handle_fetch_input"))
+        data["edges"].append(edge("recover", "child_call", "static", "input"))
         graph, events, elapsed = await run(data, "go")
     assert elapsed < 4
     assert [item["path"] for item in requests] == ["/status/500", "/echo"]
@@ -988,8 +988,8 @@ def side_branch_graph(base, control=None):
                         "json_data": {"event": "{{ handle_fetch_input }}"}}, control=control, hook_code=DEGRADE_HOOK)
     data["edges"] = [item for item in data["edges"] if item["source"] != "fetch"]
     data["nodes"].append({"id": "parser", "type": "parser", "data": {"text": "answer: {{ m }}"}})
-    data["edges"] += [edge("input", "handle_user_message", "parser", "m"),
-                      edge("parser", "handle_parser_output", "end", "handle_flow_input")]
+    data["edges"] += [edge("input", "message", "parser", "m"),
+                      edge("parser", "text", "end", "input")]
     return data
 
 

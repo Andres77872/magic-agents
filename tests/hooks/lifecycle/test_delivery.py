@@ -37,26 +37,27 @@ async def test_delivery_hook_replaces_value_before_target_assignment(position):
     ]
     if position == "normal":
         message = "alpha"
-        edges = [edge("input", "parser", "handle_user_message", "value", hooked=True),
-                 edge("parser", "end", "handle_parser_output", "handle_flow_input")]
+        edges = [edge("input", "parser", "message", "value", hooked=True),
+                 edge("parser", "end", "text", "input")]
     else:
         message = '["alpha", "beta"]'
         nodes.append({"id": "loop", "type": "loop"})
         edges = [
-            edge("input", "loop", "handle_user_message", "handle_list", hooked=position == "static"),
-            edge("loop", "parser", "handle_item", "value", hooked=position == "item"),
-            edge("parser", "loop", "handle_parser_output", "handle_loop", hooked=position == "feedback"),
-            edge("loop", "end", "handle_end", "handle_flow_input", hooked=position == "end"),
+            edge("input", "loop", "message", "list", hooked=position == "static"),
+            edge("loop", "parser", "item", "value", hooked=position == "item"),
+            edge("parser", "loop", "text", "loop", hooked=position == "feedback"),
+            edge("loop", "end", "end", "input", hooked=position == "end"),
         ]
-    graph = build({"type": "graph", "timeout": 2, "nodes": nodes, "edges": edges}, message=message)
+    graph = build({"schema_version": 2, "type": "graph", "timeout": 2, "nodes": nodes, "edges": edges}, message=message)
     intercepted = next(item for item in edges if item.get("hooks"))
     target = graph.nodes[intercepted["target"]]
+    target_handle = next(edge.targetHandle for edge in graph.edges if edge.id == intercepted["id"])
     hook = graph.nodes["intercept"]
     timeline = []
 
     class Inputs(dict):
         def __setitem__(self, key, value):
-            if key == intercepted["targetHandle"]:
+            if key == target_handle:
                 timeline.append(("delivered", value))
             super().__setitem__(key, value)
 

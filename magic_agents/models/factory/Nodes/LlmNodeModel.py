@@ -101,14 +101,10 @@ class StructuredOutputConfig(BaseModel):
 
 
 class LlmNodeModel(BaseNodeModel):
-    """
-    LLM node model - accepts various field names from JSON.
-    The JSON definition is the source of truth.
-    """
+    """Model call settings, tool loop and history budgets."""
     top_p: Optional[float] = None
     stream: Optional[bool] = False
     json_output: Optional[bool] = False
-    json_mode: Optional[bool] = None  # alias for json_output
     temperature: Optional[float] = None
     reasoning_effort: Optional[str] = Field(
         default=None,
@@ -129,7 +125,6 @@ class LlmNodeModel(BaseNodeModel):
     )
 
     max_tokens: Optional[int] = None
-    max_output_tokens: Optional[int] = None  # alias for max_tokens
     iterate: Optional[bool] = False  # if true, rerun this LLM node on each Loop iteration
     # History written on the node, used when no chat is wired (build() gives the
     # run's history to chat nodes only).
@@ -163,18 +158,17 @@ class LlmNodeModel(BaseNodeModel):
         description="Windowing strategy: 'tail' (max_messages window, then the token budget), "
                     "'token_budget' (the token budget alone; max_messages is not applied)."
     )
-    model: Optional[str] = Field(
-        default=None,
-        description="Model name for usage/logging tracking. "
-                    "Does not affect windowing. "
-                    "Optional — purely informational."
-    )
 
-    @model_validator(mode='after')
-    def resolve_aliases(self):
-        """Resolve fields from alternative names (JSON-first approach)."""
-        if self.json_output is False and self.json_mode is True:
-            self.json_output = True
-        if self.max_tokens is None and self.max_output_tokens is not None:
-            self.max_tokens = self.max_output_tokens
-        return self
+    @field_validator('extra_data')
+    @classmethod
+    def validate_request_options(cls, options):
+        """Graph settings have a single location, separate from provider options."""
+        if options:
+            for field in ('reasoning_effort', 'structured_output'):
+                if field in options:
+                    raise ValueError(f"Set {field} on the llm node, outside extra_data")
+            for field in ('max_iterations', 'wall_clock_timeout', 'per_tool_timeout',
+                          'max_parallel_tools', 'max_output_chars'):
+                if field in options:
+                    raise ValueError(f"Set {field} in agent_config, outside extra_data")
+        return options

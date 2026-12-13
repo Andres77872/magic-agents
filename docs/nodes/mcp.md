@@ -11,7 +11,7 @@ Connect to an MCP server, discover tools, and expose them to downstream `llm` no
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -35,9 +35,7 @@ Connect `tool` to an llm's `tools` input.
   with `MCP_SERVER_COUNT` ("Node 'tools' (mcp) lists 2 servers; an mcp node
   connects to exactly one server: use one mcp node per server."); an empty
   list is `INVALID_DATA`. A graph that needs several servers uses one mcp
-  node per server. A version 1 graph with several still builds (the error is
-  listed in its deprecation diagnostic) and the node fails when it runs
-  (`ValueError`, "MCP node requires exactly 1 server in v1"), as before
+  node per server.
 - session lifecycle is per run
 - cleanup happens in `finally`
 

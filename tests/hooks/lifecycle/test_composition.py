@@ -26,20 +26,20 @@ async def test_terminal_delivery_suppresses_only_its_edge_before_target_core(loo
     edges=[]
     if loop:
         nodes.append({"id":"loop","type":"loop"})
-        edges += [edge('input-loop','input','loop','handle_user_message','handle_list'),
-                  edge('loop-blocked','loop','blocked','handle_item','value','suppress'),
-                  edge('blocked-loop','blocked','loop','handle_parser_output','handle_loop'),
-                  edge('loop-end','loop','end','handle_end','handle_flow_input')]
+        edges += [edge('input-loop','input','loop','message','list'),
+                  edge('loop-blocked','loop','blocked','item','value','suppress'),
+                  edge('blocked-loop','blocked','loop','text','loop'),
+                  edge('loop-end','loop','end','end','input')]
         if converged:
-            edges.append(edge('active-input','loop','blocked','handle_item','alternative'))
+            edges.append(edge('active-input','loop','blocked','item','alternative'))
         message='["a","b"]'
     else:
-        edges += [edge('input-blocked','input','blocked','handle_user_message','value','suppress'),
-                  edge('blocked-end','blocked','end','handle_parser_output','handle_flow_input')]
+        edges += [edge('input-blocked','input','blocked','message','value','suppress'),
+                  edge('blocked-end','blocked','end','text','input')]
         if converged:
-            edges.append(edge('active-input','input','blocked','handle_user_message','alternative'))
+            edges.append(edge('active-input','input','blocked','message','alternative'))
         message='a'
-    graph=build({"type":"graph","timeout":2,"nodes":nodes,"edges":edges},message=message)
+    graph=build({"schema_version": 2, "type":"graph","timeout":2,"nodes":nodes,"edges":edges},message=message)
     started=asyncio.get_running_loop().time()
     events=await wait_for(collect(graph),3)
     # A fully suppressed node is skipped and releases its consumers at once,
@@ -60,24 +60,24 @@ async def test_terminal_delivery_suppresses_only_its_edge_before_target_core(loo
 
 @pytest.mark.parametrize('tool_mode', [False, True])
 async def test_real_inner_child_operation_runs_its_built_graph(tool_mode):
-    child_graph={"type":"graph","nodes":[{"id":"inside-input","type":"user_input"},
+    child_graph={"schema_version": 2, "type":"graph","nodes":[{"id":"inside-input","type":"user_input"},
         {"id":"inside-parser","type":"parser","data":{"text":"inner:{{ value }}"}},
         {"id":"inside-end","type":"end"}],"edges":[
-        edge('inner-in','inside-input','inside-parser','handle_user_message','value'),
-        edge('inner-out','inside-parser','inside-end','handle_parser_output','handle_flow_input')]}
-    inner_data={"magic_flow":child_graph,"tool_mode":tool_mode}
+        edge('inner-in','inside-input','inside-parser','message','value'),
+        edge('inner-out','inside-parser','inside-end','text','input')]}
+    inner_data={"flow":child_graph,"tool_mode":tool_mode}
     content='"prepared"' if not tool_mode else '{"value":"prepared"}'
     if tool_mode:
         inner_data.update(tool_name='inside',tool_parameters={"type":"object","properties":{"value":{"type":"string"}},"required":["value"]})
         child_graph['nodes'][1]['data']['text']='inner:{{ value.value }}'
-    graph=build({"type":"graph","timeout":2,"nodes":[{"id":"input","type":"user_input"},
+    graph=build({"schema_version": 2, "type":"graph","timeout":2,"nodes":[{"id":"input","type":"user_input"},
         {"id":"target","type":"parser","data":{"text":"original"}},
         {"id":"inside","type":"inner","data":inner_data},
-        {"id":"control","type":"hook","data":{"lifecycle_event":"onStart","target_node_id":"target","function_template":
+        {"id":"control","type":"hook","data":{"lifecycle_event":"onStart","target_node_ids":["target"],"function_template":
             'async def control(context, chat_log):\n    child = await context.call("control-inside", '+content+')\n    if child["outcome"]["status"] != "success":\n        return {"action":"pass"}\n    value = child["outcome"]["content"]\n    if isinstance(value, dict):\n        value = value["handle_execution_content"]\n    return {"action":"outcome","outcome":{"status":"success","content":{"handle_parser_output":value}}}'}},
-        {"id":"end","type":"end"}],"edges":[edge('input-target','input','target','handle_user_message','value'),
-            edge('control-inside','control','inside','handle-child-call','handle_user_message'),
-            edge('target-end','target','end','handle_parser_output','handle_flow_input')]}, message='original')
+        {"id":"end","type":"end"}],"edges":[edge('input-target','input','target','message','value'),
+            edge('control-inside','control','inside','child_call','input'),
+            edge('target-end','target','end','text','input')]}, message='original')
     await wait_for(collect(graph),3)
     assert graph.nodes['end'].inputs['handle_flow_input']=='inner:prepared'
     frame=graph.nodes['target']._last_invocation_record
@@ -104,20 +104,20 @@ async def test_concurrent_independent_child_cancellation_keeps_each_record_ident
             yield event
 
     monkeypatch.setattr(NodeParser, 'process', process)
-    graph=build({"type":"graph","timeout":2,"nodes":[
+    graph=build({"schema_version": 2, "type":"graph","timeout":2,"nodes":[
         {"id":"input","type":"user_input"},
         {"id":"target","type":"parser","data":{"text":"original:{{ value }}"}},
         {"id":"child-a","type":"parser","data":{"text":"a:{{ value }}"}},
         {"id":"child-b","type":"parser","data":{"text":"b:{{ value }}"}},
-        {"id":"control","type":"hook","data":{"lifecycle_event":"onStart","target_node_id":"target","function_template":'''async def control(context, chat_log):
+        {"id":"control","type":"hook","data":{"lifecycle_event":"onStart","target_node_ids":["target"],"function_template":'''async def control(context, chat_log):
     children = await context.call_many([{"connection":"call-a","content":"a"}, {"connection":"call-b","content":"b"}], mode="parallel")
     context.emit.debug({"ids":[child["node_id"] for child in children], "statuses":[child["outcome"]["status"] for child in children]})
     return {"action":"pass"}
 '''}}, {"id":"end","type":"end"}],"edges":[
-        edge('input-target','input','target','handle_user_message','value'),
-        edge('call-a','control','child-a','handle-child-call','value'),
-        edge('call-b','control','child-b','handle-child-call','value'),
-        edge('target-end','target','end','handle_parser_output','handle_flow_input')]}, message='source')
+        edge('input-target','input','target','message','value'),
+        edge('call-a','control','child-a','child_call','value'),
+        edge('call-b','control','child-b','child_call','value'),
+        edge('target-end','target','end','text','input')]}, message='source')
     await wait_for(collect(graph),3)
     root=graph.nodes['target']._last_invocation_record
     hook=root['child'][0]

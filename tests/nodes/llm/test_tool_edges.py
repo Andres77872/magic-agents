@@ -11,7 +11,7 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from magic_agents.agt_flow import build, _assign_tool_handles
+from magic_agents.agt_flow import build
 from magic_agents.execution.event_dispatcher import GraphEventDispatcher
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
 from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
@@ -75,9 +75,9 @@ def _node_tool_graph(two_tools: bool = False):
         {"id": "llm-1", "type": "llm", "data": {"stream": False, "json_output": False}},
     ]
     edges = [
-        {"id": "e-input", "source": "input", "target": "llm-1", "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-        {"id": "e-client", "source": "client", "target": "llm-1", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-        {"id": "e-tool", "source": "tool-1", "target": "llm-1"},
+        {"id": "e-input", "source": "input", "target": "llm-1", "sourceHandle": "message", "targetHandle": "message"},
+        {"id": "e-client", "source": "client", "target": "llm-1", "sourceHandle": "client", "targetHandle": "client"},
+        {"id": "e-tool", "source": "tool-1", "target": "llm-1", "sourceHandle": "tool", "targetHandle": "tools"},
     ]
     if two_tools:
         nodes.append({"id": "tool-2", "type": "node_tool", "data": {"tool": {
@@ -88,25 +88,12 @@ def _node_tool_graph(two_tools: bool = False):
                 "parameters": {"type": "object", "properties": {}},
             },
         }}})
-        edges.append({"id": "e-tool-2", "source": "tool-2", "target": "llm-1"})
-    return {"nodes": nodes, "edges": edges}
+        edges.append({"id": "e-tool-2", "source": "tool-2", "target": "llm-1", "sourceHandle": "tool", "targetHandle": "tools"})
+    return {"schema_version": 2, "nodes": nodes, "edges": edges}
 
 
 class TestEndToEndToolCollection:
     """Slice 4: Full path from graph build to NodeLLM._collect_tools."""
-
-    def test_assign_tool_handles_produces_correct_edges(self):
-        """_assign_tool_handles produces edges with both sourceHandle and targetHandle."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [{"id": "e1", "source": "fetch-1", "target": "llm-1"}]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'handle_fetch_output'
-        assert edges[0]['targetHandle'] == 'handle-tool-definition-0'
 
     def test_propagation_populates_llm_inputs(self):
         """Dispatcher propagation correctly populates LLM node inputs from fetch output."""
@@ -130,13 +117,13 @@ class TestEndToEndToolCollection:
 
 class TestNodeToolGraphWiring:
 
-    def test_assign_node_tool_handles_uses_schema_output_and_variadic_target(self):
+    @pytest.mark.parametrize("bad_handle", ["wrong", "handle-tool-definition", None])
+    def test_invalid_tool_output_is_refused_instead_of_rewritten(self, bad_handle):
+        from magic_agents.spec import GraphValidationError
         graph = _node_tool_graph()
-        _assign_tool_handles(graph["nodes"], graph["edges"])
-
-        tool_edge = next(edge for edge in graph["edges"] if edge["source"] == "tool-1")
-        assert tool_edge["sourceHandle"] == "handle-tool-definition"
-        assert tool_edge["targetHandle"] == "handle-tool-definition-0"
+        graph["edges"][-1]["sourceHandle"] = bad_handle
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT"):
+            build(graph, message="hello")
 
     def test_build_instantiates_node_tool(self):
         graph = build(_node_tool_graph(), message="hello")
@@ -145,29 +132,16 @@ class TestNodeToolGraphWiring:
 
     def test_multiple_node_tools_fan_into_one_llm(self):
         graph_data = _node_tool_graph(two_tools=True)
-        _assign_tool_handles(graph_data["nodes"], graph_data["edges"])
-
-        tool_edges = [edge for edge in graph_data["edges"] if edge["source"].startswith("tool-")]
-        assert [edge["targetHandle"] for edge in tool_edges] == [
-            "handle-tool-definition-0",
-            "handle-tool-definition-1",
+        built = build(graph_data, message="hello")
+        tool_edges = [edge for edge in built.edges if edge.source.startswith("tool-")]
+        assert [(edge.source, edge.sourceHandle, edge.targetHandle) for edge in tool_edges] == [
+            ("tool-1", "handle-tool-definition", "handle-tool-definition-0"),
+            ("tool-2", "handle-tool-definition", "handle-tool-definition-1"),
         ]
+
 
 class TestCustomFetchOutputHandle:
     """Slice 5: Custom fetch output handle propagation."""
-
-    def test_custom_output_handle_in_edge(self):
-        """_assign_tool_handles uses custom data.handles.output for sourceHandle."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com",
-                      "handles": {"output": "handle-custom-fetch"}}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [{"id": "e1", "source": "fetch-1", "target": "llm-1"}]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'handle-custom-fetch'
 
     def test_custom_output_handle_propagation(self):
         """Custom output handle propagates correctly through dispatcher."""
@@ -210,26 +184,6 @@ class TestCustomFetchOutputHandle:
 
 class TestMultipleToolInputs:
     """Slice 6: Multiple tool inputs to single LLM node."""
-
-    def test_multiple_fetch_tools_assign_unique_handles(self):
-        """Two tool_mode fetch nodes → one LLM get unique targetHandles and correct sourceHandles."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com/tool1"}},
-            {"id": "fetch-2", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com/tool2"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [
-            {"id": "e1", "source": "fetch-1", "target": "llm-1"},
-            {"id": "e2", "source": "fetch-2", "target": "llm-1"},
-        ]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['targetHandle'] == 'handle-tool-definition-0'
-        assert edges[0]['sourceHandle'] == 'handle_fetch_output'
-        assert edges[1]['targetHandle'] == 'handle-tool-definition-1'
-        assert edges[1]['sourceHandle'] == 'handle_fetch_output'
 
     def test_multiple_tools_collected_by_llm(self):
         """After propagation, _collect_tools returns both tool schemas and callables."""
@@ -353,102 +307,6 @@ class TestMultipleToolInputs:
             assert "execute_python" in tool_functions
 
         asyncio.run(_test())
-
-
-class TestAssignToolHandlesOverwritesWrongValues:
-    """Regression: _assign_tool_handles MUST overwrite wrong frontend sourceHandle values."""
-
-    def test_overwrites_wrong_fetch_sourcehandle(self):
-        """Backend normalization is authoritative: wrong JSON sourceHandle is overwritten."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [
-            {"id": "e1", "source": "fetch-1", "target": "llm-1",
-             "sourceHandle": "handle-tool-definition"}  # WRONG! NodeFetch outputs on handle_fetch_output
-        ]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'handle_fetch_output'
-
-    def test_preserves_correct_custom_fetch_sourcehandle(self):
-        """When fetch node has custom handles.output, sourceHandle uses that value."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com",
-                      "handles": {"output": "my-custom-handle"}}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [{"id": "e1", "source": "fetch-1", "target": "llm-1",
-                  "sourceHandle": "wrong-handle"}]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'my-custom-handle'
-
-    def test_python_exec_sourcehandle_is_handle_tool_definition(self):
-        """Python_exec edges get sourceHandle=handle-tool-definition (correct default)."""
-        nodes = [
-            {"id": "py-1", "type": ModelAgentFlowTypesModel.PYTHON_EXEC,
-             "data": {}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [{"id": "e1", "source": "py-1", "target": "llm-1",
-                  "sourceHandle": "wrong-handle"}]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'handle-tool-definition'
-
-    def test_overwrites_even_when_json_has_handle_tool_definition_for_fetch(self):
-        """Critical regression: JSON may have handle-tool-definition for fetch, must be overwritten."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com"}},
-            {"id": "fetch-2", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [
-            {"id": "e1", "source": "fetch-1", "target": "llm-1",
-             "sourceHandle": "handle-tool-definition"},  # WRONG - deep_research.json bug
-            {"id": "e2", "source": "fetch-2", "target": "llm-1",
-             "sourceHandle": "handle-tool-definition"},  # WRONG
-        ]
-        _assign_tool_handles(nodes, edges)
-
-        assert edges[0]['sourceHandle'] == 'handle_fetch_output'
-        assert edges[1]['sourceHandle'] == 'handle_fetch_output'
-        assert edges[0]['targetHandle'] == 'handle-tool-definition-0'
-        assert edges[1]['targetHandle'] == 'handle-tool-definition-1'
-
-    def test_propagation_works_after_overwrite(self):
-        """After _assign_tool_handles overwrites wrong sourceHandle, propagation succeeds."""
-        nodes = [
-            {"id": "fetch-1", "type": ModelAgentFlowTypesModel.FETCH,
-             "data": {"tool_mode": True, "url": "https://api.example.com"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges_dict = [
-            {"id": "e1", "source": "fetch-1", "target": "llm-1",
-             "sourceHandle": "handle-tool-definition"}  # WRONG
-        ]
-        _assign_tool_handles(nodes, edges_dict)
-
-        edges = [EdgeNodeModel(**edges_dict[0])]
-        mock_nodes = {"fetch-1": _make_mock_fetch_node(), "llm-1": _make_mock_llm_node()}
-        dispatcher = GraphEventDispatcher(mock_nodes, edges)
-
-        async def _test():
-            outputs = mock_nodes["fetch-1"].outputs
-            await dispatcher.propagate_outputs("fetch-1", outputs)
-
-            assert "handle-tool-definition-0" in mock_nodes["llm-1"].inputs
-
-        asyncio.run(_test())
-
-
-# ─── PythonExecToolWrapper: Dual-param tool schema ───────────────────
 
 
 class TestPythonExecToolWrapper:
@@ -592,27 +450,42 @@ class TestTwoPythonExecNodesDistinctToolNames:
 # Task 4.9: PythonExec edge wiring with custom tool_name
 # ═══════════════════════════════════════════════════════════════════════
 
-class TestPythonExecEdgeWiringCustomToolName:
-    """PythonExec edge wiring with custom tool_name propagates through _assign_tool_handles."""
 
-    def test_assign_tool_handles_python_exec_with_custom_name(self):
-        """PythonExec node with tool_name wired to LLM propagates through _assign_tool_handles."""
-        nodes = [
-            {"id": "py-1", "type": ModelAgentFlowTypesModel.PYTHON_EXEC,
-             "data": {"tool_name": "analyze"}},
-            {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM},
-        ]
-        edges = [{"id": "e1", "source": "py-1", "target": "llm-1"}]
-        _assign_tool_handles(nodes, edges)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tool_slots_follow_edge_order_per_consumer_without_rewriting_the_graph(reverse):
+    from copy import deepcopy
 
-        assert edges[0]['sourceHandle'] == 'handle-tool-definition'
-        assert edges[0]['targetHandle'] == 'handle-tool-definition-0'
+    spec = _node_tool_graph(two_tools=True)
+    spec["nodes"].append({"id": "llm-2", "type": "llm"})
+    for edge in list(spec["edges"]):
+        if edge["source"] != "tool-1":
+            spec["edges"].append({**edge, "id": edge["id"] + "-second", "target": "llm-2"})
+    if reverse:
+        spec["edges"].reverse()
+    original = deepcopy(spec)
+    graph = build(spec, message="hello")
+    assert spec == original
+    slots = {edge.id: edge.targetHandle for edge in graph.edges if edge.source.startswith("tool-")}
+    assert slots == {
+        "e-tool": f"handle-tool-definition-{int(reverse)}",
+        "e-tool-2": f"handle-tool-definition-{int(not reverse)}",
+        "e-tool-2-second": "handle-tool-definition-0",
+    }
 
-# ═══════════════════════════════════════════════════════════════════════
-# Task 4.7: task_executor passthrough in non-streaming mode
-# ═══════════════════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════════════════
-# Task 4.12: Tool manifest injection verification
-# ═══════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("field, port", [
+    ("sourceHandle", None), ("sourceHandle", "handle-tool-definition"),
+    ("targetHandle", None), ("targetHandle", "handle-tool-definition-0"),
+    ("targetHandle", "tools/0"),
+])
+def test_tool_edge_requires_explicit_public_ports(field, port):
+    from magic_agents.spec import GraphValidationError
 
+    spec = _node_tool_graph()
+    edge = spec["edges"][-1]
+    if port is None:
+        del edge[field]
+    else:
+        edge[field] = port
+    with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*e-tool"):
+        build(spec, message="hello")

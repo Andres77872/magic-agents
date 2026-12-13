@@ -80,6 +80,7 @@ class TestConditionalDefaultHandle:
     async def test_condition_takes_precedence_over_default(self):
         """Test that valid condition result takes precedence over default."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "nodes": [
@@ -89,21 +90,21 @@ class TestConditionalDefaultHandle:
                     "default_handle": "fallback",
                     "output_handles": ["normal", "fallback"]
                 }},
-                {"id": "send_normal", "type": "send_message", "data": {"message": "", "json_extras": "NORMAL_PATH"}},
-                {"id": "send_fallback", "type": "send_message", "data": {"message": "", "json_extras": "FALLBACK_PATH"}},
+                {"id": "send_normal", "type": "send_message", "data": {"message": "NORMAL_PATH"}},
+                {"id": "send_fallback", "type": "send_message", "data": {"message": "FALLBACK_PATH"}},
                 {"id": "end", "type": "end"}
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond", 
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_normal", 
-                 "sourceHandle": "normal", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "normal", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_fallback", 
-                 "sourceHandle": "fallback", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "fallback", "targetHandle": "extra"},
                 {"id": "e4", "source": "send_normal", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e5", "source": "send_fallback", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"}
+                 "sourceHandle": "message", "targetHandle": "input"}
             ]
         }
         
@@ -135,6 +136,7 @@ class TestConditionalFanOut:
     async def test_fan_out_non_selected_bypassed(self):
         """Test that non-selected branch targets are bypassed."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "nodes": [
@@ -143,28 +145,28 @@ class TestConditionalFanOut:
                     "condition": "{{ 'single' }}",  # Select single, not multi
                     "output_handles": ["multi", "single"]
                 }},
-                {"id": "send_multi_1", "type": "send_message", "data": {"message": "", "json_extras": "MULTI_1"}},
-                {"id": "send_multi_2", "type": "send_message", "data": {"message": "", "json_extras": "MULTI_2"}},
-                {"id": "send_single", "type": "send_message", "data": {"message": "", "json_extras": "SINGLE"}},
+                {"id": "send_multi_1", "type": "send_message", "data": {"message": "MULTI_1"}},
+                {"id": "send_multi_2", "type": "send_message", "data": {"message": "MULTI_2"}},
+                {"id": "send_single", "type": "send_message", "data": {"message": "SINGLE"}},
                 {"id": "end", "type": "end"}
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond", 
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 # Fan-out on multi (should be bypassed)
                 {"id": "e2", "source": "cond", "target": "send_multi_1", 
-                 "sourceHandle": "multi", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "multi", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_multi_2", 
-                 "sourceHandle": "multi", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "multi", "targetHandle": "extra"},
                 # Single target (should execute)
                 {"id": "e4", "source": "cond", "target": "send_single", 
-                 "sourceHandle": "single", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "single", "targetHandle": "extra"},
                 {"id": "e5", "source": "send_multi_1", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e6", "source": "send_multi_2", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e7", "source": "send_single", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"}
+                 "sourceHandle": "message", "targetHandle": "input"}
             ]
         }
         
@@ -198,6 +200,7 @@ class TestGraphValidation:
     def test_validation_missing_conditional_edge_is_an_error(self):
         """Test that missing edges for declared handles produces warning."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "nodes": [
@@ -206,22 +209,22 @@ class TestGraphValidation:
                     "condition": "{{ 'yes' }}",
                     "output_handles": ["yes", "no", "maybe"]  # 'maybe' has no edge
                 }},
-                {"id": "send_yes", "type": "send_message", "data": {"message": "", "json_extras": "YES"}},
-                {"id": "send_no", "type": "send_message", "data": {"message": "", "json_extras": "NO"}},
+                {"id": "send_yes", "type": "send_message", "data": {"message": "YES"}},
+                {"id": "send_no", "type": "send_message", "data": {"message": "NO"}},
                 {"id": "end", "type": "end"}
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond", 
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_yes", 
-                 "sourceHandle": "yes", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "yes", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_no", 
-                 "sourceHandle": "no", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "no", "targetHandle": "extra"},
                 # Note: no edge for 'maybe'
                 {"id": "e4", "source": "send_yes", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e5", "source": "send_no", "target": "end", 
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"}
+                 "sourceHandle": "message", "targetHandle": "input"}
             ]
         }
         
@@ -236,6 +239,7 @@ class TestGraphValidation:
     def test_validation_invalid_jinja2_at_build_time(self):
         """Test that invalid Jinja2 is caught at build time."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "nodes": [
@@ -247,9 +251,9 @@ class TestGraphValidation:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond", 
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "end", 
-                 "sourceHandle": "yes", "targetHandle": "handle_flow_input"}
+                 "sourceHandle": "yes", "targetHandle": "input"}
             ]
         }
         

@@ -56,8 +56,7 @@ class HookNodeModel(BaseNodeModel):
     )
 
     lifecycle_event: Optional[Literal["onStart", "onError", "onFinish", "onCancel", "onDeliver"]] = None
-    target_node_id: Optional[str] = None
-    target_node_ids: Optional[list[str]] = None
+    target_node_ids: list[str] = Field(default_factory=list, max_length=128)
     failure_policy: Literal["preserve", "fail"] = "preserve"
 
     @model_validator(mode='after')
@@ -74,7 +73,4 @@ class HookNodeModel(BaseNodeModel):
     @property
     def target_ids(self):
         from magic_agents.hooks.target_binding import hook_target_ids
-        data = {'target_node_id': self.target_node_id}
-        if 'target_node_ids' in self.model_fields_set:
-            data['target_node_ids'] = self.target_node_ids
-        return hook_target_ids(data)
+        return hook_target_ids({'target_node_ids': self.target_node_ids})

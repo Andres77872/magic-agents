@@ -84,6 +84,7 @@ class TestLoopSimpleIteration:
     async def test_loop_simple_iteration(self):
         """Loop over [1,2,3] → 3 iterations, aggregation correct."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -96,24 +97,24 @@ class TestLoopSimpleIteration:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Results: {{ handle_parser_input | join(', ') }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e7", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -140,6 +141,7 @@ class TestLoopSimpleIteration:
     async def test_loop_empty_list(self):
         """Empty list [] → zero iterations, empty aggregation, post-loop still runs."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -152,24 +154,24 @@ class TestLoopSimpleIteration:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Count: {{ handle_parser_input | length }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "EMPTY_DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "EMPTY_DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e7", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -194,6 +196,7 @@ class TestLoopSimpleIteration:
     async def test_loop_post_loop_execution(self):
         """Post-loop node receives aggregation from loop's handle_end."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -210,17 +213,17 @@ class TestLoopSimpleIteration:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "aggregate",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "aggregate", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -242,6 +245,7 @@ class TestLoopStaticPhase:
     async def test_loop_static_phase_before_iteration(self):
         """Static nodes (text, parser) execute before loop iterations begin."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -258,17 +262,17 @@ class TestLoopStaticPhase:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "static_parser",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e3", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e4", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e5", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e6", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
 
@@ -291,6 +295,7 @@ class TestLoopConditionalBypass:
     async def test_loop_conditional_bypass_skips_loop(self):
         """Conditional that bypasses loop → loop skipped, fallback path executed."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -304,26 +309,26 @@ class TestLoopConditionalBypass:
                 {"id": "transform", "type": "parser", "data": {
                     "text": "item: {{ handle_parser_input }}"
                 }},
-                {"id": "fallback", "type": "send_message", "data": {"message": "", "json_extras": "FALLBACK"}},
+                {"id": "fallback", "type": "send_message", "data": {"message": "FALLBACK"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "list_text",
-                 "sourceHandle": "run_loop", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "run_loop", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "fallback",
-                 "sourceHandle": "skip_loop", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "skip_loop", "targetHandle": "extra"},
                 {"id": "e4", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e5", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
                 {"id": "e8", "source": "fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -354,6 +359,7 @@ class TestLoopConditionalBypass:
         should also be bypassed.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -367,7 +373,7 @@ class TestLoopConditionalBypass:
                 {"id": "transform", "type": "parser", "data": {
                     "text": "item: {{ handle_parser_input }}"
                 }},
-                {"id": "fallback", "type": "send_message", "data": {"message": "", "json_extras": "FALLBACK"}},
+                {"id": "fallback", "type": "send_message", "data": {"message": "FALLBACK"}},
                 {"id": "post_format", "type": "parser", "data": {
                     "text": "Post-loop: {{ handle_parser_input | length }} items"
                 }},
@@ -375,23 +381,23 @@ class TestLoopConditionalBypass:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "list_text",
-                 "sourceHandle": "run_loop", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "run_loop", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "fallback",
-                 "sourceHandle": "skip_loop", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "skip_loop", "targetHandle": "extra"},
                 {"id": "e4", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e5", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "loop", "target": "post_format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e8", "source": "post_format", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e9", "source": "fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -423,6 +429,7 @@ class TestLoopConditionalBypass:
         Post-loop nodes should also be bypassed.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -436,7 +443,7 @@ class TestLoopConditionalBypass:
                 {"id": "transform", "type": "parser", "data": {
                     "text": "item: {{ handle_parser_input }}"
                 }},
-                {"id": "fallback", "type": "send_message", "data": {"message": "", "json_extras": "NO_LIST"}},
+                {"id": "fallback", "type": "send_message", "data": {"message": "NO_LIST"}},
                 {"id": "post_format", "type": "parser", "data": {
                     "text": "Post: {{ handle_parser_input }}"
                 }},
@@ -444,23 +451,23 @@ class TestLoopConditionalBypass:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "list_text",
-                 "sourceHandle": "use_list", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "use_list", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "fallback",
-                 "sourceHandle": "skip_list", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "skip_list", "targetHandle": "extra"},
                 {"id": "e4", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e5", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "loop", "target": "post_format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e8", "source": "post_format", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e9", "source": "fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -487,6 +494,7 @@ class TestLoopConditionalBypass:
 def _counting_loop_graph(item_count: int, loop_data: dict) -> dict:
     items = list(range(item_count))
     return {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -503,17 +511,17 @@ def _counting_loop_graph(item_count: int, loop_data: dict) -> dict:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "format", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -564,6 +572,7 @@ class TestMultipleLoopNodes:
     async def test_a_loop_fed_by_another_loop_iterates_too(self):
         """Two loops in one graph: loop2 iterates over loop1's aggregation, item by item."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -585,23 +594,23 @@ class TestMultipleLoopNodes:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list1",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list1", "target": "loop1",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop1", "target": "transform1",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform1", "target": "loop1",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop1", "target": "list2",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "list2", "target": "loop2",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e7", "source": "loop2", "target": "transform2",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e8", "source": "transform2", "target": "loop2",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e9", "source": "loop2", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
 
@@ -640,6 +649,7 @@ class TestConditionalInsideLoop:
         the iteration phase. The executor must skip such conditionals in the static phase.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -659,16 +669,16 @@ class TestConditionalInsideLoop:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Results: {{ handle_parser_input | join(' | ') }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "cond",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 # Conditional branches
                 {"id": "e4", "source": "cond", "target": "parser_yes",
                  "sourceHandle": "yes_item", "targetHandle": "handle_parser_input"},
@@ -676,16 +686,16 @@ class TestConditionalInsideLoop:
                  "sourceHandle": "no_item", "targetHandle": "handle_parser_input"},
                 # Both branches feed back to loop
                 {"id": "e6", "source": "parser_yes", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "parser_no", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 # Post-loop
                 {"id": "e8", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e9", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e10", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -742,6 +752,7 @@ class TestConditionalInsideLoop:
         If both branches execute, the conditional is meaningless.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -761,30 +772,30 @@ class TestConditionalInsideLoop:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Results: {{ handle_parser_input | join(' | ') }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "cond",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "cond", "target": "parser_yes",
                  "sourceHandle": "yes_item", "targetHandle": "handle_parser_input"},
                 {"id": "e5", "source": "cond", "target": "parser_no",
                  "sourceHandle": "no_item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "parser_yes", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "parser_no", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e8", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e9", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e10", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -818,7 +829,7 @@ class TestConditionalInsideLoop:
         )
 
         # Verify data flow through the observer's graph-end summary.
-        # The send_message node with message="" only outputs json_extras ("DONE"),
+        # The send_message node outputs its configured text ("DONE"),
         # so we check the format node's output to verify correct routing.
         assert debug_summary, "graph-end debug summary must be present"
         node_infos = {n["node_id"]: n for n in debug_summary.get("nodes", [])}
@@ -853,6 +864,7 @@ class TestConditionalInsideLoop:
         parser_yes MUST be bypassed and parser_no MUST execute.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -872,30 +884,30 @@ class TestConditionalInsideLoop:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Results: {{ handle_parser_input | join(' | ') }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "cond",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "cond", "target": "parser_yes",
                  "sourceHandle": "yes_item", "targetHandle": "handle_parser_input"},
                 {"id": "e5", "source": "cond", "target": "parser_no",
                  "sourceHandle": "no_item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "parser_yes", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "parser_no", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e8", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e9", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e10", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -961,6 +973,7 @@ class TestConditionalControlsLoop:
         This test verifies the run_loop path.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -977,31 +990,31 @@ class TestConditionalControlsLoop:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Count: {{ handle_parser_input | length }}"
                 }},
-                {"id": "fallback", "type": "send_message", "data": {"message": "", "json_extras": "SKIPPED"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "LOOP_DONE"}},
+                {"id": "fallback", "type": "send_message", "data": {"message": "SKIPPED"}},
+                {"id": "send", "type": "send_message", "data": {"message": "LOOP_DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "list_text",
-                 "sourceHandle": "run_loop", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "run_loop", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "fallback",
-                 "sourceHandle": "skip_loop", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "skip_loop", "targetHandle": "extra"},
                 {"id": "e4", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e5", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e8", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e9", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e10", "source": "fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -1031,6 +1044,7 @@ class TestConditionalControlsLoop:
     async def test_conditional_before_loop_skip_path(self):
         """Same graph as above but condition selects skip_loop → loop bypassed."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -1047,28 +1061,28 @@ class TestConditionalControlsLoop:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Count: {{ handle_parser_input | length }}"
                 }},
-                {"id": "fallback", "type": "send_message", "data": {"message": "", "json_extras": "SKIPPED"}},
+                {"id": "fallback", "type": "send_message", "data": {"message": "SKIPPED"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "list_text",
-                 "sourceHandle": "run_loop", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "run_loop", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "fallback",
-                 "sourceHandle": "skip_loop", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "skip_loop", "targetHandle": "extra"},
                 {"id": "e4", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e5", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e7", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e8", "source": "format", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e9", "source": "fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -1106,6 +1120,7 @@ class TestLoopEdgeAwareConvergence:
     @pytest.mark.asyncio
     async def test_static_conditional_branches_can_converge_before_loop(self):
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -1128,27 +1143,27 @@ class TestLoopEdgeAwareConvergence:
             ],
             "edges": [
                 {"id": "s1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "s2", "source": "cond", "target": "yes",
-                 "sourceHandle": "yes", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "yes", "targetHandle": "input"},
                 {"id": "s3", "source": "cond", "target": "no",
-                 "sourceHandle": "no", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "no", "targetHandle": "input"},
                 {"id": "s4", "source": "yes", "target": "merge",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_parser_input_active"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_active"},
                 {"id": "s5", "source": "no", "target": "merge",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_parser_input_inactive"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_inactive"},
                 {"id": "s6", "source": "merge", "target": "static_end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "s7", "source": "input", "target": "items",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "s8", "source": "items", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "s9", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "s10", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "s11", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
 
@@ -1159,7 +1174,7 @@ class TestLoopEdgeAwareConvergence:
         assert "merge" in executed
         assert "no" in bypassed
         assert "merge" not in bypassed
-        # The variable is only written out, so it is text (version 1 wrote the parsed list's repr).
+        # The variable is only written out, so preserve the text.
         assert graph.nodes["static_end"].inputs["handle_flow_input"] == '["selected"]'
         assert graph.nodes["end"].inputs["handle_flow_input"]
         assert summary["executed_nodes"] == len(graph.nodes) - 1
@@ -1169,6 +1184,7 @@ class TestLoopEdgeAwareConvergence:
     @pytest.mark.asyncio
     async def test_iteration_conditional_branches_can_converge_before_feedback(self):
         agt = {
+            "schema_version": 2,
             "type": "graph", "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
@@ -1186,23 +1202,23 @@ class TestLoopEdgeAwareConvergence:
             ],
             "edges": [
                 {"id": "i1", "source": "input", "target": "items",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "i2", "source": "items", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "i3", "source": "loop", "target": "cond",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_input"},
+                 "sourceHandle": "item", "targetHandle": "input"},
                 {"id": "i4", "source": "cond", "target": "yes",
                  "sourceHandle": "yes", "targetHandle": "handle_parser_input"},
                 {"id": "i5", "source": "cond", "target": "no",
                  "sourceHandle": "no", "targetHandle": "handle_parser_input"},
                 {"id": "i6", "source": "yes", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_active"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_active"},
                 {"id": "i7", "source": "no", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_inactive"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_inactive"},
                 {"id": "i8", "source": "merge", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "i9", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
 
@@ -1215,6 +1231,7 @@ class TestLoopEdgeAwareConvergence:
     @pytest.mark.asyncio
     async def test_post_loop_conditional_branches_can_converge(self):
         agt = {
+            "schema_version": 2,
             "type": "graph", "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
@@ -1233,25 +1250,25 @@ class TestLoopEdgeAwareConvergence:
             ],
             "edges": [
                 {"id": "p1", "source": "input", "target": "items",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "p2", "source": "items", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "p3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "p4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "p5", "source": "loop", "target": "cond",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
                 {"id": "p6", "source": "cond", "target": "yes",
                  "sourceHandle": "yes", "targetHandle": "handle_parser_input"},
                 {"id": "p7", "source": "cond", "target": "no",
                  "sourceHandle": "no", "targetHandle": "handle_parser_input"},
                 {"id": "p8", "source": "yes", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_active"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_active"},
                 {"id": "p9", "source": "no", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_inactive"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_inactive"},
                 {"id": "p10", "source": "merge", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -1271,6 +1288,7 @@ class TestLoopEdgeAwareConvergence:
                 yield  # pragma: no cover - keeps this an async generator
 
         agt = {
+            "schema_version": 2,
             "type": "graph", "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
@@ -1281,15 +1299,15 @@ class TestLoopEdgeAwareConvergence:
             ],
             "edges": [
                 {"id": "f1", "source": "input", "target": "items",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "f2", "source": "items", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "f3", "source": "loop", "target": "fail",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "f4", "source": "fail", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "f5", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
         graph = build(agt, message="route")
@@ -1337,4 +1355,3 @@ class TestLoopHelperFunctions:
         assert content["progress"] == 10.0
         assert content["item_preview"] == "item_a"
         assert content["elapsed_ms"] == 100.0
-

@@ -11,14 +11,12 @@ Emit a static text payload into the graph.
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
 | in | `input` | ANY | one edge |
 | out | `text` | TEXT |  |
-
-Version 1 field aliases, rejected in version 2: `content` → `text`.
 
 ## Default output
 
@@ -26,7 +24,7 @@ Version 1 field aliases, rejected in version 2: `content` → `text`.
 
 ## Important behavior
 
-- resolves content from `text` or `content`
+- emits the value of `text`
 - yields exactly one static output
 - ignores runtime inputs; use `parser` if the output must depend on upstream data
 

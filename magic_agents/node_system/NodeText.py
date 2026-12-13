@@ -10,16 +10,16 @@ logger = logging.getLogger(__name__)
 
 class NodeText(Node):
     """
-    Text node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    Text node.
+
     """
-    # Default output handle name - can be overridden by JSON data.handles
+    # Default output handle name
     DEFAULT_OUTPUT_HANDLE = 'handle_text_output'
 
     def __init__(self, data: TextNodeModel, handles: Optional[dict] = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self._text = data.text
-        # Allow JSON to override handle names
+        self._text = data.text or ""
+
         handles = handles or {}
         self.OUTPUT_HANDLE = handles.get('output', handles.get('text', self.DEFAULT_OUTPUT_HANDLE))
 
@@ -52,5 +52,4 @@ register_node(NodeDefinition(
     outputs=(
         Port(NodeText.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The text.', rename=('output', 'text'), name='text'),
     ),
-    field_aliases={'content': 'text'},
 ))

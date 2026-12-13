@@ -16,7 +16,7 @@ NodeMemory is a **new first-class node** (`memory` type), **not** an upgrade to 
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -235,6 +235,7 @@ Override output to `handle_user_message` for zero-config downstream:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "memory-1", "type": "memory", "data": {"memory_entries": []}},
@@ -242,9 +243,9 @@ Override output to `handle_user_message` for zero-config downstream:
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "memory-1", "sourceHandle": "handle_user_message", "targetHandle": "handle_memory_input"},
-    {"source": "memory-1", "target": "chat", "sourceHandle": "handle_memory_output", "targetHandle": "handle_user_message"},
-    {"source": "chat", "target": "end", "sourceHandle": "handle_chat_output", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "memory-1", "sourceHandle": "message", "targetHandle": "input"},
+    {"source": "memory-1", "target": "chat", "sourceHandle": "output", "targetHandle": "message"},
+    {"source": "chat", "target": "end", "sourceHandle": "chat", "targetHandle": "input"}
   ]
 }
 ```
@@ -255,6 +256,7 @@ Distinct handles prevent competing-edge race:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "codex", "type": "codex", "data": {"codex_entries": []}},
@@ -264,11 +266,11 @@ Distinct handles prevent competing-edge race:
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "codex", "sourceHandle": "handle_user_message", "targetHandle": "handle_codex_input"},
-    {"source": "codex", "target": "memory-1", "sourceHandle": "handle_user_message", "targetHandle": "handle_memory_input"},
-    {"source": "client", "target": "memory-1", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "memory-1", "target": "chat", "sourceHandle": "handle_memory_output", "targetHandle": "handle_user_message"},
-    {"source": "chat", "target": "end", "sourceHandle": "handle_chat_output", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "codex", "sourceHandle": "message", "targetHandle": "input"},
+    {"source": "codex", "target": "memory-1", "sourceHandle": "output", "targetHandle": "input"},
+    {"source": "client", "target": "memory-1", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "memory-1", "target": "chat", "sourceHandle": "output", "targetHandle": "message"},
+    {"source": "chat", "target": "end", "sourceHandle": "chat", "targetHandle": "input"}
   ]
 }
 ```

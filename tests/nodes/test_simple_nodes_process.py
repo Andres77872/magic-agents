@@ -20,6 +20,9 @@ from magic_agents.node_system.NodeText import NodeText
 from magic_agents.node_system.NodeUserInput import NodeUserInput
 
 
+FILE = {"name": "file.txt", "mime_type": "text/plain", "data": "data:text/plain;base64,SGVsbG8="}
+
+
 async def collect_business_events(node, chat_log=None):
     events = [
         event
@@ -56,7 +59,7 @@ async def test_user_input_emits_message_files_images_extras_and_sets_session():
     node = NodeUserInput(
         data=UserInputNodeModel(
             text="hello",
-            files=["file.txt"],
+            files=[FILE],
             images=["image.png"],
             extras={"locale": "en"},
             session_id="thread-1",
@@ -71,35 +74,16 @@ async def test_user_input_emits_message_files_images_extras_and_sets_session():
     assert chat_log.id_thread == "thread-1"
     assert [(event["type"], event["content"]["content"]) for event in events] == [
         ("handle_user_message", "hello"),
-        ("handle_user_files", ["file.txt"]),
+        ("handle_user_files", [FILE]),
         ("handle_user_images", ["image.png"]),
         ("handle_client_extras", {"locale": "en"}),
         ("handle_user_history", [{"role": "user", "content": "earlier"}]),
     ]
 
 
-@pytest.mark.asyncio
-async def test_user_input_normalizes_scalar_files_and_images_before_emitting():
-    model = UserInputNodeModel(
-        text="hello",
-        files="file.txt",
-        images={"url": "image.png"},
-    )
-    node = NodeUserInput(data=model, node_id="input-scalars")
-
-    events = await collect_business_events(node)
-
-    assert model.files == ["file.txt"]
-    assert model.images == [{"url": "image.png"}]
-    assert [(event["type"], event["content"]["content"]) for event in events] == [
-        ("handle_user_message", "hello"),
-        ("handle_user_files", ["file.txt"]),
-        ("handle_user_images", [{"url": "image.png"}]),
-        # No extras in the request and no default: Extras still fires, with {}.
-        ("handle_client_extras", {}),
-        # No conversation given to build(): History still fires, with [].
-        ("handle_user_history", []),
-    ]
+def test_user_input_media_requires_lists():
+    with pytest.raises(ValueError, match="valid list"):
+        UserInputNodeModel(files="file.txt", images={"url": "image.png"})
 
 
 @pytest.mark.asyncio
@@ -151,27 +135,15 @@ async def test_user_input_configured_session_does_not_replace_existing_thread():
     assert chat_log.id_thread == "backend-thread"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["content", "message"])
-async def test_user_input_text_aliases_emit_the_aliased_value(alias):
-    node = create_node(
-        {
-            "id": f"input-{alias}",
-            "type": ModelAgentFlowTypesModel.USER_INPUT,
-            "data": {alias: "aliased input"},
-        },
-        load_chat=None,
-    )
-
-    events = await collect_business_events(node)
-
-    assert [(event["type"], event["content"]["content"]) for event in events] == [
-        ("handle_user_message", "aliased input"),
-        ("handle_user_files", None),
-        ("handle_user_images", None),
-        ("handle_client_extras", {}),
-        ("handle_user_history", []),
-    ]
+@pytest.mark.parametrize("kind, field", [
+    ("user_input", "content"), ("user_input", "message"), ("text", "content"),
+    ("parser", "content"), ("parser", "template"), ("send_message", "content"),
+    ("send_message", "extras"), ("send_message", "json_extras"), ("llm", "json_mode"), ("llm", "max_output_tokens"),
+    ("fetch", "endpoint"), ("fetch", "query"), ("fetch", "body"), ("fetch", "json_body"),
+])
+def test_node_models_reject_aliases(kind, field):
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        create_node({"id": "n", "type": kind, "data": {field: "value"}}, load_chat=None)
 
 
 @pytest.mark.asyncio
@@ -200,7 +172,7 @@ async def test_user_input_custom_handles_are_used_for_each_output():
             "type": ModelAgentFlowTypesModel.USER_INPUT,
             "data": {
                 "text": "hello",
-                "files": ["file.txt"],
+                "files": [FILE],
                 "images": ["image.png"],
                 "extras": {"locale": "en"},
                 "handles": {
@@ -219,7 +191,7 @@ async def test_user_input_custom_handles_are_used_for_each_output():
 
     assert [(event["type"], event["content"]["content"]) for event in events] == [
         ("custom-message", "hello"),
-        ("custom-files", ["file.txt"]),
+        ("custom-files", [FILE]),
         ("custom-images", ["image.png"]),
         ("custom-extras", {"locale": "en"}),
         ("custom-history", []),
@@ -233,29 +205,6 @@ async def test_parser_node_parses_a_listed_variable_before_rendering_template():
         node_id="parser-1",
     )
     node.inputs["handle_parser_input"] = '{"name": "Ada"}'
-
-    events = await collect_business_events(node)
-
-    assert events == [
-        {
-            "type": "handle_parser_output",
-            "content": {"node": "NodeParser", "content": "Name=Ada"},
-        }
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["content", "template"])
-async def test_parser_template_aliases_render_routed_input(alias):
-    node = create_node(
-        {
-            "id": f"parser-{alias}",
-            "type": ModelAgentFlowTypesModel.PARSER,
-            "data": {alias: "Name={{ arbitrary_input.name }}", "parse_json": ["arbitrary_input"]},
-        },
-        load_chat=None,
-    )
-    node.inputs["arbitrary_input"] = '{"name": "Ada"}'
 
     events = await collect_business_events(node)
 
@@ -297,7 +246,7 @@ async def test_parser_without_template_emits_empty_string():
 @pytest.mark.asyncio
 async def test_send_message_emits_stream_and_routing_events_with_extras():
     node = NodeSendMessage(
-        data=SendMessageNodeModel(message="visible message", json_extras="legacy fallback"),
+        data=SendMessageNodeModel(message="visible message"),
         node_id="send-1",
     )
     node.inputs[node.INPUT_HANDLE_SEND_EXTRA] = '{"source": "test"}'
@@ -319,64 +268,16 @@ async def test_send_message_emits_stream_and_routing_events_with_extras():
 
 
 @pytest.mark.asyncio
-async def test_send_message_uses_json_extras_as_legacy_content_fallback():
-    node = NodeSendMessage(
-        data=SendMessageNodeModel(message="", json_extras="legacy content"),
-        node_id="send-legacy",
-    )
-
+async def test_send_message_does_not_treat_input_metadata_as_visible_text():
+    node = NodeSendMessage(data=SendMessageNodeModel(message=""), node_id="send")
+    node.inputs[node.INPUT_HANDLE_SEND_EXTRA] = {"private": "metadata"}
     events = await collect_events(node)
-    chunks = [
-        event["content"]["content"]
-        for event in events
-        if event["type"] in {"content", "handle_message_output"}
-        and hasattr(event["content"]["content"], "choices")
-        and event["content"]["content"].choices[0].delta.content == "legacy content"
-    ]
-
+    chunks = [event["content"]["content"] for event in events
+              if event["type"] in {"content", "handle_message_output"}]
     assert len(chunks) == 2
-    assert [chunk.choices[0].delta.content for chunk in chunks] == [
-        "legacy content",
-        "legacy content",
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "node_data",
-    [
-        {"content": "content alias"},
-        {"extras": "extras alias"},
-    ],
-)
-async def test_send_message_content_aliases_emit_stream_and_route_events(node_data):
-    node = create_node(
-        {
-            "id": "send-alias",
-            "type": ModelAgentFlowTypesModel.SEND_MESSAGE,
-            "data": node_data,
-        },
-        load_chat=None,
-    )
-    expected = next(iter(node_data.values()))
-
-    events = await collect_events(node)
-    business_events = [
-        event
-        for event in events
-        if event["type"] in {"content", "handle_message_output"}
-        and hasattr(event["content"]["content"], "choices")
-        and event["content"]["content"].choices[0].delta.content == expected
-    ]
-
-    assert [event["type"] for event in business_events] == [
-        "content",
-        "handle_message_output",
-    ]
-    assert [
-        event["content"]["content"].choices[0].delta.content
-        for event in business_events
-    ] == [expected, expected]
+    for chunk in chunks:
+        assert chunk.choices[0].delta.content == ""
+        assert chunk.extras == {"private": "metadata"}
 
 
 @pytest.mark.asyncio
@@ -396,27 +297,6 @@ async def test_end_node_emits_terminal_handle():
                     choices=[ChoiceModel()],
                 ),
             },
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_text_content_alias_emits_aliased_value():
-    node = create_node(
-        {
-            "id": "text-content",
-            "type": ModelAgentFlowTypesModel.TEXT,
-            "data": {"content": "aliased text"},
-        },
-        load_chat=None,
-    )
-
-    events = await collect_business_events(node)
-
-    assert events == [
-        {
-            "type": "handle_text_output",
-            "content": {"node": "NodeText", "content": "aliased text"},
         }
     ]
 

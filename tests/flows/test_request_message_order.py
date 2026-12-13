@@ -128,9 +128,10 @@ async def test_files_of_the_current_turn_stay_right_before_its_message(monkeypat
     spec = chat_graph({'custom_messages': [{'role': 'system', 'content': 'S'}]})
     spec['edges'].append(edge('e-files', 'ask', 'files', 'chat', 'files'))
     wire, _ = await run_once(monkeypatch, spec, message='now', history_messages=HISTORY,
-                             files=[{'text': 'file text'}])
+                             files=[{'name': 'file.txt', 'mime_type': 'text/plain',
+                                     'data': 'data:text/plain;base64,ZmlsZSB0ZXh0'}])
     assert sent(wire.requests[0]) == [('system', 'S'), ('user', 'u1'), ('assistant', 'a1'), ('user', 'u2'),
-                                      ('assistant', 'a2'), ('user', 'file text'), ('user', 'now')]
+                                      ('assistant', 'a2'), ('user', 'Attached file: file.txt\n\nfile text'), ('user', 'now')]
 
 
 async def test_only_the_system_role_moves(monkeypatch):
@@ -258,11 +259,11 @@ async def test_a_custom_nodes_chat_puts_its_system_message_before_the_history_it
                                       ('user', 'u2'), ('assistant', 'a2'), ('user', 'now')]
 
 
-# ── the Magic Worlds adventure chat, a version 1 graph ───────────────────
+# ── the Magic Worlds adventure chat, an authored v2 graph ───────────────────
 #
-# tests/fixtures/consumers/magic_worlds_adventure_chat.json is magic-worlds-api's
-# src/agent_graphs/runtime/adventure_chat.v2.json (mw-adventure-chat-v2), byte for
-# byte. Its three llms take the conversation from chat nodes whose system prompt
+# tests/fixtures/consumers/magic_worlds_adventure_chat.json is a v2 fixture
+# based on the original mw-adventure-chat-v2 consumer. Its three llms take the
+# conversation from chat nodes whose system prompt
 # is a custom message: the read-card planner (role ``preflight``), the game master
 # (``primary``, with the read-card context on its system input) and the turn
 # metadata (``metadata``: the game master's chat, its own instructions on its

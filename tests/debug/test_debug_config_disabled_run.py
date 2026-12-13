@@ -33,22 +33,23 @@ class _Outcome(FlowHooks):
 
 def _graph(debug_config):
     return {
+        'schema_version': 2,
         'type': 'chat',
         'debug': True,
         'debug_config': debug_config,
         'nodes': [
             {'id': 'user-1', 'type': 'user_input', 'data': {}},
             {'id': 'text-1', 'type': 'text', 'data': {'text': 'hello'}},
-            {'id': 'send-1', 'type': 'send_message', 'data': {'json_extras': 'DONE'}},
+            {'id': 'send-1', 'type': 'send_message', 'data': {'message': 'DONE'}},
             {'id': 'end-1', 'type': 'end'},
         ],
         'edges': [
             {'id': 'e1', 'source': 'user-1', 'target': 'text-1',
-             'sourceHandle': 'handle_user_message', 'targetHandle': 'input'},
+             'sourceHandle': 'message', 'targetHandle': 'input'},
             {'id': 'e2', 'source': 'text-1', 'target': 'send-1',
-             'sourceHandle': 'handle_text_output', 'targetHandle': 'handle_send_extra'},
+             'sourceHandle': 'text', 'targetHandle': 'extra'},
             {'id': 'e3', 'source': 'send-1', 'target': 'end-1',
-             'sourceHandle': 'handle_message_output', 'targetHandle': 'input'},
+             'sourceHandle': 'message', 'targetHandle': 'input'},
         ],
     }
 

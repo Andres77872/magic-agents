@@ -8,17 +8,17 @@ from magic_agents.agt_flow import build, run_agent
 
 
 def _child():
-    return {'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'memory', 'type': 'memory'}, {'id': 'end', 'type': 'end'}],
-            'edges': [{'id': 'a', 'source': 'input', 'target': 'memory', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_memory_input'},
-                      {'id': 'b', 'source': 'memory', 'target': 'end', 'sourceHandle': 'handle_memory_output', 'targetHandle': 'handle_flow_input'}]}
+    return {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'memory', 'type': 'memory'}, {'id': 'end', 'type': 'end'}],
+            'edges': [{'id': 'a', 'source': 'input', 'target': 'memory', 'sourceHandle': 'message', 'targetHandle': 'input'},
+                      {'id': 'b', 'source': 'memory', 'target': 'end', 'sourceHandle': 'output', 'targetHandle': 'input'}]}
 
 
 @pytest.mark.asyncio
 async def test_duplicate_nested_ids_use_path_dependencies_and_vector_scope():
-    graph = {'nodes': [{'id': 'input', 'type': 'user_input'},
-                       {'id': 'left', 'type': 'inner', 'data': {'magic_flow': _child()}},
-                       {'id': 'right', 'type': 'inner', 'data': {'magic_flow': _child()}}],
-             'edges': [{'id': side, 'source': 'input', 'target': side, 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'} for side in ['left', 'right']]}
+    graph = {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'},
+                       {'id': 'left', 'type': 'inner', 'data': {'forward_streams': True, 'flow': _child()}},
+                       {'id': 'right', 'type': 'inner', 'data': {'forward_streams': True, 'flow': _child()}}],
+             'edges': [{'id': side, 'source': 'input', 'target': side, 'sourceHandle': 'message', 'targetHandle': 'input'} for side in ['left', 'right']]}
     embedding = SimpleNamespace(llm=SimpleNamespace(async_embedding=AsyncMock(return_value=SimpleNamespace(data=[SimpleNamespace(embedding=[1.0])]))))
     stores = {side: SimpleNamespace(search=AsyncMock(return_value=[])) for side in ['left', 'right']}
     deps = {(side, 'memory'): {'vector_db': stores[side], 'embedding_client': embedding} for side in stores}

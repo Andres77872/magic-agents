@@ -20,7 +20,7 @@ from magic_agents.util.coordination_validation import require_valid_coordination
 
 
 def graph():
-    return {'type': 'graph', 'coordination': {'enabled': True, 'allowedParticipants': ['a', 'b']},
+    return {'schema_version': 2, 'type': 'graph', 'coordination': {'enabled': True, 'allowedParticipants': ['a', 'b']},
         'nodes': [{'id': name, 'type': 'llm', 'data': {}} for name in ('a', 'b')] + [
             {'id': 'hook-' + name, 'type': 'hook', 'data': {'hook_mode': 'messages',
                 'target_node_ids': [name], 'messaging_by_target': {name: {
@@ -72,7 +72,7 @@ def test_db_engine_cannot_silently_run_in_memory():
 
 
 def snapshot():
-    definition = {'nodes': [], 'edges': []}
+    definition = {'schema_version': 2, 'nodes': [], 'edges': []}
     return ExecutionSnapshot(identity=ExecutionIdentity(run_id='run-1', root_execution_id='exec-1',
         conversation_id='conversation-1'), graph_definition=definition,
         graph_digest=hashlib.sha256(canonical_bytes(definition)).hexdigest(),

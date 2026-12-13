@@ -4,7 +4,6 @@ HANDLE_VOID = 'handle-void'
 HANDLE_USER_MESSAGE_CONTEXT = 'handle-user-message-context'
 
 # System event types - these are special types for execution flow control
-# JSON can override these on a per-node basis via data.handles
 SYSTEM_EVENT_STREAMING = 'content'  # Default type for streaming content to user
 # The model's reasoning as it streams (an llm's reasoning_stream output); never
 # part of a 'content' event.

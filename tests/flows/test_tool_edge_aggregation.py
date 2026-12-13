@@ -10,7 +10,7 @@ from magic_agents.node_system.NodeLLM import NodeLLM
 from magic_agents.util.graph_validator import validate_edge_fan_in_compatibility, validate_edge_target_handles
 
 
-TOOL_GRAPH = {'type': 'chat',
+TOOL_GRAPH = {'schema_version': 2, 'type': 'chat',
  'timeout': 90,
  'debug': True,
  'debug_config': {'redact_sensitive': True,
@@ -24,7 +24,6 @@ TOOL_GRAPH = {'type': 'chat',
                      'temperature': 0,
                      'max_tokens': 900,
                      'iterate': True,
-                     'handles': {'tool_prefix': 'tools/'},
                      'agent_config': {'max_iterations': 10,
                                       'wall_clock_timeout': 75,
                                       'per_tool_timeout': 15,
@@ -47,8 +46,7 @@ TOOL_GRAPH = {'type': 'chat',
                                          'additionalProperties': False},
                      'safety_mode': 'subprocess',
                      'timeout': 15,
-                     'max_output_chars': 12000,
-                     'handles': {'output': 'python-callable'}}},
+                     'max_output_chars': 12000}},
            {'id': 'quote',
             'type': 'inner',
             'data': {'tool_mode': True,
@@ -62,64 +60,59 @@ TOOL_GRAPH = {'type': 'chat',
                                          'required': ['quantity', 'unit_price', 'fee'],
                                          'additionalProperties': False},
                      'tool_timeout': 10,
-                     'handles': {'tool': 'quote-callable'},
-                     'magic_flow': {'type': 'graph',
+                     'flow': {'schema_version': 2, 'type': 'graph',
                                     'timeout': 5,
                                     'nodes': [{'id': 'child-input',
                                                'type': 'user_input',
                                                'data': {},
-                                               'position': {'x': 0, 'y': 0}},
+                                               'ui': {'position': {'x': 0, 'y': 0}}},
                                               {'id': 'calculate',
                                                'type': 'parser',
-                                               'data': {'text': '{{ {"subtotal": request.quantity '
+                                               'data': {'parse_json': ['request'], 'text': '{{ {"subtotal": request.quantity '
                                                                 '* request.unit_price, "total": '
                                                                 'request.quantity * '
                                                                 'request.unit_price + request.fee} '
                                                                 '| tojson }}'},
-                                               'position': {'x': 300, 'y': 0}},
+                                               'ui': {'position': {'x': 300, 'y': 0}}},
                                               {'id': 'child-end',
                                                'type': 'end',
                                                'data': {},
-                                               'position': {'x': 600, 'y': 0}}],
+                                               'ui': {'position': {'x': 600, 'y': 0}}}],
                                     'edges': [{'id': 'child-input-handle_user_message-calculate-request',
                                                'source': 'child-input',
-                                               'sourceHandle': 'handle_user_message',
+                                               'sourceHandle': 'message',
                                                'target': 'calculate',
                                                'targetHandle': 'request'},
                                               {'id': 'calculate-handle_parser_output-child-end-handle_flow_input',
                                                'source': 'calculate',
-                                               'sourceHandle': 'handle_parser_output',
+                                               'sourceHandle': 'text',
                                                'target': 'child-end',
-                                               'targetHandle': 'handle_flow_input'}]}}}],
+                                               'targetHandle': 'input'}]}}}],
  'edges': [{'id': 'llm-handle_generated_content-end-handle_flow_input',
             'source': 'llm',
-            'sourceHandle': 'handle_generated_content',
+            'sourceHandle': 'content',
             'target': 'end',
-            'targetHandle': 'handle_flow_input'},
+            'targetHandle': 'input'},
            {'id': 'python-python-callable-llm-tools/definition-0',
             'source': 'python',
-            'sourceHandle': 'python-callable',
+            'sourceHandle': 'tool',
             'target': 'llm',
-            'targetHandle': 'tools/definition-0'},
+            'targetHandle': 'tools'},
            {'id': 'quote-quote-callable-llm-tools/definition-0',
             'source': 'quote',
-            'sourceHandle': 'quote-callable',
+            'sourceHandle': 'tool',
             'target': 'llm',
-            'targetHandle': 'tools/definition-0'}]}
+            'targetHandle': 'tools'}]}
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('prefix', ['handle-tool-', 'tools/'])
 @pytest.mark.parametrize('reverse', [False, True])
-async def test_real_tool_edges_on_one_slot_are_collected_and_executable(monkeypatch, prefix, reverse):
+async def test_real_tool_edges_on_one_slot_are_collected_and_executable(monkeypatch, reverse):
     definition = copy.deepcopy(TOOL_GRAPH)
     # Exercise real source nodes, graph-tool factory and dispatcher while keeping
     # provider nondeterminism outside this routing regression.
-    definition['nodes'] = [n for n in definition['nodes'] if n['id'] not in {'client','chat','system'}]
-    definition['edges'] = [e for e in definition['edges'] if e['source'] in {'python','quote','llm'}]
-    for node in definition['nodes']:
-        if node['id'] == 'llm': node['data']['handles']['tool_prefix'] = prefix
-    for edge in definition['edges']:
-        if edge['target'] == 'llm': edge['targetHandle'] = prefix+'definition-0'
+    definition['nodes'].append({'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test'}})
+    definition['edges'].append({'id': 'client', 'source': 'client', 'sourceHandle': 'client',
+                                'target': 'llm', 'targetHandle': 'client'})
     if reverse: definition['edges'].reverse()
     observed = {}
     async def process(self, chat_log):
@@ -131,9 +124,9 @@ async def test_real_tool_edges_on_one_slot_are_collected_and_executable(monkeypa
         yield self.yield_static(json.dumps(observed['graph']), content_type=self.OUTPUT_HANDLE_GENERATED)
     monkeypatch.setattr(NodeLLM,'process',process)
     graph = build(definition,message='test')
-    errors = validate_edge_fan_in_compatibility(graph.nodes,graph.edges,mode='strict')
+    errors = validate_edge_fan_in_compatibility(graph.nodes,graph.edges)
     assert not errors, errors
-    assert not validate_edge_target_handles(graph.nodes, graph.edges, mode='strict')
+    assert not validate_edge_target_handles(graph.nodes, graph.edges)
     events = [e async for e in execute_graph_reactive(graph)]
     failures = [e for e in events if e.get('type')=='debug' and e.get('content',{}).get('error_type')]
     assert not failures, failures
@@ -142,18 +135,21 @@ async def test_real_tool_edges_on_one_slot_are_collected_and_executable(monkeypa
 
 @pytest.mark.asyncio
 async def test_repeated_edge_and_bypass_do_not_duplicate_or_invent_tools():
-    definition={'nodes':[{'id':'llm','type':'llm','data':{'handles':{'tool_prefix':'tools/'}}},
+    definition={'schema_version': 2, 'nodes':[{'id':'llm','type':'llm','data':{}},
         {'id':'one','type':'node_tool','data':{'tool':{'type':'function','function':{'name':'one','description':'Tool one','parameters':{'type':'object','properties':{}}}}}},
         {'id':'two','type':'node_tool','data':{'tool':{'type':'function','function':{'name':'two','description':'Tool two','parameters':{'type':'object','properties':{}}}}}}],
-        'edges':[{'id':'one','source':'one','target':'llm','sourceHandle':'handle-tool-definition','targetHandle':'tools/definition-0'},
-                 {'id':'two','source':'two','target':'llm','sourceHandle':'handle-tool-definition','targetHandle':'tools/definition-0'}]}
+        'edges':[{'id':'one','source':'one','target':'llm','sourceHandle':'tool','targetHandle':'tools'},
+                 {'id':'two','source':'two','target':'llm','sourceHandle':'tool','targetHandle':'tools'}]}
+    definition['nodes'].append({'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test'}})
+    definition['edges'].append({'id': 'client', 'source': 'client', 'sourceHandle': 'client',
+                                'target': 'llm', 'targetHandle': 'client'})
     definition['nodes'].extend([{'id':'input','type':'user_input','data':{}}, {'id':'end','type':'end','data':{}}])
-    definition['edges'].append({'id':'root','source':'input','target':'end','sourceHandle':'handle_user_message','targetHandle':'handle_flow_input'})
+    definition['edges'].append({'id':'root','source':'input','target':'end','sourceHandle':'message','targetHandle':'input'})
     graph=build(definition,message='test')
     dispatcher=GraphEventDispatcher(graph.nodes,graph.edges)
     one={'type':'function','function':{'name':'one','description':'Tool one','parameters':{'type':'object','properties':{}}}}
-    await dispatcher.dispatch_input('llm','tools/definition-0',one,edge_id='one')
-    await dispatcher.dispatch_input('llm','tools/definition-0',copy.deepcopy(one),edge_id='one')
+    await dispatcher.dispatch_input('llm','handle-tool-definition-0',one,edge_id='one')
+    await dispatcher.dispatch_input('llm','handle-tool-definition-0',copy.deepcopy(one),edge_id='one')
     await dispatcher.get_tracker('llm').receive_bypass(edge_id='two')
     schemas,_,_=await graph.nodes['llm']._collect_tools()
     assert schemas == [one]

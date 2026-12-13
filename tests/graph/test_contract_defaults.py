@@ -1,34 +1,26 @@
-"""
-Backward compatibility regression tests (Phase 4.5).
-
-Tests that:
-1. Existing graph JSON executes correctly without modification
-2. Handle-only edges continue to function (no sourcePort/targetPort)
-3. Handle strings resolve correctly via alias passthrough
-4. Rollback: mode="off" disables all new validation
-5. Graphs without contract_config still work (defaults applied)
-"""
+"""Default v2 graph wiring and internal port classification."""
 import pytest
 
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build
-from magic_agents.models.factory.AgentFlowModel import ContractConfig
 from magic_agents.util.handle_registry import is_valid_target_handle, is_valid_source_handle
 
 
-class TestBackwardCompatGraphExecution:
-    """Tests that existing graphs work without modification."""
+class TestGraphExecution:
+    """The canonical ports lower to working internal handles."""
 
     def test_minimal_graph_builds(self):
         """
         Minimal graph (input → end) must build correctly.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'end'},
+                {'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
 
@@ -38,19 +30,20 @@ class TestBackwardCompatGraphExecution:
         assert len(graph.nodes) >= 2
         assert len(graph.edges) >= 1
 
-    def test_graph_without_handles_builds(self):
+    def test_graph_without_edge_ids_builds(self):
         """
-        Graph without explicit handles must build with defaults.
+        The runtime supplies missing edge identifiers.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'text', 'type': 'text', 'data': {'text': 'hello'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'text'},
-                {'source': 'text', 'target': 'end'},
+                {'source': 'input', 'target': 'text', 'sourceHandle': 'message', 'targetHandle': 'input'},
+                {'source': 'text', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
 
@@ -65,14 +58,17 @@ class TestBackwardCompatGraphExecution:
         Graph with canonical handles must build correctly.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
+                {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'scripted'}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'id': 'e2', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'id': 'model', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'id': 'e2', 'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
         }
 
@@ -84,23 +80,23 @@ class TestBackwardCompatGraphExecution:
 
     def test_graph_without_contract_config_uses_defaults(self):
         """
-        Graph JSON without contract_config must use default (warn mode).
+        V2 graphs always receive a strict validation report.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'end'},
+                {'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
             # No contract_config field
         }
 
         graph = build(graph_json, message="test")
 
-        # Default mode is warn
-        assert graph.contract_config.mode == "warn"
+        assert graph.contract_report.mode == "strict"
         assert graph.contract_report is not None
 
     def test_complex_graph_with_multiple_node_types(self):
@@ -108,18 +104,21 @@ class TestBackwardCompatGraphExecution:
         Complex graph with LLM, Parser, Text, Conditional must build.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
+                {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'scripted'}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'parser', 'type': 'parser', 'data': {'text': '{{ handle_parser_input }}'}},
                 {'id': 'text', 'type': 'text', 'data': {'text': 'result'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'id': 'e2', 'source': 'llm', 'target': 'parser', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_parser_input'},
-                {'id': 'e3', 'source': 'parser', 'target': 'text', 'sourceHandle': 'handle_parsed_content', 'targetHandle': 'handle_flow_input'},
-                {'id': 'e4', 'source': 'text', 'target': 'end', 'sourceHandle': 'handle_text_output', 'targetHandle': 'handle_flow_input'},
+                {'id': 'model', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'id': 'e2', 'source': 'llm', 'target': 'parser', 'sourceHandle': 'content', 'targetHandle': 'handle_parser_input'},
+                {'id': 'e3', 'source': 'parser', 'target': 'text', 'sourceHandle': 'text', 'targetHandle': 'input'},
+                {'id': 'e4', 'source': 'text', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
 
@@ -137,14 +136,17 @@ class TestHandleOnlyEdgesWork:
         Graph with only handles (no ports anywhere) must build.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
+                {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'scripted'}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'id': 'e2', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'id': 'model', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'id': 'e2', 'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
             # No sourcePort/targetPort anywhere
         }
@@ -160,17 +162,13 @@ class TestHandleOnlyEdgesWork:
 
 
 class TestHandleResolution:
-    """Handle classification (signature: ``(handle, node_type)``).
-
-    Every handle is *accepted* in warn/shadow mode, so the returned reason is
-    what distinguishes canonical, dynamic and opaque handles.
-    """
+    """Classify known handles and reject unknown inputs."""
 
     @pytest.mark.parametrize(("handle", "node_type", "reason"), [
         ("handle_user_message", "llm", "Canonical input handle"),
         ("handle-client-provider", "llm", "Canonical input handle"),
         ("handle_flow_input", "text", "Canonical input handle"),
-        ("handle_parser_input", "parser", "Canonical input handle"),
+        ("variable", "parser", "Port family member"),
         ("handle-tool-definition-0", "llm", "Dynamic pattern handle"),
         ("handle-tool-definition-5", "llm", "Dynamic pattern handle"),
     ])
@@ -178,9 +176,9 @@ class TestHandleResolution:
         assert is_valid_target_handle(handle, node_type) == (True, reason)
 
     @pytest.mark.parametrize("handle", ["some_random_handle_xyz", "handle_tool_definition-0"])
-    def test_unknown_target_handles_pass_as_opaque_for_backward_compatibility(self, handle):
+    def test_unknown_target_handles_fail(self, handle):
         is_valid, reason = is_valid_target_handle(handle, "llm")
-        assert is_valid and reason.startswith("Opaque/legacy handle")
+        assert not is_valid and handle in reason
 
     @pytest.mark.parametrize(("handle", "node_type"), [
         ("handle_generated_content", "llm"),
@@ -192,37 +190,8 @@ class TestHandleResolution:
         assert is_valid and "Opaque" not in reason
 
 
-class TestRollbackMode:
-    """Tests for rollback path: mode="off" disables validation."""
-
-    def test_version_1_contract_config_is_dropped(self):
-        """
-        Graph JSON version 2 has no contract_config (validation always blocks);
-        the migration drops a version 1 graph's mode, so the default applies.
-        """
-        graph_json = {
-            'nodes': [
-                {'id': 'input', 'type': 'user_input', 'data': {}},
-                {'id': 'end', 'type': 'end', 'data': {}},
-            ],
-            'edges': [
-                {'source': 'input', 'target': 'end'},
-            ],
-            'contract_config': {'mode': 'off'},
-        }
-
-        graph = build(graph_json, message="test")
-
-        assert graph.contract_config.mode == "warn"
-        assert not graph.contract_config.is_off
-
-class TestContractConfigModes:
-    """Tests for ContractConfig mode behavior."""
-
-    def test_contract_config_from_dict(self):
-        """
-        ContractConfig must be constructible from dict.
-        """
-        config = ContractConfig(**{'mode': 'shadow', 'strict_runtime': False})
-
-        assert config.mode == "shadow"
+def test_authored_graph_cannot_disable_validation():
+    graph = {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'}],
+             'edges': [], 'contract_config': {'mode': 'off'}}
+    with pytest.raises(GraphValidationError, match="UNKNOWN_GRAPH_FIELD.*contract_config"):
+        build(graph, message="test")

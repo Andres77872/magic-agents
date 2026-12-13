@@ -7,9 +7,7 @@ the node gives none). Loading is recursive (a saved graph may reference
 others), each ``(ref, revision)`` is loaded once per build, and a reference
 cycle is an error naming the cycle.
 
-A loaded graph may be version 1: it is migrated with ``migrate_v1_to_v2`` and
-built through the same bridge as a version 1 top-level graph (the errors
-version 1 did not block on are tolerated inside it).
+Every referenced graph must use the same v2 format as the parent.
 
 build() is synchronous, so ``graphs`` is a synchronous callable. A loader that
 is asynchronous (a database) fetches every graph a spec needs first with
@@ -46,19 +44,16 @@ class ResolvedFlow(dict):
 
     It is the graph spec itself (a dict, version 2), placed in the node's
     ``data.flow`` so validation, lowering and the interface read it as they
-    read an embedded flow. ``ref`` and ``revision`` say where it came from;
-    ``migrated`` that it was a version 1 graph.
+    read an embedded flow. ``ref`` and ``revision`` say where it came from.
     """
 
-    def __init__(self, graph: Mapping, *, ref: str, revision: Revision = None, migrated: bool = False):
+    def __init__(self, graph: Mapping, *, ref: str, revision: Revision = None):
         super().__init__(graph)
         self.ref = ref
         self.revision = revision
-        self.migrated = migrated
 
     def __deepcopy__(self, memo):
-        return ResolvedFlow(copy.deepcopy(dict(self), memo), ref=self.ref, revision=self.revision,
-                            migrated=self.migrated)
+        return ResolvedFlow(copy.deepcopy(dict(self), memo), ref=self.ref, revision=self.revision)
 
 
 def ref_label(ref: Any, revision: Revision = None) -> str:
@@ -78,7 +73,7 @@ def inner_ref(node: Mapping) -> Optional[tuple]:
 
 
 def _has_refs(graph: Any) -> bool:
-    nodes = graph.get('nodes') if isinstance(graph, Mapping) else None
+    nodes = graph.get('nodes') if is_v2(graph) else None
     for node in nodes if isinstance(nodes, list) else ():
         if inner_ref(node) is not None:
             return True
@@ -96,8 +91,6 @@ class Expansion:
         self.errors: list[dict] = []
         # (ref, revision) -> the loaded version 2 graph, or None when it failed.
         self.graphs: dict[tuple, Optional[dict]] = {}
-        # Paths (tuples of inner node ids) of the loaded graphs that were version 1.
-        self.migrated_paths: set[tuple] = set()
         # Paths of inner nodes whose ref could not be loaded.
         self.unresolved_paths: set[tuple] = set()
         # (ref, revision) -> paths of the inner nodes that reference it.
@@ -126,7 +119,7 @@ def expand_refs(spec: Any, graphs: Optional[GraphResolver] = None) -> Expansion:
 
 
 def _expand(graph: Mapping, path: tuple, stack: tuple, graphs, expansion: Expansion) -> None:
-    nodes = graph.get('nodes')
+    nodes = graph.get('nodes') if is_v2(graph) else None
     for node in nodes if isinstance(nodes, list) else ():
         if not isinstance(node, dict) or node.get('type') != 'inner':
             continue
@@ -166,11 +159,8 @@ def _expand(graph: Mapping, path: tuple, stack: tuple, graphs, expansion: Expans
         if loaded is None:
             expansion.unresolved_paths.add(node_path)
             continue
-        graph_copy, migrated = loaded
-        resolved = ResolvedFlow(copy.deepcopy(graph_copy), ref=ref, revision=revision, migrated=migrated)
+        resolved = ResolvedFlow(copy.deepcopy(loaded), ref=ref, revision=revision)
         data['flow'] = resolved
-        if migrated:
-            expansion.migrated_paths.add(node_path)
         _expand(resolved, node_path, (*stack, reference), graphs, expansion)
 
 
@@ -206,10 +196,7 @@ def _load(graphs, ref, revision, node_id, node_path, expansion: Expansion):
                                      f"'{label}'; it must return a graph object.", node_path, node_id=node_id,
                       ref=ref, revision=revision)
         return None
-    if is_v2(result):
-        return copy.deepcopy(dict(result)), False
-    from magic_agents.spec.migrate import migrate_v1_to_v2
-    return migrate_v1_to_v2(result), True
+    return copy.deepcopy(dict(result))
 
 
 def _reason(exc: BaseException) -> str:
@@ -221,7 +208,7 @@ def _reason(exc: BaseException) -> str:
 def references(graph: Any, path: tuple = ()) -> list[tuple]:
     """Every ``(ref, revision, node path)`` of ``graph`` and of the flows it embeds or has loaded."""
     found = []
-    nodes = graph.get('nodes') if isinstance(graph, Mapping) else None
+    nodes = graph.get('nodes') if is_v2(graph) else None
     for node in nodes if isinstance(nodes, list) else ():
         if not isinstance(node, Mapping):
             continue
@@ -317,7 +304,6 @@ async def prefetch_graphs(spec: Any, loader: Callable[[str, Revision], Union[Any
     the loader cannot load (it raises or returns None) is left out: build()
     then reports it with its code. Cycles stop the walk (build() reports them).
     """
-    from magic_agents.spec.migrate import migrate_v1_to_v2
     loaded: dict[tuple, Mapping] = {}
     pending = [spec]
     seen: set = set()
@@ -336,5 +322,5 @@ async def prefetch_graphs(spec: Any, loader: Callable[[str, Revision], Union[Any
                 continue
             if isinstance(result, Mapping):
                 loaded[key] = result
-                pending.append(result if is_v2(result) else migrate_v1_to_v2(result))
+                pending.append(result)
     return MappingGraphResolver(loaded)

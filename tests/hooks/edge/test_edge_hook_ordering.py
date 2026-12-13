@@ -42,21 +42,21 @@ def make_graph(position, template=None, enabled=True):
     if position == "normal":
         message = "payload"
         edges = [
-            make_edge("input", "target", "handle_user_message", "handle_parser_input", True),
-            make_edge("target", "end", "handle_parser_output", "handle_flow_input"),
+            make_edge("input", "target", "message", "handle_parser_input", True),
+            make_edge("target", "end", "text", "input"),
         ]
     else:
         message = '["alpha", "beta"]'
         nodes.append({"id": "loop", "type": "loop"})
         edges = [
-            make_edge("input", "loop", "handle_user_message", "handle_list", position == "static"),
-            make_edge("loop", "target", "handle_item", "handle_parser_input", position == "item"),
-            make_edge("target", "loop", "handle_parser_output", "handle_loop", position == "feedback"),
-            make_edge("loop", "end", "handle_end", "handle_flow_input", position == "end"),
+            make_edge("input", "loop", "message", "list", position == "static"),
+            make_edge("loop", "target", "item", "handle_parser_input", position == "item"),
+            make_edge("target", "loop", "text", "loop", position == "feedback"),
+            make_edge("loop", "end", "end", "input", position == "end"),
         ]
     hooked_edge = next(edge for edge in edges if "hooks" in edge)
     hooked_edge["hooks"]["enabled"] = enabled
-    graph = build({"type": "graph", "debug": False, "timeout": 2, "nodes": nodes, "edges": edges}, message=message)
+    graph = build({"schema_version": 2, "type": "graph", "debug": False, "timeout": 2, "nodes": nodes, "edges": edges}, message=message)
     return graph, hooked_edge
 
 
@@ -67,7 +67,7 @@ def record_order(graph, hooked_edge):
     """
     timeline = []
     target = graph.nodes[hooked_edge["target"]]
-    target_handle = hooked_edge["targetHandle"]
+    target_handle = next(edge.targetHandle for edge in graph.edges if edge.id == hooked_edge["id"])
 
     class RecordingInputs(dict):
         def __setitem__(self, key, value):
@@ -410,6 +410,7 @@ async def test_ready_independent_branch_can_release_running_hook_after_wait_budg
 async def test_edge_hook_can_emit_through_its_context_object():
     """``ctx.emit`` is the same emitter as the module-level ``emit`` helper."""
     definition = {
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input'},
             {'id': 'hook', 'type': 'hook', 'data': {
@@ -418,7 +419,7 @@ async def test_edge_hook_can_emit_through_its_context_object():
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [{'id': 'edge', 'source': 'input', 'target': 'end',
-                   'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input',
+                   'sourceHandle': 'message', 'targetHandle': 'input',
                    'hooks': {'enabled': True, 'hook_node_id': 'hook'}}],
     }
     events = [event async for event in run_agent(build(definition, message='hello'))]

@@ -5,7 +5,6 @@ import importlib
 import logging
 import threading
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Union
 
 from magic_agents.registry.conditions import Condition
@@ -41,10 +40,8 @@ CATEGORIES: Mapping[str, str] = {
 # (never directly: it drives other nodes).
 CHILD_CALL_POLICIES = ('data', 'resource', 'orchestration')
 
-# Config-model fields no graph JSON version 2 may set on any node type: the
-# editor position (it belongs in the node's ``ui``) and version 1 handle
-# renames (a version 2 port has one name).
-V1_ONLY_FIELDS = frozenset({'position', 'handles'})
+# Position belongs in ui and routing uses the registry's fixed port names.
+INTERNAL_FIELDS = frozenset({'position', 'handles'})
 
 
 @dataclass(frozen=True)
@@ -82,13 +79,8 @@ class NodeMode:
         for key in ('inputs', 'outputs', 'input_families', 'output_families'):
             value = getattr(self, key)
             if value is not None:
-                data[key] = [item.to_json() for item in value if _is_v2(item)]
+                data[key] = [item.to_json() for item in value if isinstance(item, Port) or not item.internal]
         return data
-
-
-def _is_v2(item) -> bool:
-    """Whether a port or family is part of graph JSON version 2."""
-    return item.v2 if isinstance(item, Port) else not item.internal
 
 
 @dataclass(frozen=True)
@@ -114,7 +106,7 @@ def _unique(ports, kind: str, node_type: str):
 def _unique_v2_names(view: 'PortView', node_type: str) -> None:
     """Version 2 port names are unique per direction in every shape of the node."""
     for kind, ports in (('input', view.inputs), ('output', view.outputs)):
-        names = [port.name for port in ports if port.v2]
+        names = [port.name for port in ports]
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
             mode = f" (mode '{view.mode}')" if view.mode else ''
@@ -145,12 +137,9 @@ class NodeDefinition:
     constant: Optional[str] = None
     hook_target: bool = True  # a lifecycle Hook may target it
     child_call: str = 'data'
-    # Graph JSON version 1 field aliases, ``{alias: version 2 field}``. The
-    # version 1 migrator collapses them; a version 2 graph may not use them.
-    field_aliases: Mapping[str, str] = field(default_factory=dict)
     # Config-model fields a version 2 graph may not set: build() fills them,
     # or they have no effect.
-    v1_only_fields: tuple[str, ...] = ()
+    internal_fields: tuple[str, ...] = ()
     # Whether ``extra_data`` (options passed to the model provider) applies.
     extra_data: bool = False
     # derive_ports(data, view) -> view: the ports of a node whose ports depend
@@ -167,9 +156,8 @@ class NodeDefinition:
             raise ValueError(f"Node type '{self.type}': child_call must be one of {CHILD_CALL_POLICIES}")
         if not self.constant_name.isidentifier():
             raise ValueError(f"Node type '{self.type}': constant '{self.constant_name}' is not an identifier")
-        for key in ('inputs', 'outputs', 'input_families', 'output_families', 'modes', 'v1_only_fields'):
+        for key in ('inputs', 'outputs', 'input_families', 'output_families', 'modes', 'internal_fields'):
             object.__setattr__(self, key, tuple(getattr(self, key)))
-        object.__setattr__(self, 'field_aliases', MappingProxyType(dict(self.field_aliases)))
         for groups in [(self.inputs, self.outputs, self.input_families, self.output_families)] + [
                 (m.inputs or (), m.outputs or (), m.input_families or (), m.output_families or ()) for m in self.modes]:
             for kind, group in zip(('input', 'output', 'input family', 'output family'), groups):
@@ -201,7 +189,7 @@ class NodeDefinition:
         if self.config_model is None or not self.hook_target or self.child_call != 'data':
             return False
         shapes = [self._view(mode) for mode in (None, *self.modes)]
-        return any(not any(port.port == PortType.TOOL and port.alias_of is None for port in view.outputs)
+        return any(not any(port.port == PortType.TOOL for port in view.outputs)
                    for view in shapes)
 
     def policy_refusal(self, data: Any = None) -> Optional[str]:
@@ -224,12 +212,9 @@ class NodeDefinition:
 
     # ── graph JSON version 2 ─────────────────────────────────────────────
     def v2_ports(self, data: Any = None) -> PortView:
-        """The version 2 ports of a node with this config: version 1 aliases and
-        internal families left out."""
+        """Ports in the authored graph, excluding internal families."""
         view = self.ports_for(data)
-        return PortView(view.mode,
-                        tuple(port for port in view.inputs if port.v2),
-                        tuple(port for port in view.outputs if port.v2),
+        return PortView(view.mode, view.inputs, view.outputs,
                         tuple(family for family in view.input_families if not family.internal),
                         tuple(family for family in view.output_families if not family.internal))
 
@@ -257,7 +242,7 @@ class NodeDefinition:
         """The config fields a version 2 graph may set in ``data``."""
         if self.config_model is None:
             return frozenset()
-        excluded = set(V1_ONLY_FIELDS) | set(self.field_aliases) | set(self.v1_only_fields)
+        excluded = set(INTERNAL_FIELDS) | set(self.internal_fields)
         if not self.extra_data:
             excluded.add('extra_data')
         # A field with an alias is written in data by its alias (``interrupt``'s ``schema``).
@@ -301,7 +286,7 @@ class NodeDefinition:
     def tool_output(self, data: Any = None) -> Optional[Port]:
         """The output a tool provider emits its tool on in this config, or None."""
         view = self.ports_for(data)
-        return next((port for port in view.outputs if port.port == PortType.TOOL and port.alias_of is None), None)
+        return next((port for port in view.outputs if port.port == PortType.TOOL), None)
 
     # ── construction ─────────────────────────────────────────────────────
     def resolve_node_class(self) -> type:
@@ -314,9 +299,8 @@ class NodeDefinition:
                deps: Optional[Mapping[str, Any]] = None) -> Any:
         """Validate ``node['data']`` with the config model and construct the runtime node."""
         extra = {'debug': debug, 'node_id': node['id'], 'node_type': node['type']}
-        # Keep authored handle aliases intact for fresh invocation factories.
+        # Low-level node factories support explicit internal handles.
         node_data = dict(node.get('data', {}))
-        # JSON may rename handles via data.handles; the node constructor reads them.
         handles = node_data.pop('handles', None)
         if handles:
             extra['handles'] = handles
@@ -349,8 +333,8 @@ class NodeDefinition:
             'title': self.title,
             'category': self.category,
             'description': self.description,
-            'inputs': [port.to_json() for port in self.inputs if port.v2],
-            'outputs': [port.to_json() for port in self.outputs if port.v2],
+            'inputs': [port.to_json() for port in self.inputs],
+            'outputs': [port.to_json() for port in self.outputs],
             'input_families': [family.to_json() for family in self.input_families if not family.internal],
             'output_families': [family.to_json() for family in self.output_families if not family.internal],
             'modes': [mode.to_json() for mode in self.modes],

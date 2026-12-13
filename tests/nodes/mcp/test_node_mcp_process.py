@@ -236,7 +236,7 @@ def mcp_graph(servers):
         {"id": "e1", "source": "in", "sourceHandle": "message", "target": "llm", "targetHandle": "message"},
         {"id": "e2", "source": "model", "sourceHandle": "client", "target": "llm", "targetHandle": "client"},
         {"id": "e3", "source": "tools", "sourceHandle": "tool", "target": "llm", "targetHandle": "tools"},
-        {"id": "e4", "source": "llm", "sourceHandle": "content", "target": "out", "targetHandle": "input"},
+        {"id": "e4", "source": "llm", "sourceHandle": "stream", "target": "out", "targetHandle": "input"},
     ]}
 
 
@@ -253,18 +253,15 @@ def test_an_mcp_node_connects_to_exactly_one_server():
     assert validate_spec(mcp_graph([SERVER])) == []
 
 
-@pytest.mark.asyncio
-async def test_a_version_1_graph_with_two_servers_builds_and_the_node_fails_before_connecting():
-    graph = build({"nodes": [
+def test_multiple_servers_fail_at_build_before_connecting():
+    from magic_agents.spec import GraphValidationError
+
+    spec = {"schema_version": 2, "nodes": [
         {"id": "in", "type": "user_input"},
         {"id": "tools", "type": "mcp", "data": {"servers": [SERVER, {**SERVER, "command": "server2"}]}},
         {"id": "out", "type": "end"},
-    ], "edges": [{"id": "e", "source": "tools", "target": "out", "sourceHandle": "handle-tool-definition",
-                  "targetHandle": "handle_flow_input"}]}, message="hi")
-    node = graph.nodes["tools"]
-    results = []
-    with pytest.raises(ValueError, match="exactly 1 server"):
-        async for event in node.process([]):
-            results.append(event)
-    assert [event["content"]["error_type"] for event in results if event["type"] == "debug"] == ["ConfigurationError"]
+    ], "edges": [{"id": "e", "source": "tools", "target": "out", "sourceHandle": "tool",
+                  "targetHandle": "input"}]}
+    with pytest.raises(GraphValidationError, match="MCP_SERVER_COUNT"):
+        build(spec, message="hi")
     assert FakeSession.instances == []

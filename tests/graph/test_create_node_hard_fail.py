@@ -16,15 +16,15 @@ from magic_agents.node_system import (
 class TestCreateNodeHardFailsOnExtraFields:
     """create_node() MUST raise on extra/unknown fields (not return stubs)."""
 
-    def test_llm_node_with_model_field_succeeds(self):
-        """LLM node accepts 'model' as a runtime/logging field."""
+    def test_llm_node_with_model_field_fails(self):
+        """The Client selects the model."""
         node_def = {
             "id": "llm-bad",
             "type": ModelAgentFlowTypesModel.LLM,
             "data": {"model": "gpt-4"},
         }
-        node = create_node(node_def, load_chat=None)
-        assert isinstance(node, NodeLLM)
+        with pytest.raises(ValidationError, match="model"):
+            create_node(node_def, load_chat=None)
 
     def test_llm_node_with_extra_field_tool_inputs_raises(self):
         """LLM node with 'toolInputs' field raises ValidationError (not NodeEND stub)."""
@@ -101,36 +101,37 @@ class TestCreateNodeHardFailsOnExtraFields:
 class TestBuildHardFails:
     """build() MUST fail on invalid node configs (validation names them before create_node())."""
 
-    def test_build_accepts_llm_node_with_model_field(self):
-        """build() accepts LLM model metadata."""
+    def test_build_rejects_llm_node_with_model_field(self):
+        """build() rejects LLM model metadata."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "start", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "llm-bad", "type": ModelAgentFlowTypesModel.LLM, "data": {"model": "gpt-4"}},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "llm-bad"},
-                {"id": "e2", "source": "llm-bad", "target": "end"},
+                {"id": "model", "source": "client", "target": "llm-bad", "sourceHandle": "client", "targetHandle": "client"},
+                {"id": "e1", "source": "start", "target": "llm-bad", "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "e2", "source": "llm-bad", "target": "end", "sourceHandle": "content", "targetHandle": "input"},
             ],
         }
-        flow = build(graph_data, message="test")
-
-        assert flow is not None
-        assert "llm-bad" in flow.nodes
-        assert isinstance(flow.nodes["llm-bad"], NodeLLM)
+        with pytest.raises(GraphValidationError, match="UNKNOWN_DATA_FIELD.*model"):
+            build(graph_data, message="test")
 
     def test_build_raises_on_fetch_node_with_extra_field(self):
         """build() raises GraphValidationError naming the Fetch node's extra field."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
                 {"id": "start", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "fetch-bad", "type": ModelAgentFlowTypesModel.FETCH, "data": {"bogus": "x"}},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "fetch-bad"},
-                {"id": "e2", "source": "fetch-bad", "target": "end"},
+                {"id": "e1", "source": "start", "target": "fetch-bad", "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "fetch-bad", "target": "end", "sourceHandle": "response", "targetHandle": "input"},
             ],
         }
         with pytest.raises(GraphValidationError, match=r"\[UNKNOWN_DATA_FIELD\] Node 'fetch-bad' \(fetch\) has unknown data field 'bogus'"):
@@ -139,14 +140,15 @@ class TestBuildHardFails:
     def test_build_raises_on_unsupported_node_type(self):
         """build() raises ValueError for unsupported node type."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
                 {"id": "start", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "weird", "type": "alien_type"},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "weird"},
-                {"id": "e2", "source": "weird", "target": "end"},
+                {"id": "e1", "source": "start", "target": "weird", "sourceHandle": "message"},
+                {"id": "e2", "source": "weird", "target": "end", "targetHandle": "input"},
             ],
         }
         with pytest.raises(GraphValidationError, match=r"\[UNKNOWN_NODE_TYPE\] Node 'weird' has unknown type 'alien_type'"):
@@ -155,14 +157,17 @@ class TestBuildHardFails:
     def test_build_succeeds_with_clean_graph(self):
         """build() succeeds with a fully clean graph (no exceptions)."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "start", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "llm-1", "type": ModelAgentFlowTypesModel.LLM, "data": {"temperature": 0.7}},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "llm-1"},
-                {"id": "e2", "source": "llm-1", "target": "end"},
+                {"id": "model", "source": "client", "target": "llm-1", "sourceHandle": "client", "targetHandle": "client"},
+                {"id": "e1", "source": "start", "target": "llm-1", "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "e2", "source": "llm-1", "target": "end", "sourceHandle": "content", "targetHandle": "input"},
             ],
         }
         # Should not raise

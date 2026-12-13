@@ -11,14 +11,12 @@ Render a Jinja2 template against the node inputs. Templates render in a Jinja2 `
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
 | in | *variables* | ANY | names chosen by the graph; one value each (several edges only from exclusive routes) |
 | out | `text` | TEXT, or JSON with `port: JSON` | the rendered template; with `port: JSON`, the JSON value it renders |
-
-Version 1 field aliases, rejected in version 2: `content` → `text`, `template` → `text`.
 
 Template variables are input ports whose names the template chooses (`{{ topic }}` → input `topic`).
 
@@ -29,12 +27,8 @@ text is a JSON string). Its text is parsed as JSON first when:
   input, a conditional route, `fetch.response`, `llm.tool_calls`...), or
 - the variable is listed in `data.parse_json` (`"parse_json": ["facts"]`).
 
-A text that is not JSON stays the text. A version 1 graph parsed every
-variable; the migrator lists in `parse_json` the variables its template reads
-as JSON (anything but writing them out as they are: `{{ v.name }}`,
-`{% for x in v %}`, `{% if v %}`, `{{ v | tojson }}`), every variable when
-the template does not parse. A variable only written out is its text (version
-1 wrote a Python repr of the parsed value there).
+If parsing fails the text stays unchanged. List a variable in `parse_json`
+when a template reads structured data from text, for example `{{ v.name }}`.
 
 | Field | Default | Notes |
 | --- | --- | --- |

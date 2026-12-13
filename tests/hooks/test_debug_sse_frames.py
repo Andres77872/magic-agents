@@ -408,6 +408,7 @@ async def _run(graph):
 @pytest.mark.asyncio
 async def test_node_diagnostics_are_not_flagged_but_failure_echoes_are(monkeypatch):
     definition = {
+        "schema_version": 2,
         "nodes": [
             {"id": "input", "type": "user_input"},
             {"id": "route", "type": "conditional", "data": {
@@ -417,11 +418,11 @@ async def test_node_diagnostics_are_not_flagged_but_failure_echoes_are(monkeypat
             {"id": "end", "type": "end"},
         ],
         "edges": [
-            {"id": "1", "source": "input", "target": "route", "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
-            {"id": "2", "source": "route", "target": "a", "sourceHandle": "a", "targetHandle": "handle_send_extra"},
-            {"id": "3", "source": "route", "target": "b", "sourceHandle": "b", "targetHandle": "handle_send_extra"},
-            {"id": "4", "source": "a", "target": "end", "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
-            {"id": "5", "source": "b", "target": "end", "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+            {"id": "1", "source": "input", "target": "route", "sourceHandle": "message", "targetHandle": "input"},
+            {"id": "2", "source": "route", "target": "a", "sourceHandle": "a", "targetHandle": "extra"},
+            {"id": "3", "source": "route", "target": "b", "sourceHandle": "b", "targetHandle": "extra"},
+            {"id": "4", "source": "a", "target": "end", "sourceHandle": "message", "targetHandle": "input"},
+            {"id": "5", "source": "b", "target": "end", "sourceHandle": "message", "targetHandle": "input"},
         ],
     }
     graph = _graph(definition)

@@ -1,5 +1,4 @@
 """Nested JSON graphs retain host runtime services, history and custom handles."""
-import pytest
 
 from magic_agents.agt_flow import build, create_node
 from magic_agents.vector_storage import InMemoryVectorDB
@@ -7,28 +6,28 @@ from magic_agents.vector_storage import InMemoryVectorDB
 
 def _child_graph():
     return {
+        'schema_version': 2,
         'nodes': [
             {'id': 'child-input', 'type': 'user_input'},
             {'id': 'child-memory', 'type': 'memory'},
             {'id': 'child-chat', 'type': 'chat'},
             {'id': 'child-llm', 'type': 'llm'},
+            {'id': 'model', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test'}},
         ],
-        'edges': [],
+        'edges': [{'source': 'model', 'sourceHandle': 'client', 'target': 'child-llm', 'targetHandle': 'client'}],
     }
 
 
-@pytest.mark.parametrize('alias', ['magic_flow', 'flow', 'graph', 'subgraph'])
-@pytest.mark.parametrize('wrapped', [False, True])
-def test_inner_graph_inherits_host_dependencies_and_takes_history_by_wire(alias, wrapped):
-    child = _child_graph()
-    if wrapped:
-        child = {'type': 'graph', 'content': child}
-    definition = {
+def test_inner_graph_inherits_host_dependencies_and_takes_history_by_wire():
+    definition = {'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input'},
-            {'id': 'inner', 'type': 'inner', 'data': {alias: child}},
+            {'id': 'inner', 'type': 'inner', 'data': {'flow': _child_graph()}},
         ],
-        'edges': [],
+        'edges': [
+            {'source': 'input', 'sourceHandle': 'message', 'target': 'inner', 'targetHandle': 'input'},
+            {'source': 'input', 'sourceHandle': 'history', 'target': 'inner', 'targetHandle': 'history'},
+        ],
     }
     vector_db, embedding = InMemoryVectorDB(), object()
     history = [{'role': 'user', 'content': 'Remember the project context'}]
@@ -40,12 +39,11 @@ def test_inner_graph_inherits_host_dependencies_and_takes_history_by_wire(alias,
     assert memory._vector_db is vector_db
     assert memory._embedding_client is embedding
     assert memory._history_messages == history
-    # The run's conversation reaches a subgraph only through the inner node's history input, which the v1
-    # bridge wired from the chat input; nothing is given at build time.
+    # The child receives history only after the explicit history edge fires.
     assert nested.nodes['child-chat']._history_messages == []
     assert nested.nodes['child-llm']._history_messages == []
     assert [(e.source, e.sourceHandle, e.target, e.targetHandle) for e in graph.edges
-            if e.target == 'inner'] == [('input', 'handle_user_history', 'inner', 'handle_inner_history')]
+            if e.target == 'inner' and e.sourceHandle == 'handle_user_history'] == [('input', 'handle_user_history', 'inner', 'handle_inner_history')]
 
 
 def test_chat_factory_preserves_json_handle_overrides():

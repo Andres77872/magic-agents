@@ -3,7 +3,7 @@ Unit tests for the build() function in agt_flow.py.
 
 Tests cover:
 - Flat structure building
-- Nested content wrapper normalization
+- Nested content wrapper rejection
 - Message injection into USER_INPUT and CHAT nodes
 - Void sentinel node creation
 - END node auto-edge creation
@@ -13,6 +13,7 @@ Tests cover:
 import pytest
 from unittest.mock import patch
 
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build
 from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
 from magic_agents.models.factory.AgentFlowModel import AgentFlowModel
@@ -26,13 +27,14 @@ class TestBuildFlatStructure:
     def test_build_flat_structure_returns_agent_flow_model(self):
         """build() returns an AgentFlowModel with correct node count."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "ui", "target": "end"},
+                {"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="hello", load_chat=None)
@@ -43,12 +45,13 @@ class TestBuildFlatStructure:
     def test_build_flat_structure_preserves_graph_type(self):
         """build() preserves the graph type from input."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         result = build(agt, message="hello", load_chat=None)
         assert result.type == "chat"
@@ -56,6 +59,7 @@ class TestBuildFlatStructure:
     def test_build_flat_structure_with_text_node(self):
         """build() handles text nodes in flat structure."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -65,8 +69,8 @@ class TestBuildFlatStructure:
             ],
             "edges": [
                 {"id": "e1", "source": "ui", "target": "txt",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
-                {"id": "e2", "source": "txt", "target": "end"},
+                 "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "txt", "target": "end", "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="test", load_chat=None)
@@ -76,73 +80,23 @@ class TestBuildFlatStructure:
         assert txt_node.__class__.__name__ == "NodeText"
 
 
-class TestBuildNestedContentNormalization:
-    """Test build() normalizes nested content wrapper."""
-
-    def test_build_nested_content_normalization(self):
-        """build() extracts nodes/edges from content wrapper."""
-        agt = {
-            "type": "graph",
-            "debug": False,
-            "content": {
-                "nodes": [
-                    {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                    {"id": "end", "type": ModelAgentFlowTypesModel.END},
-                ],
-                "edges": [{"id": "e1", "source": "ui", "target": "end"}],
-            },
-        }
-        result = build(agt, message="hello", load_chat=None)
-        assert isinstance(result, AgentFlowModel)
-        assert len(result.nodes) == 3  # ui, end, void
-
-    def test_build_nested_preserves_top_level_properties(self):
-        """build() preserves additional top-level properties from nested structure."""
-        agt = {
-            "type": "graph",
-            "debug": True,
-            "custom_prop": "custom_value",
-            "content": {
-                "nodes": [
-                    {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                    {"id": "end", "type": ModelAgentFlowTypesModel.END},
-                ],
-                "edges": [{"id": "e1", "source": "ui", "target": "end"}],
-            },
-        }
-        result = build(agt, message="hello", load_chat=None)
-        assert result.debug is True
-
-    def test_build_flat_vs_nested_produce_same_structure(self):
-        """Flat and nested structures should produce equivalent graphs."""
-        flat = {
-            "type": "graph",
-            "nodes": [
-                {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                {"id": "end", "type": ModelAgentFlowTypesModel.END},
-            ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
-        }
-        nested = {
-            "type": "graph",
-            "content": {
-                "nodes": [
-                    {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                    {"id": "end", "type": ModelAgentFlowTypesModel.END},
-                ],
-                "edges": [{"id": "e1", "source": "ui", "target": "end"}],
-            },
-        }
-        flat_result = build(flat, message="hello", load_chat=None)
-        nested_result = build(nested, message="hello", load_chat=None)
-        # Both should have same number of nodes (including void)
-        assert len(flat_result.nodes) == len(nested_result.nodes)
+class TestBuildDocumentFormat:
+    @pytest.mark.parametrize("wrapper, code", [
+        ({}, "SCHEMA_VERSION"),
+        ({"schema_version": 1}, "SCHEMA_VERSION"),
+        ({"schema_version": 2, "nodes": [], "edges": []}, "UNKNOWN_GRAPH_FIELD"),
+    ])
+    def test_content_wrapper_cannot_bypass_flat_document_validation(self, wrapper, code):
+        graph = {"schema_version": 2, "nodes": [{"id": "ui", "type": "user_input"}], "edges": []}
+        with pytest.raises(GraphValidationError, match=code):
+            build({**wrapper, "content": graph}, message="hello")
 
     def test_build_resolves_env_placeholders_without_touching_runtime_templates(self, monkeypatch):
         """build() resolves {{env.*}} while preserving runtime placeholders."""
         monkeypatch.setenv("OPENAI_API_KEY", "resolved-openai-key")
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -166,8 +120,8 @@ class TestBuildNestedContentNormalization:
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "ui", "target": "txt"},
-                {"id": "e2", "source": "txt", "target": "end"},
+                {"id": "e1", "source": "ui", "target": "txt", "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "txt", "target": "end", "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -188,6 +142,7 @@ class TestBuildNestedContentNormalization:
         monkeypatch.setenv("SECRET_FOR_TEST", "server-secret")
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -200,8 +155,8 @@ class TestBuildNestedContentNormalization:
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "ui", "target": "txt"},
-                {"id": "e2", "source": "txt", "target": "end"},
+                {"id": "e1", "source": "ui", "target": "txt", "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "txt", "target": "end", "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -214,6 +169,7 @@ class TestBuildNestedContentNormalization:
         """MCP server URLs and headers may reference platform secrets."""
         monkeypatch.setenv("MCP_TOKEN_FOR_TEST", "mcp-token")
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -228,7 +184,7 @@ class TestBuildNestedContentNormalization:
                 },
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
 
         result = build(agt, message="hello", load_chat=None)
@@ -239,21 +195,20 @@ class TestBuildNestedContentNormalization:
         assert agt["nodes"][1]["data"]["servers"][0]["headers"]["Authorization"] == "Bearer {{env.MCP_TOKEN_FOR_TEST}}"
 
 
-    def test_build_wires_a_renamed_end_output_to_the_sink(self):
-        """END emits on its configured output; the automatic sink edge must use it."""
+    def test_build_rejects_renamed_end_output(self):
+        """The END output has one public name."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END, "data": {"handles": {"output": "done"}}},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
 
-        result = build(agt, message="hello", load_chat=None)
-
-        sink_edges = [edge for edge in result.edges if edge.source == "end"]
-        assert [edge.sourceHandle for edge in sink_edges] == ["done"]
+        with pytest.raises(GraphValidationError, match="UNKNOWN_DATA_FIELD.*handles"):
+            build(agt, message="hello")
 
 
 class TestBuildMessageInjection:
@@ -262,12 +217,13 @@ class TestBuildMessageInjection:
     def test_build_injects_message_into_user_input(self):
         """USER_INPUT node data has 'text' = message."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         result = build(agt, message="test message", load_chat=None)
         ui_node = result.nodes.get("ui")
@@ -281,17 +237,20 @@ class TestBuildMessageInjection:
         """``history_messages`` becomes the Chat base; an llm without a chat gets none (MA-04)."""
         history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "chat", "type": ModelAgentFlowTypesModel.CHAT, "data": {"messages_append_mode": True}},
                 {"id": "llm", "type": ModelAgentFlowTypesModel.LLM},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
+                {"id": "model", "source": "client", "target": "llm", "sourceHandle": "client", "targetHandle": "client"},
                 {"id": "e1", "source": "ui", "target": "chat",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "chat", "target": "end"},
+                 "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "e2", "source": "chat", "target": "end", "sourceHandle": "chat", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="now", load_chat=None, history_messages=history)
@@ -308,12 +267,13 @@ class TestBuildMessageInjection:
     def test_build_injects_images_into_user_input(self):
         """USER_INPUT node receives images list."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         images = ["img1.png", "img2.png"]
         result = build(agt, message="test", images=images, load_chat=None)
@@ -328,12 +288,13 @@ class TestBuildVoidSentinelNode:
     def test_build_creates_void_sentinel_node(self):
         """Graph has one extra void node."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         result = build(agt, message="hello", load_chat=None)
         # 2 user nodes + 1 void = 3
@@ -348,6 +309,7 @@ class TestBuildVoidSentinelNode:
     def test_build_auto_connects_end_nodes_to_void(self):
         """END nodes get auto-edge to void sentinel."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -355,8 +317,8 @@ class TestBuildVoidSentinelNode:
                 {"id": "end2", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "ui", "target": "end1"},
-                {"id": "e2", "source": "ui", "target": "end2"},
+                {"id": "e1", "source": "ui", "target": "end1", "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "ui", "target": "end2", "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="hello", load_chat=None)
@@ -373,24 +335,14 @@ class TestBuildVoidSentinelNode:
         # Like every other void edge; a None handle becomes void.inputs[None].
         assert all(e.targetHandle == HANDLE_VOID for e in void_edges)
 
-    def test_build_edges_without_target_handle_route_to_void(self):
-        """Edges without targetHandle get routed to void."""
+    def test_build_edges_must_specify_a_target_port(self):
         agt = {
-            "type": "graph",
-            "nodes": [
-                {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                {"id": "end", "type": ModelAgentFlowTypesModel.END},
-            ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "schema_version": 2,
+            "nodes": [{"id": "ui", "type": "user_input"}, {"id": "end", "type": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message"}],
         }
-        result = build(agt, message="hello", load_chat=None)
-        # The edge without targetHandle should be routed to void
-        void_id = [
-            nid for nid, n in result.nodes.items()
-            if isinstance(n, NodeVoid)
-        ][0]
-        void_edge = [e for e in result.edges if e.target == void_id and e.source == "ui"]
-        assert len(void_edge) == 1
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*targetHandle"):
+            build(agt, message="hello")
 
 
 class TestBuildValidationErrors:
@@ -399,6 +351,7 @@ class TestBuildValidationErrors:
     def test_build_preserves_validation_errors(self):
         """Invalid graph has _validation_errors populated."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 # Missing USER_INPUT node — should fail validation
@@ -406,7 +359,7 @@ class TestBuildValidationErrors:
                  "data": {"text": "hello"}},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "txt", "target": "end"}],
+            "edges": [{"id": "e1", "source": "txt", "target": "end", "sourceHandle": "text", "targetHandle": "input"}],
         }
         result = build(agt, message="hello", load_chat=None)
         assert result._validation_errors is not None
@@ -417,12 +370,13 @@ class TestBuildValidationErrors:
     def test_build_valid_graph_has_no_validation_errors(self):
         """Valid graph has no validation errors."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+            "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         result = build(agt, message="hello", load_chat=None)
         assert result._validation_errors is None
@@ -434,25 +388,27 @@ class TestBuildInnerGraph:
     def test_build_inner_graph_recursive(self):
         """Inner node's inner_graph is built recursively."""
         inner_flow = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "inner-ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "inner-end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "inner-ui", "target": "inner-end"}],
+            "edges": [{"id": "e1", "source": "inner-ui", "target": "inner-end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "inner", "type": ModelAgentFlowTypesModel.INNER,
-                 "data": {"magic_flow": inner_flow}},
+                 "data": {"forward_streams": True, "flow": inner_flow}},
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
                 {"id": "e1", "source": "ui", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "inner", "target": "end"},
+                 "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "inner", "target": "end", "sourceHandle": "content", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="hello", load_chat=None)
@@ -468,6 +424,7 @@ class TestBuildInnerGraph:
     def test_build_debug_flag_propagates_to_nodes(self):
         """debug=True is passed to all nodes."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -477,8 +434,8 @@ class TestBuildInnerGraph:
                 {"id": "end", "type": ModelAgentFlowTypesModel.END},
             ],
             "edges": [
-                {"id": "e1", "source": "ui", "target": "txt"},
-                {"id": "e2", "source": "txt", "target": "end"},
+                {"id": "e1", "source": "ui", "target": "txt", "sourceHandle": "message", "targetHandle": "input"},
+                {"id": "e2", "source": "txt", "target": "end", "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="hello", load_chat=None)
@@ -489,74 +446,27 @@ class TestBuildInnerGraph:
 class TestBuildEdgeConnectivityValidation:
     """Test that build() catches edge connectivity errors at build time."""
 
-    def test_build_invalid_edge_source(self):
-        """build() records error when edge references non-existent source."""
+    @pytest.mark.parametrize("source, target, port, code", [
+        ("nonexistent", "end", "message", "EDGE_UNKNOWN_NODE"),
+        ("input", "nonexistent", "message", "EDGE_UNKNOWN_NODE"),
+        ("text", "text", "text", "SELF_LOOP"),
+    ])
+    def test_invalid_edge_fails_at_build(self, source, target, port, code):
         agt = {
-            "type": "graph",
-            "nodes": [
-                {"id": "input", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                {"id": "end", "type": ModelAgentFlowTypesModel.END},
-            ],
-            "edges": [
-                {"id": "e0", "source": "nonexistent", "target": "end",
-                 "sourceHandle": "h1", "targetHandle": "h2"},
-            ],
+            "schema_version": 2,
+            "nodes": [{"id": "input", "type": "user_input"}, {"id": "text", "type": "text"},
+                      {"id": "end", "type": "end"}],
+            "edges": [{"id": "e0", "source": source, "target": target,
+                       "sourceHandle": port, "targetHandle": "input"}],
         }
-        result = build(agt, message="test", load_chat=None)
-        errors = result._validation_errors or []
-        source_errors = [e for e in errors if e.get("error_type") == "InvalidEdgeSource"]
-        assert len(source_errors) == 1
-        assert "nonexistent" in source_errors[0]["error_message"]
-
-    def test_build_invalid_edge_target(self):
-        """build() records error when edge references non-existent target."""
-        agt = {
-            "type": "graph",
-            "nodes": [
-                {"id": "input", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                {"id": "end", "type": ModelAgentFlowTypesModel.END},
-            ],
-            "edges": [
-                {"id": "e0", "source": "input", "target": "nonexistent",
-                 "sourceHandle": "h1", "targetHandle": "h2"},
-            ],
-        }
-        result = build(agt, message="test", load_chat=None)
-        errors = result._validation_errors or []
-        target_errors = [e for e in errors if e.get("error_type") == "InvalidEdgeTarget"]
-        assert len(target_errors) == 1
-
-    def test_build_self_loop_edge(self):
-        """build() records error for self-referencing edges AND filters them out."""
-        agt = {
-            "type": "graph",
-            "nodes": [
-                {"id": "input", "type": ModelAgentFlowTypesModel.USER_INPUT},
-                {"id": "node-a", "type": ModelAgentFlowTypesModel.TEXT, "data": {"text": "hello"}},
-                {"id": "end", "type": ModelAgentFlowTypesModel.END},
-            ],
-            "edges": [
-                {"id": "e0", "source": "node-a", "target": "node-a",
-                 "sourceHandle": "h1", "targetHandle": "h2"},
-            ],
-        }
-        result = build(agt, message="test", load_chat=None)
-        errors = result._validation_errors or []
-        self_loops = [e for e in errors if e.get("error_type") == "SelfLoopEdge"]
-        assert len(self_loops) == 1
-
-        # The self-loop edge must be filtered out — it should NOT appear in the graph
-        self_loop_edges = [
-            e for e in result.edges
-            if e.source == "node-a" and e.target == "node-a"
-        ]
-        assert len(self_loop_edges) == 0, (
-            "Self-loop edge should be filtered out at build time, not just recorded as error"
-        )
+        with pytest.raises(GraphValidationError, match=code) as exc:
+            build(agt, message="test")
+        assert exc.value.errors[0]["edge_id"] == "e0"
 
     def test_build_valid_graph_no_connectivity_errors(self):
         """build() has no connectivity errors for valid graph."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -565,9 +475,9 @@ class TestBuildEdgeConnectivityValidation:
             ],
             "edges": [
                 {"id": "e0", "source": "input", "target": "text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e1", "source": "text", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle-5"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="test", load_chat=None)
@@ -589,6 +499,7 @@ class TestBuildValidationFailFast:
         import asyncio
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -597,7 +508,7 @@ class TestBuildValidationFailFast:
             ],
             "edges": [
                 {"id": "e0", "source": "txt", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "h1"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         result = build(agt, message="test", load_chat=None)
@@ -630,12 +541,10 @@ class TestBuildValidationFailFast:
         assert len(summary_events) == 0, "Should not produce debug_summary when execution aborted"
 
     @pytest.mark.asyncio
-    async def test_self_loop_filtered_no_runtime_hang(self):
-        """Graph with self-loop edge has edge filtered at build, runs without hang."""
-        from magic_agents import run_agent
-        import asyncio
-
+    async def test_self_loop_blocks_before_runtime(self):
+        """A self-loop cannot be dropped silently, even alongside valid edges."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -646,48 +555,12 @@ class TestBuildValidationFailFast:
             ],
             "edges": [
                 {"id": "e0", "source": "input", "target": "node-a",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e-self", "source": "node-a", "target": "node-a",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e1", "source": "node-a", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
-        result = build(agt, message="test", load_chat=None)
-
-        # Self-loop error should be recorded
-        assert result._validation_errors is not None
-        self_loops = [e for e in result._validation_errors if e.get("error_type") == "SelfLoopEdge"]
-        assert len(self_loops) == 1
-
-        # Self-loop edge should be filtered out
-        self_loop_edges = [
-            e for e in result.edges
-            if e.source == "node-a" and e.target == "node-a"
-        ]
-        assert len(self_loop_edges) == 0
-
-        # Running the agent should complete quickly (no hang from self-loop)
-        events = []
-        debug_events = []
-
-        async def capture_debug(event):
-            debug_events.append(event)
-
-        async with asyncio.timeout(10.0):
-            async for item in run_agent(result, debug_callback=capture_debug):
-                events.append(item)
-
-        # Direct run_agent consumers receive typed observer events through the
-        # callback; the API transport is responsible for SSE normalization.
-        from magic_agents.debug.events import DebugEventType
-
-        assert any(e.event_type == DebugEventType.GRAPH_END for e in debug_events)
-        assert result.nodes["node-a"].inputs["handle_flow_input"] == "test"
-        assert result.nodes["node-a"].response == "hello"
-        assert result.nodes["end"].response is not None
-        assert not [
-            e for e in events
-            if e.get("type") == "debug"
-            and e.get("content", {}).get("error_type") == "TimeoutError"
-        ]
+        with pytest.raises(GraphValidationError, match="SELF_LOOP.*e-self"):
+            build(agt, message="test")

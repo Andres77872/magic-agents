@@ -152,16 +152,15 @@ class SubFlowOutcome:
 class NodeInner(Node):
     """
     Node to execute a nested agent flow graph.
-    Handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
-    
+
+
     Supports:
     - Streaming forwarding from child flow to parent executor in real-time
     - Client extras propagation from parent flow to child flow
     - Parent state exposure via static key-path mapping or default full-state
     - Flow state isolation between parent and child flows
     """
-    # Default handle names - can be overridden by JSON data.handles
+    # Default handle names
     DEFAULT_INPUT_HANDLE = 'handle_user_message'
     DEFAULT_OUTPUT_CONTENT = 'handle_execution_content'
     DEFAULT_OUTPUT_EXTRAS = 'handle_execution_extras'
@@ -176,7 +175,7 @@ class NodeInner(Node):
 
     def __init__(self, data: InnerNodeModel, load_chat: Callable, handles: Optional[dict] = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.magic_flow = data.magic_flow
+        self.flow = data.flow
         self._tool_data = data
         self.tool_mode = data.tool_mode
         # data.approval: each call of this tool waits for a person's approval.
@@ -185,7 +184,7 @@ class NodeInner(Node):
         self._tool_graph_factory = None
         self._load_chat = load_chat
         self.inner_graph: 'AgentFlowModel' = None  # Will be set by build()
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE = handles.get('input', handles.get('user_message', self.DEFAULT_INPUT_HANDLE))
         self.HANDLER_EXECUTION_CONTENT = handles.get('output_content', handles.get('content', self.DEFAULT_OUTPUT_CONTENT))
@@ -199,7 +198,7 @@ class NodeInner(Node):
         self.forward_content = True if data.forward_content is None else data.forward_content
         self.forward_reasoning = True if data.forward_reasoning is None else data.forward_reasoning
         # The subgraph's interface: {name: child user_input id} and {name: child end id}.
-        flow = self.magic_flow if isinstance(self.magic_flow, dict) else {}
+        flow = self.flow if isinstance(self.flow, dict) else {}
         self.named_inputs = named_inputs(flow)
         self.named_outputs = named_outputs(flow)
         # Handles that take every connected edge (TOOL inputs): the dispatcher
@@ -264,16 +263,16 @@ class NodeInner(Node):
         
         if self.inner_graph is None:
             # Provide clear error message based on why inner_graph wasn't built
-            if self.magic_flow is None:
-                error_message = "NodeInner requires magic_flow configuration (embedded child flow JSON)."
-            elif not isinstance(self.magic_flow, dict):
-                error_message = f"NodeInner magic_flow must be a dict, got {type(self.magic_flow).__name__}."
+            if self.flow is None:
+                error_message = "NodeInner requires flow configuration (embedded child flow JSON)."
+            elif not isinstance(self.flow, dict):
+                error_message = f"NodeInner flow must be a dict, got {type(self.flow).__name__}."
             else:
-                magic_flow_keys = set(self.magic_flow.keys()) if isinstance(self.magic_flow, dict) else set()
+                flow_keys = set(self.flow.keys()) if isinstance(self.flow, dict) else set()
                 required_keys = {'nodes', 'edges'}
-                missing_keys = required_keys - magic_flow_keys
+                missing_keys = required_keys - flow_keys
                 if missing_keys:
-                    error_message = f"NodeInner magic_flow is malformed — missing required keys: {sorted(missing_keys)}."
+                    error_message = f"NodeInner flow is malformed — missing required keys: {sorted(missing_keys)}."
                 else:
                     error_message = "NodeInner inner_graph build failed. Check inner flow configuration."
             
@@ -281,9 +280,9 @@ class NodeInner(Node):
                 error_type="ConfigurationError",
                 error_message=error_message,
                 context={
-                    "has_magic_flow": self.magic_flow is not None,
-                    "magic_flow_type": type(self.magic_flow).__name__ if self.magic_flow else None,
-                    "magic_flow_keys": list(self.magic_flow.keys()) if isinstance(self.magic_flow, dict) else None
+                    "has_flow": self.flow is not None,
+                    "flow_type": type(self.flow).__name__ if self.flow else None,
+                    "flow_keys": list(self.flow.keys()) if isinstance(self.flow, dict) else None
                 }
             )
             yield {"type": ConditionalSignalTypes.BYPASS_ALL, "content": None}
@@ -544,16 +543,16 @@ class NodeInner(Node):
         state = super()._capture_internal_state()
         
         # Add Inner-specific variables as documented
-        state['has_magic_flow'] = self.magic_flow is not None
+        state['has_flow'] = self.flow is not None
         state['has_inner_graph'] = self.inner_graph is not None
         state['client_extras_received'] = self.inputs.get(self.HANDLER_CLIENT_EXTRAS)
         
-        # Capture magic_flow summary if available
-        if isinstance(self.magic_flow, dict):
-            state['magic_flow'] = {
-                'nodes_count': len(self.magic_flow.get('nodes', [])),
-                'edges_count': len(self.magic_flow.get('edges', [])),
-                'type': self.magic_flow.get('type', 'unknown')
+        # Capture flow summary if available
+        if isinstance(self.flow, dict):
+            state['flow'] = {
+                'nodes_count': len(self.flow.get('nodes', [])),
+                'edges_count': len(self.flow.get('edges', [])),
+                'type': self.flow.get('type', 'unknown')
             }
         
         # Capture inner graph info if available
@@ -681,8 +680,7 @@ register_node(NodeDefinition(
                  ),
                  output_families=()),
     ),
-    field_aliases={'magic_flow': 'flow', 'graph': 'flow', 'subgraph': 'flow'},
     # build() sets them from the wiring of stream / reasoning_stream and forward_streams.
-    v1_only_fields=('forward_content', 'forward_reasoning'),
+    internal_fields=('forward_content', 'forward_reasoning'),
     derive_ports=derive_inner_ports,
 ))

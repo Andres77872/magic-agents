@@ -61,7 +61,7 @@ def _make_codex_graph(
     edges = [
         {
             "id": "e1", "source": "input", "target": "codex",
-            "sourceHandle": "handle_user_message", "targetHandle": "handle_codex_input",
+            "sourceHandle": "message", "targetHandle": "input",
         },
     ]
 
@@ -70,18 +70,18 @@ def _make_codex_graph(
         nodes.append({"id": "end", "type": "end"})
         edges.append({
             "id": "e_end", "source": "codex", "target": "end",
-            "sourceHandle": "handle_user_message",
-        })
+            "sourceHandle": "output",
+            "targetHandle": "input"})
     else:
         # Primary consumer: send_message
         nodes.append({
             "id": "send_main", "type": "send_message",
-            "data": {"message": "", "json_extras": ""},
+            "data": {"message": ""},
         })
         edges.append({
             "id": "e2", "source": "codex", "target": "send_main",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_send_extra",
+            "sourceHandle": "output",
+            "targetHandle": "extra",
         })
 
         # Extra consumers for multi-consumer test
@@ -89,12 +89,12 @@ def _make_codex_graph(
             send_id = f"send_extra_{i}"
             nodes.append({
                 "id": send_id, "type": "send_message",
-                "data": {"message": "", "json_extras": ""},
+                "data": {"message": ""},
             })
             edges.append({
                 "id": f"e_extra_{i}", "source": "codex", "target": send_id,
-                "sourceHandle": "handle_user_message",
-                "targetHandle": "handle_send_extra",
+                "sourceHandle": "output",
+                "targetHandle": "extra",
             })
 
         # END node
@@ -103,16 +103,16 @@ def _make_codex_graph(
         # Connect consumers to END
         edges.append({
             "id": "e3", "source": "send_main", "target": "end",
-            "sourceHandle": "handle_message_output",
-        })
+            "sourceHandle": "message",
+            "targetHandle": "input"})
         for i in range(extra_consumers):
             send_id = f"send_extra_{i}"
             edges.append({
                 "id": f"e_end_extra_{i}", "source": send_id, "target": "end",
-                "sourceHandle": "handle_message_output",
+                "sourceHandle": "message", "targetHandle": "input",
             })
 
-    return {"type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
 
 
 def _get_codex_output(graph) -> str:

@@ -1,7 +1,7 @@
 """Reasoning effort is a provider string, with per-invocation graph overrides.
 
 The node's effort (field or input) is sent as magic-llm's ``reasoning_config``;
-a legacy ``extra_data.reasoning_effort`` alone stays a raw provider option.
+provider-specific options remain separate from the graph settings.
 """
 import copy
 
@@ -38,10 +38,10 @@ def test_non_string_names_are_rejected(effort):
         node._build_runtime_extra_data()
 
 
-def test_runtime_then_node_then_legacy_precedence_and_no_loop_leakage():
-    legacy = {'reasoning_effort': 'low', 'reasoning': {'effort': 'low', 'summary': 'auto'}}
-    original = copy.deepcopy(legacy)
-    node = NodeLLM(LlmNodeModel(reasoning_effort=' high ', extra_data=legacy), 'llm', handles={'reasoning_effort': 'effort'})
+def test_runtime_then_node_precedence_and_no_loop_leakage():
+    provider_options = {'reasoning': {'effort': 'low', 'summary': 'auto'}}
+    original = copy.deepcopy(provider_options)
+    node = NodeLLM(LlmNodeModel(reasoning_effort=' high ', extra_data=provider_options), 'llm', handles={'reasoning_effort': 'effort'})
     first = node._build_runtime_extra_data()
     assert first['reasoning_config'] == {'effort': 'high'} and 'reasoning_effort' not in first
     node.inputs['effort'] = ' Vendor/Deep-v2 '
@@ -52,9 +52,14 @@ def test_runtime_then_node_then_legacy_precedence_and_no_loop_leakage():
     assert cleared['reasoning'] == {'summary': 'auto'}
     node.inputs.clear()
     assert node._build_runtime_extra_data()['reasoning_config'] == {'effort': 'high'}
-    assert legacy == original
-    legacy_only = NodeLLM(LlmNodeModel(extra_data=legacy), 'legacy')._build_runtime_extra_data()
-    assert legacy_only['reasoning_effort'] == 'low' and 'reasoning_config' not in legacy_only
+    assert provider_options == original
+
+
+@pytest.mark.parametrize('field', ['reasoning_effort', 'structured_output', 'max_iterations',
+                                   'wall_clock_timeout', 'per_tool_timeout', 'max_parallel_tools', 'max_output_chars'])
+def test_graph_settings_are_rejected_in_provider_options(field):
+    with pytest.raises(ValidationError, match=field):
+        LlmNodeModel(extra_data={field: 1})
 
 
 def test_a_budget_joins_the_effort_in_the_reasoning_config():

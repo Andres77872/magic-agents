@@ -4,8 +4,8 @@ This guide is about authoring graphs that match the current runtime.
 
 ## Authoring rules that save you pain
 
-1. Always include exactly one `user_input` node.
-2. Treat handles as explicit API contracts between nodes.
+1. Declare `"schema_version": 2`. Use `user_input` for chat or named inputs.
+2. Name both public ports on every edge.
 3. Use `output_handles` and `default_handle` on conditionals.
 4. Use `iterate: true` on `llm` nodes that must re-run inside a loop.
 5. Use `{{env.NAME}}` only in connection settings (Client credentials, a Fetch node's own request fields, MCP servers); elsewhere it stays literal text. Values that reach a Fetch through its inputs, Hook content or tool arguments are data: never templated or env-resolved.
@@ -14,7 +14,7 @@ This guide is about authoring graphs that match the current runtime.
 
 ### Linear
 
-`user_input -> parser -> client -> llm -> end`
+`user_input -> parser -> llm -> end` with a separate `client -> llm` connection.
 
 ### Search-assisted
 
@@ -39,7 +39,7 @@ You can feed an `llm` with tools from:
 - schema-only `node_tool`
 - task subagents loaded through MagicLLM when enabled
 
-The build step can auto-fill missing tool input handles on edges from those nodes into the LLM.
+Connect the `tool` output of each provider to `tools` on the LLM. The runtime assigns the internal slots.
 
 ### How graph execution actually routes data
 
@@ -49,10 +49,10 @@ Practical rules:
 
 - Use node docs as the source of truth for valid handles. A wrong handle is not a cosmetic issue — it changes whether data arrives.
 - Normal nodes (`parser`, `llm`, `fetch` outside `tool_mode`, node-mode `python_exec`, etc.) pass values to downstream graph nodes through ordinary handles.
-- Tool-provider nodes connected to an `llm` use `handle-tool-definition-N` target handles so `NodeLLM` can collect tool schemas/functions before calling magic-llm.
+- Tool-provider nodes may share the `tools` input.
 - `python_exec` with `data.code` is node-mode unless `tool_mode: true` (which makes it a fixed tool). In node mode the build step preserves graph-routing handles and does not auto-assign LLM tool handles.
 - `node_tool` is schema-only. The backend passes the tool schema to the provider and emits returned tool calls for client-side execution; it does not execute those tools server-side.
-- Runtime-overridable LLM settings can be fed through dedicated input handles such as `handle-llm-temperature`, `handle-llm-max_tokens`, and `handle-llm-json_output`.
+- Feed settings such as `temperature`, `top_p` or `max_tokens` through their input ports.
 
 ### Composition nodes
 
@@ -60,7 +60,7 @@ Use composition nodes deliberately; they are not interchangeable shortcuts:
 
 - `loop` splits a list-like input into iterations. Put `iterate: true` on LLM nodes that must re-run per item, and route feedback back to the loop so it can aggregate results.
 - `conditional` chooses an output handle based on its `condition`. Define `output_handles` and `default_handle` so non-selected branches can be bypassed predictably.
-- `inner` embeds a subgraph (`magic_flow`/`flow`/`graph`/`subgraph`) and runs it as a child graph. Parent hooks are cloned into the child graph, while child debug events are forwarded back through yielded events rather than by propagating `debug_callback` directly.
+- `inner` embeds a subgraph (`data.flow`) and runs it as a child graph. Parent hooks are cloned into the child graph, while child debug events are forwarded back through yielded events rather than by propagating `debug_callback` directly.
 
 ## Pattern: conditional with safe fallback
 

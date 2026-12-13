@@ -22,9 +22,8 @@ from magic_agents.node_system import NodeEND, NodeInner, sort_edges
 from magic_agents.node_system.NodeInner import _copy_value, set_subgraph_conversation
 from magic_agents.registry import get_definition, node_types, port_type_diagnostics
 from magic_agents.execution import execute_graph_reactive
-from magic_agents.spec import GraphValidationError, is_v2, lower_spec, migrate_v1_to_v2
+from magic_agents.spec import GraphValidationError, lower_spec, require_graph_format
 from magic_agents.spec.validate import validate_with_refs
-from magic_agents.spec.tools import TOOL_CAPABLE_TYPES, tool_edge_output, tool_slot_family
 from magic_agents.util.const import HANDLE_VOID
 from magic_agents.util.env_resolver import resolve_connection_placeholders
 from magic_agents.util.lifecycle_hook_validation import validate_lifecycle_hooks
@@ -37,18 +36,11 @@ from magic_agents.util.graph_validator import (
 )
 from magic_agents.models.factory.AgentFlowModel import (
     AgentFlowModel,
-    ContractConfig,
     GraphContractReport,
 )
 
 logger = logging.getLogger(__name__)
 
-# Node types that can provide tools to LLM nodes (registry: a TOOL output in any mode).
-_TOOL_CAPABLE_TYPES = TOOL_CAPABLE_TYPES
-
-# Contract-report code of the diagnostic build() adds when it migrated a
-# version 1 graph (see _as_v2).
-GRAPH_FORMAT_V1_DEPRECATED = 'GRAPH_FORMAT_V1_DEPRECATED'
 # build() got a history that ends with tool results, and no node of the graph
 # takes the conversation: the results could reach no model.
 HISTORY_NOT_CONNECTED = 'HISTORY_NOT_CONNECTED'
@@ -59,14 +51,6 @@ MESSAGE_NOT_GIVEN = 'MESSAGE_NOT_GIVEN'
 # A store node (its own graph or a subgraph's) and no key-value store backend
 # given to build(..., store=...).
 STORE_UNBOUND = 'STORE_UNBOUND'
-# Validation errors version 1 build() did not block on (it dropped the edge,
-# warned, or failed at run time); so is a malformed inner flow (GRAPH_INVALID
-# with a path). A migrated version 1 graph still builds with them; its
-# deprecation diagnostic lists them. A version 2 graph never does.
-V1_TOLERATED_ERRORS = frozenset({
-    'EDGE_UNKNOWN_NODE', 'UNKNOWN_PORT', 'PORT_TYPE_MISMATCH', 'REQUIRED_INPUT', 'CARDINALITY',
-    'DUPLICATE_NODE_ID', 'DUPLICATE_EDGE_ID', 'SELF_LOOP', 'INNER_FLOW_MISSING', 'MCP_SERVER_COUNT',
-})
 
 
 # ─── Task Subagents Integration ─────────────────────────────────────────────
@@ -123,62 +107,11 @@ def get_code_registry() -> dict:
     return _code_registry
 
 
-def _assign_tool_handles(nodes: list[dict], edges: list[dict]) -> None:
-    """Auto-generate unique targetHandle values for tool->LLM edges.
-
-    For each edge where the source node is tool-capable (fetch with tool_mode=true,
-    python_exec, mcp) and the target node is an LLM node, assigns a deterministic unique
-    targetHandle: handle-tool-definition-0, handle-tool-definition-1, etc.
-
-    Also sets sourceHandle to the source node's resolved output handle so that
-    propagate_outputs() can correctly route tool outputs to LLM inputs.
-
-    The counter is per-LLM-node, so each LLM node gets its own sequence.
-    targetHandle is only auto-assigned when not already explicit.
-    sourceHandle is ALWAYS overwritten for tool-capable edges (backend is authoritative).
-    """
-    node_map = {n['id']: n for n in nodes}
-    tool_counters: dict[str, int] = {}  # LLM node ID -> counter
-
-    for edge in edges:
-        target_node = node_map.get(edge.get('target'))
-        source_node = node_map.get(edge.get('source'))
-        if not target_node or not source_node:
-            continue
-        # Targets: node types with a numbered TOOL input family (llm). The
-        # source must be a tool provider in tool mode; node-mode python_exec
-        # (code without tool_mode: true) is a graph step (see tool_edge_output).
-        tool_family = tool_slot_family(target_node)
-        tool_output = tool_edge_output(source_node, target_node)
-        if tool_output is None:
-            continue
-        source_data = source_node.get('data', {})
-
-        # Resolve the source node's output handle (data.handles renames it)
-        # and backfill sourceHandle. Backend is authoritative: always overwrite.
-        edge['sourceHandle'] = tool_output.resolve(source_data.get('handles', {}))
-
-        # Only auto-assign targetHandle when not already explicit
-        if not edge.get('targetHandle'):
-            llm_id = edge['target']
-            idx = tool_counters.get(llm_id, 0)
-            # data.handles may rename the family prefix ('handle-tool-' by default);
-            # generated names keep the rest ('definition-<n>').
-            prefix = tool_family.resolve_prefix(target_node.get('data', {}).get('handles') or {})
-            suffix = tool_family.generated_prefix[len(tool_family.prefix or ''):]
-            occupied = {e.get('targetHandle') for e in edges if e.get('target') == llm_id}
-            while f'{prefix}{suffix}{idx}' in occupied:
-                idx += 1
-            edge['targetHandle'] = f'{prefix}{suffix}{idx}'
-            tool_counters[llm_id] = idx + 1
-
-
 def create_node(node: dict, load_chat: Callable, debug: bool = False, deps: Optional[dict[str, Any]] = None) -> Any:
     """
     Factory method to create node instances.
     
-    JSON is the source of truth - all node configuration comes from JSON.
-    Handle names can be customized via data.handles in JSON.
+    Construct a runtime node using its internal handles and config model.
 
     Args:
         node (dict): Node data from JSON.
@@ -442,8 +375,7 @@ def validate_graph(nodes: list[dict], edges: list[dict]) -> dict:
         data = hook_node.get('data', {})
         if data.get('hook_mode') == 'messages':
             continue  # Built-in Hook binding is validated below, not Python.
-        # function_template can be in data or at top level
-        function_template = data.get('function_template') or hook_node.get('function_template')
+        function_template = data.get('function_template')
         if not function_template:
             errors.append({
                 "error_type": "HookValidationError",
@@ -527,28 +459,6 @@ def validate_graph(nodes: list[dict], edges: list[dict]) -> dict:
     }
 
 
-def _as_v2(agt_data: Any) -> tuple[Any, bool]:
-    """The version 2 form of a graph, and whether it was migrated from version 1.
-
-    This is the bridge for version 1 graphs and the only call site of
-    ``migrate_v1_to_v2``. Removing version 1 support is removing this function
-    and the ``migrated`` branches of build() (V1_TOLERATED_ERRORS, the
-    deprecation diagnostic and ``keep_v1_handles``).
-    """
-    if is_v2(agt_data):
-        return agt_data, False
-    content = agt_data.get('content') if isinstance(agt_data, dict) else None
-    if isinstance(agt_data, dict) and any(isinstance(part.get('hooks'), dict)
-                                          for part in (agt_data, content) if isinstance(part, dict)):
-        # Version 1 ignored a JSON "hooks" object (the migration drops it).
-        logger.warning(
-            "Graph-level hooks cannot be set from JSON. "
-            "Use type: 'hook' nodes or EdgeHookConfig instead. "
-            "The 'hooks' key in agent data will be ignored."
-        )
-    return migrate_v1_to_v2(agt_data), True
-
-
 def _is_continuation(history_messages: Any) -> bool:
     """Whether a history ends with tool results: the caller continues after running tool calls."""
     return (isinstance(history_messages, list) and bool(history_messages)
@@ -596,10 +506,6 @@ def build(agt_data, message: Optional[str] = None, images: list[str] = None, loa
           store: Any = None) -> AgentFlowModel:
     """Build a runnable graph from graph JSON version 2.
 
-    A graph without ``schema_version`` is version 1: it is migrated with
-    ``migrate_v1_to_v2`` first (see ``_as_v2``) and the built graph's contract
-    report carries one ``GRAPH_FORMAT_V1_DEPRECATED`` diagnostic.
-
     The spec is validated before anything is constructed; any error raises
     ``GraphValidationError`` listing every error (see magic_agents.spec.validate).
 
@@ -633,68 +539,34 @@ def build(agt_data, message: Optional[str] = None, images: list[str] = None, loa
     Returns:
         AgentFlowModel: the built graph.
     """
-    spec, migrated = _as_v2(agt_data)
-    errors, expansion = validate_with_refs(spec, inputs={} if inputs is None else inputs,
+    errors, expansion = validate_with_refs(agt_data, inputs={} if inputs is None else inputs,
                                            clients={} if clients is None else clients, graphs=graphs)
     spec = expansion.spec
-
-    def bridged(error) -> bool:
-        # Version 1 graphs (the top-level graph, or a saved one an inner node loaded) keep the errors version 1 tolerated.
-        path = tuple(error.get('path') or ())
-        in_v1 = migrated or any(path[:len(saved)] == saved for saved in expansion.migrated_paths)
-        return in_v1 and (error['code'] in V1_TOLERATED_ERRORS or (error['code'] == 'GRAPH_INVALID' and path))
-
-    tolerated = [error for error in errors if bridged(error)]
-    blocking = [error for error in errors if error not in tolerated]
-    if not blocking and _is_continuation(history_messages) and not _takes_conversation(spec):
-        blocking.append({
+    if not errors and _is_continuation(history_messages) and not _takes_conversation(spec):
+        errors.append({
             'code': HISTORY_NOT_CONNECTED, 'path': [],
             'message': ("The history ends with tool results (a caller-run tool continuation), but no node of the "
                         "graph takes the conversation: connect the chat input's 'history' output to the llm's "
                         "'chat' input, or use a chat node."),
         })
-    if (not blocking and message is None and not _conventional_text(spec) and not _is_continuation(history_messages)
+    if (not errors and message is None and not _conventional_text(spec) and not _is_continuation(history_messages)
             and (needing := _llms_needing_message(spec))):
-        blocking.append({
+        errors.append({
             'code': MESSAGE_NOT_GIVEN, 'path': [],
             'message': (f"build() got no message, and the chat input's message is wired to the message of llm "
                         f"node(s) {needing}: pass message=..., or continue a tool call with a history that ends "
                         f"with tool results."),
         })
-    if blocking:
-        raise GraphValidationError(blocking)
-    graph = lower_spec(spec, inputs=inputs, clients=clients, keep_v1_handles=migrated)
+    if errors:
+        raise GraphValidationError(errors)
+    graph = lower_spec(spec, inputs=inputs, clients=clients)
     from magic_agents.util.coordination_validation import require_valid_coordination
     # Coordination scopes are checked before clients are constructed or credentials resolved.
     require_valid_coordination(graph, invocation=True)
     if message is None:
         message = _conventional_text(spec)
-    agt = _build_internal(graph, message, images, load_chat, extras, history_messages, deps, _node_path, files,
-                          store=store)
-    if migrated:
-        notice = ("This graph is graph JSON version 1 (no schema_version); build() migrated it with "
-                  "migrate_v1_to_v2. Save the migrated graph; version 1 will stop being accepted.")
-        if tolerated:
-            notice += (f" As version 2 it has {len(tolerated)} error(s) that block build: "
-                       + '; '.join(f"[{error['code']}] {error['message']}" for error in tolerated))
-        logger.warning(notice)
-        agt._contract_report.add_diagnostic({
-            'code': GRAPH_FORMAT_V1_DEPRECATED,
-            'error_type': GRAPH_FORMAT_V1_DEPRECATED,
-            'severity': 'warning' if tolerated else 'info',
-            'error_message': notice,
-            'v2_errors': tolerated,
-        })
-    for path in sorted(expansion.migrated_paths):
-        agt._contract_report.add_diagnostic({
-            'code': GRAPH_FORMAT_V1_DEPRECATED,
-            'error_type': GRAPH_FORMAT_V1_DEPRECATED,
-            'severity': 'info',
-            'error_message': (f"The saved graph inner node '{'/'.join(path)}' references is graph JSON version 1; "
-                              f"build() migrated it with migrate_v1_to_v2. Save the migrated graph."),
-            'node_path': list(path),
-        })
-    return agt
+    return _build_internal(graph, message, images, load_chat, extras, history_messages, deps, _node_path, files,
+                           store=store)
 
 
 def _build_internal(agt_data: dict, message: str, images: list[str] = None, load_chat=None,
@@ -733,31 +605,13 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
         for err in validation_errors:
             logger.error("  - %s: %s", err['error_type'], err['error_message'])
     
-    # Filter out edges with invalid source/target or self-loops before sort_edges to prevent crashes
-    node_ids = {node['id'] for node in agt_data['nodes']}
-    valid_edges = [
-        e for e in agt_data['edges']
-        if e.get('source') in node_ids
-        and e.get('target') in node_ids
-        and e.get('source') != e.get('target')  # Reject self-loops
-    ]
-    if len(valid_edges) != len(agt_data['edges']):
-        dropped = len(agt_data['edges']) - len(valid_edges)
-        logger.warning("Dropped %d edge(s) with invalid references (missing source/target or self-loop)", dropped)
-        agt_data['edges'] = valid_edges
-    
-    # Auto-generate unique targetHandle values for tool->LLM edges
-    _assign_tool_handles(agt_data['nodes'], agt_data['edges'])
-    
     # CRITICAL: Ensure ALL edges have unique edge.id for fan-in tracking
     # This is the P0 fix - edge.id is the primary key for NodeInputTracker
     for edge in agt_data['edges']:
         if 'id' not in edge or not edge['id']:
             edge['id'] = uuid.uuid4().hex
 
-    # Port types of the authored edges (registry), before build adds its own
-    # void and END edges. A version 2 graph with a mismatch never gets here;
-    # a version 1 graph keeps the warnings version 1 gave it.
+    # Internal consistency checks before adding the synthetic void and END edges.
     port_type_warnings = port_type_diagnostics(agt_data['nodes'], agt_data['edges'])
 
     agt_data['edges'] = sort_edges(agt_data['edges'])
@@ -767,7 +621,6 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
     
     # Prepare graph data
     for edge in agt_data['edges']:
-        edge.setdefault('targetHandle', HANDLE_VOID)
         if edge['targetHandle'] == HANDLE_VOID:
             edge['target'] = void_id
     
@@ -776,8 +629,8 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
             continue  # a named input emits the value spec lowering gave it
         if node['type'] in [ModelAgentFlowTypesModel.USER_INPUT, ModelAgentFlowTypesModel.CHAT]:
             node['data'] = node.get('data', {})
-            node['data']['text' if node['type'] == ModelAgentFlowTypesModel.USER_INPUT else 'message'] = message
             if node['type'] == ModelAgentFlowTypesModel.USER_INPUT:
+                node['data']['text'] = message
                 node['data']['images'] = images
                 if files is not None:
                     node['data']['files'] = copy.deepcopy(files)
@@ -792,16 +645,12 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
             if history_messages is not None:
                 node['data']['history_messages'] = history_messages
         elif node['type'] == ModelAgentFlowTypesModel.END:
-            # END edges also get unique ID. Honor a renamed output (data.handles),
-            # which NodeEND emits on; a mismatch would hold END until the timeout.
-            # These edges are added after the HANDLE_VOID defaulting above, so
-            # set it here too; without it the void node receives inputs[None].
-            end_handles = (node.get('data') or {}).get('handles') or {}
+            # Completion edges to the synthetic void node also need unique IDs.
             agt_data['edges'].append({
                 "id": uuid.uuid4().hex,
                 "source": node['id'],
                 "target": void_id,
-                "sourceHandle": end_handles.get('output', end_handles.get('end', NodeEND.DEFAULT_OUTPUT_HANDLE)),
+                "sourceHandle": NodeEND.DEFAULT_OUTPUT_HANDLE,
                 "targetHandle": HANDLE_VOID,
             })
     
@@ -858,8 +707,8 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
                 sources = skills_sources[_definition['id']]
                 fresh._skills_source_node_ids = sources
                 fresh._skills_source_node_id = sources[0] if len(sources) == 1 else None
-            if isinstance(fresh, NodeInner) and fresh.magic_flow:
-                fresh.inner_graph = _build_internal(copy.deepcopy(fresh.magic_flow), message="", load_chat=load_chat,
+            if isinstance(fresh, NodeInner) and fresh.flow:
+                fresh.inner_graph = _build_internal(copy.deepcopy(fresh.flow), message="", load_chat=load_chat,
                     extras=None, history_messages=None, deps=deps, _node_path=(*_node_path, fresh.node_id),
                     store=store)
             return fresh
@@ -868,41 +717,8 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
     # Build inner graphs for NodeInner nodes
     for node_id, node_instance in nodes.items():
         if isinstance(node_instance, NodeInner):
-            # Skip if magic_flow is missing or empty
-            if not node_instance.magic_flow:
-                logger.warning(
-                    "NodeInner '%s' has no magic_flow — inner graph will not be built. "
-                    "Execution will yield a ConfigurationError.",
-                    node_id,
-                )
-                continue
-            
-            # Validate magic_flow has required keys before building
-            if not isinstance(node_instance.magic_flow, dict):
-                logger.warning(
-                    "NodeInner '%s' magic_flow is not a dict (type=%s) — inner graph will not be built.",
-                    node_id,
-                    type(node_instance.magic_flow).__name__,
-                )
-                continue
-            
-            required_keys = {'nodes', 'edges'}
-            child_definition = node_instance.magic_flow
-            if isinstance(child_definition.get('content'), dict):
-                child_definition = child_definition['content']
-            missing_keys = required_keys - set(child_definition.keys())
-            if missing_keys:
-                logger.warning(
-                    "NodeInner '%s' magic_flow is malformed — missing required keys: %s. "
-                    "Execution will yield a ConfigurationError.",
-                    node_id,
-                    sorted(missing_keys),
-                )
-                continue
-            
-            # Build the inner graph from the magic_flow dict
             inner_graph = _build_internal(
-                node_instance.magic_flow,
+                node_instance.flow,
                 message="",  # Will be overridden by the input at runtime
                 images=None,
                 load_chat=load_chat,
@@ -917,7 +733,7 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
             if node_instance.tool_mode:
                 # Capture the build context, not mutable execution state. Each
                 # tool invocation gets fresh nodes, including nested graphs.
-                definition = copy.deepcopy(node_instance.magic_flow)
+                definition = copy.deepcopy(node_instance.flow)
                 path = (*_node_path, node_id)
                 def build_tool_graph(arguments, tool_extras, *, named=None, history=None, _definition=definition,
                                      _path=path):
@@ -981,49 +797,17 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
     if validation_errors:
         agt._validation_errors = validation_errors
     
-    # NEW (Phase 3): Run full contract validation chain and attach report
-    # Use contract_config.mode to drive validation behavior (shadow + warn default)
-    mode = agt.contract_config.mode
-    
-    # Skip validation entirely if mode is "off" (rollback path)
-    if mode == "off":
-        contract_report = GraphContractReport(
-            mode=mode,
-            edge_count=len(agt.edges),
-            node_count=len(agt.nodes),
-            diagnostics=[],  # No diagnostics when off
-        )
-        agt._contract_report = contract_report
-        logger.debug("Contract validation disabled (mode=off)")
-    else:
-        # Run full validation chain
-        contract_diagnostics = run_all_validations(agt, mode=mode)
-        contract_diagnostics.extend(port_type_warnings)
-        
-        # Create and attach GraphContractReport
-        contract_report = GraphContractReport(
-            mode=mode,
-            edge_count=len(agt.edges),
-            node_count=len(agt.nodes),
-            diagnostics=contract_diagnostics,
-        )
-        agt._contract_report = contract_report
-        
-        # In warn mode: surface diagnostics as warnings
-        if mode == "warn":
-            for diag in contract_diagnostics:
-                severity = diag.get('severity', 'warning')
-                if severity == 'error':
-                    # In warn mode, errors become warnings (shadow + warn combined)
-                    logger.warning("Contract validation: %s", diag.get('error_message', str(diag)))
-                elif severity == 'warning':
-                    logger.warning("Contract validation: %s", diag.get('error_message', str(diag)))
-                elif severity == 'info':
-                    logger.debug("Contract info: %s", diag.get('error_message', str(diag)))
-        
-        # In shadow mode: diagnostics computed but not surfaced
-        # (attached to report only, no logging)
-    
+    # The authored document already passed strict spec validation. Check
+    # the actual lowered handles too, including the synthetic sink edges.
+    diagnostics = run_all_validations(agt)
+    diagnostics.extend(port_type_warnings)
+    agt._contract_report = GraphContractReport(
+        edge_count=len(agt.edges), node_count=len(agt.nodes), diagnostics=diagnostics,
+    )
+    for diagnostic in diagnostics:
+        if diagnostic.get('severity') in ('error', 'warning'):
+            logger.warning("Contract validation: %s", diagnostic.get('error_message', diagnostic))
+
     return agt
 
 
@@ -1076,25 +860,11 @@ async def run_agent(
         hooks = _copy.copy(hooks)
         hooks.execution_resume = dict(resume)
 
-    # Phase 5: Auto-build from raw dict when deps are provided
-    if deps is not None and isinstance(graph, dict):
-        from magic_agents.agt_flow import build
-
-        # Extract existing message from graph's UserInput node data.text
-        # to preserve graph-defined runtime input semantics (per user clarification).
-        # build() at line 751 overwrites data.text with the message param,
-        # so we must pass the graph's own value instead of an empty string.
-        msg = ""
-        nodes = graph.get("nodes", [])
-        # Handle nested {'content': {...}} wrapper (build() normalizes this too)
-        if not nodes and 'content' in graph and isinstance(graph.get('content'), dict):
-            nodes = graph['content'].get('nodes', [])
-        for node in nodes:
-            if node.get('type') == ModelAgentFlowTypesModel.USER_INPUT:
-                msg = node.get('data', {}).get('text', "")
-                break
-
-        graph = build(graph, message=msg, deps=deps)
+    if isinstance(graph, dict):
+        if deps is None:
+            require_graph_format(graph)
+            raise TypeError('Call build() before run_agent(), or pass deps to build a raw graph.')
+        graph = build(graph, deps=deps)
     elif deps is not None:
         logger.warning(
             "run_agent: deps provided but graph is already a built "

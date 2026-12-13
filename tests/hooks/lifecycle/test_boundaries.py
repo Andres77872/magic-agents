@@ -37,19 +37,19 @@ def edge(identifier, source, target, source_handle, target_handle):
 
 def parser_graph(template=PASS, *, failure_policy="preserve", child=False, timeout=None):
     hook_data = {"function_template": template, "lifecycle_event": "onStart",
-                 "target_node_id": "target", "failure_policy": failure_policy}
+                 "target_node_ids": ["target"], "failure_policy": failure_policy}
     if timeout is not None:
         hook_data["timeout_override"] = timeout
     nodes = [{"id": "input", "type": "user_input"},
              {"id": "target", "type": "parser", "data": {"text": "core:{{ value }}"}},
              {"id": "control", "type": "hook", "data": hook_data},
              {"id": "end", "type": "end"}]
-    edges = [edge("input-target", "input", "target", "handle_user_message", "value"),
-             edge("target-end", "target", "end", "handle_parser_output", "handle_flow_input")]
+    edges = [edge("input-target", "input", "target", "message", "value"),
+             edge("target-end", "target", "end", "text", "input")]
     if child:
         nodes.append({"id": "child", "type": "parser", "data": {"text": "child:{{ value }}"}})
-        edges.append(edge("control-child", "control", "child", "handle-child-call", "value"))
-    return build({"type": "graph", "debug": True, "timeout": 4,
+        edges.append(edge("control-child", "control", "child", "child_call", "value"))
+    return build({"schema_version": 2, "type": "graph", "debug": True, "timeout": 4,
                   "nodes": nodes, "edges": edges}, message="original")
 
 
@@ -301,19 +301,19 @@ async def test_controlled_nodes_keep_observers_once_and_publish_tool_and_node_tr
     for node_id in ("parser", "llm"):
         for event in ("onStart", "onFinish"):
             nodes.append({"id": node_id + event, "type": "hook", "data": {
-                "lifecycle_event": event, "target_node_id": node_id, "function_template": PASS}})
+                "lifecycle_event": event, "target_node_ids": [node_id], "function_template": PASS}})
     nodes.append({"id": "approve", "type": "hook", "data": {
-        "lifecycle_event": "onFinish", "target_node_id": "compute", "function_template": '''async def approve(context, chat_log):
+        "lifecycle_event": "onFinish", "target_node_ids": ["compute"], "function_template": '''async def approve(context, chat_log):
     if context.outcome["status"] != "success":
         return {"action": "pass"}
     return {"action": "outcome", "outcome": {"status": "success", "content": {"visible": "approved"}}}
 '''}})
-    edges = [edge("input-parser", "input", "parser", "handle_user_message", "value"),
-             edge("parser-llm", "parser", "llm", "handle_parser_output", "handle_user_message"),
-             edge("client-llm", "client", "llm", "handle-client-provider", "handle-client-provider"),
-             edge("compute-llm", "compute", "llm", "handle-tool-definition", "handle-tool-definition-0"),
-             edge("llm-end", "llm", "end", "handle_generated_content", "handle_flow_input")]
-    graph = build({"type": "graph", "debug": True, "timeout": 4,
+    edges = [edge("input-parser", "input", "parser", "message", "value"),
+             edge("parser-llm", "parser", "llm", "text", "message"),
+             edge("client-llm", "client", "llm", "client", "client"),
+             edge("compute-llm", "compute", "llm", "tool", "tools"),
+             edge("llm-end", "llm", "end", "content", "input")]
+    graph = build({"schema_version": 2, "type": "graph", "debug": True, "timeout": 4,
                    "nodes": nodes, "edges": edges}, message="request")
     flow_hooks = RecordingFlowHooks()
     observer_events = []

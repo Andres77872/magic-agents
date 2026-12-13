@@ -1,16 +1,7 @@
-"""
-Integration tests for build path validation wiring (Phase 3 corrective).
-
-Tests that:
-1. build() runs full validation chain via run_all_validations()
-2. GraphContractReport is attached to built model
-3. ContractConfig.mode drives validation behavior
-4. shadow + warn default behavior is real
-5. Rollback path: mode="off" disables validation
-6. target/fan-in diagnostics are attached in warn mode
-"""
+"""Build wiring, strict authored validation, and runtime diagnostic reports."""
 import pytest
 
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build
 from magic_agents.models.factory.AgentFlowModel import GraphContractReport
 from magic_agents.util.graph_validator import run_all_validations
@@ -24,12 +15,13 @@ class TestBuildPathContractReport:
     def test_build_attaches_contract_report(self):
         """build() must attach _contract_report to built model."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'end', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
+                {'id': 'e1', 'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
@@ -42,14 +34,15 @@ class TestBuildPathContractReport:
     def test_contract_report_has_correct_counts(self):
         """contract_report must have correct edge/node counts."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'text', 'type': 'text', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'text', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
-                {'id': 'e2', 'source': 'text', 'target': 'end', 'sourceHandle': 'handle_text_output', 'targetHandle': 'handle_flow_input'},
+                {'id': 'e1', 'source': 'input', 'target': 'text', 'sourceHandle': 'message', 'targetHandle': 'input'},
+                {'id': 'e2', 'source': 'text', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
         
@@ -61,70 +54,43 @@ class TestBuildPathContractReport:
         assert graph.contract_report.edge_count == 3
         assert graph.contract_report.node_count == 4
 
-    def test_contract_report_mode_matches_config(self):
-        """contract_report.mode must match contract_config.mode."""
+    def test_contract_report_mode_is_strict(self):
+        """The authored graph cannot select a validation mode."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'end'},
+                {'id': 'e1', 'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
         graph = build(graph_json, message="test")
         
-        # Default mode is warn
-        assert graph.contract_config.mode == "warn"
-        assert graph.contract_report.mode == "warn"
+        assert graph.contract_report.mode == "strict"
 
 
-class TestContractConfigModeDrivesValidation:
-    """Test that ContractConfig.mode actually drives validation behavior."""
-
-    def test_warn_mode_surfaces_warnings(self):
-        """warn mode must surface diagnostics as warnings."""
-        # Use a graph with unknown target handle to trigger diagnostic
-        graph_json = {
-            'nodes': [
-                {'id': 'input', 'type': 'user_input', 'data': {}},
-                {'id': 'llm', 'type': 'llm', 'data': {}},
-                {'id': 'end', 'type': 'end', 'data': {}},
-            ],
-            'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'unknown_handle_xyz'},
-                {'id': 'e2', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
-            ]
+class TestStrictGraphValidation:
+    def test_unknown_input_fails_before_lowering(self):
+        graph = {
+            'schema_version': 2,
+            'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'text', 'type': 'text'}],
+            'edges': [{'id': 'e1', 'source': 'input', 'target': 'text',
+                       'sourceHandle': 'message', 'targetHandle': 'unknown_handle_xyz'}],
         }
-        
-        graph = build(graph_json, message="test")
-        
-        # Should have diagnostics (warn mode surfaces them)
-        assert graph.contract_report is not None
-        # Note: In warn mode, opaque handles pass with warning
-        assert len(graph.contract_report.diagnostics) > 0
+        with pytest.raises(GraphValidationError, match='UNKNOWN_PORT.*unknown_handle_xyz'):
+            build(graph, message="test")
 
-    @pytest.mark.parametrize('mode', ['shadow', 'off', 'strict'])
-    def test_version_1_contract_mode_is_dropped(self, mode):
-        """Graph JSON version 2 has no contract_config (validation always runs and
-        blocks a version 2 graph); the migration drops a version 1 graph's mode."""
-        graph_json = {
-            'nodes': [
-                {'id': 'input', 'type': 'user_input', 'data': {}},
-                {'id': 'llm', 'type': 'llm', 'data': {}},
-            ],
-            'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'unknown_xyz'},
-            ],
-            'contract_config': {'mode': mode},
+    @pytest.mark.parametrize('mode', ['shadow', 'warn', 'off', 'strict'])
+    def test_graph_cannot_override_validation_mode(self, mode):
+        graph = {
+            'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'}],
+            'edges': [], 'contract_config': {'mode': mode},
         }
-
-        graph = build(graph_json, message="test")
-
-        assert graph.contract_report.mode == "warn"
-        codes = [d.get('code') for d in graph.contract_report.diagnostics]
-        assert 'PORT_TARGET_HANDLE_UNKNOWN' in codes and codes[-1] == 'GRAPH_FORMAT_V1_DEPRECATED'
+        with pytest.raises(GraphValidationError, match='UNKNOWN_GRAPH_FIELD.*contract_config'):
+            build(graph, message="test")
 
 
 class TestRunAllValidationsIncludesTargetFanIn:
@@ -155,14 +121,13 @@ class TestRunAllValidationsIncludesTargetFanIn:
         
         graph = AgentFlowModel(nodes=nodes, edges=edges)
         
-        diagnostics = run_all_validations(graph, mode='warn')
+        diagnostics = run_all_validations(graph)
         
         # Should have diagnostics
         assert len(diagnostics) > 0
         # Should include target-related codes
         target_codes = [d.get('code') for d in diagnostics]
-        # At minimum, we expect OpaqueTargetHandle or InvalidTargetHandle
-        assert any(c in target_codes for c in ['PORT_TARGET_HANDLE_UNKNOWN', 'PORT_TARGET_HANDLE_LEGACY', 'OpaqueTargetHandle', 'InvalidTargetHandle'])
+        assert 'PORT_TARGET_HANDLE_UNKNOWN' in target_codes
 
     def test_run_all_validations_produces_fan_in_diagnostics(self):
         """run_all_validations must produce fan-in diagnostics for multi-edge."""
@@ -184,7 +149,7 @@ class TestRunAllValidationsIncludesTargetFanIn:
         
         graph = AgentFlowModel(nodes=nodes, edges=edges)
         
-        diagnostics = run_all_validations(graph, mode='warn')
+        diagnostics = run_all_validations(graph)
         
         # Should have fan-in cardinality violation diagnostic
         fan_in_codes = [d.get('code') for d in diagnostics]
@@ -197,12 +162,13 @@ class TestBuildPreservesEdgeId:
     def test_build_preserves_explicit_edge_id(self):
         """Explicit edge.id must be preserved through build."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'my_custom_edge_id', 'source': 'input', 'target': 'end'},
+                {'id': 'my_custom_edge_id', 'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
@@ -217,13 +183,14 @@ class TestBuildPreservesEdgeId:
     def test_build_assigns_uuid_edge_id_when_missing(self):
         """build() must assign UUID edge.id when not provided."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
                 # No id field
-                {'source': 'input', 'target': 'end'},
+                {'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
@@ -246,6 +213,7 @@ class TestEdgeHookBuildValidation:
             'hook_node_id': 'edge-hook',
         }
         return {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'text', 'type': 'text', 'data': {'text': 'result'}},
@@ -266,16 +234,16 @@ class TestEdgeHookBuildValidation:
                     'id': 'input-to-text',
                     'source': 'input',
                     'target': 'text',
-                    'sourceHandle': 'handle_user_message',
-                    'targetHandle': 'handle_flow_input',
+                    'sourceHandle': 'message',
+                    'targetHandle': 'input',
                     'hooks': hook_config,
                 },
                 {
                     'id': 'text-to-end',
                     'source': 'text',
                     'target': 'end',
-                    'sourceHandle': 'handle_text_output',
-                    'targetHandle': 'handle_flow_input',
+                    'sourceHandle': 'text',
+                    'targetHandle': 'input',
                     'hooks': {
                         'hook_node_id': 'edge-hook',
                         'enabled': second_hook_enabled,
@@ -339,6 +307,7 @@ class TestEdgeHookBuildValidation:
 
         graph = build(
             {
+                'schema_version': 2,
                 'nodes': [
                     {'id': 'input', 'type': 'user_input', 'data': {}},
                     {'id': 'text', 'type': 'text', 'data': {'text': 'result'}},
@@ -349,8 +318,8 @@ class TestEdgeHookBuildValidation:
                         'id': 'invalid-hook-type',
                         'source': 'input',
                         'target': 'text',
-                        'sourceHandle': 'handle_user_message',
-                        'targetHandle': 'handle_flow_input',
+                        'sourceHandle': 'message',
+                        'targetHandle': 'input',
                         'hooks': {
                             'hook_node_id': 'text',
                             'enabled': True,
@@ -360,8 +329,8 @@ class TestEdgeHookBuildValidation:
                         'id': 'text-end',
                         'source': 'text',
                         'target': 'end',
-                        'sourceHandle': 'handle_text_output',
-                        'targetHandle': 'handle_flow_input',
+                        'sourceHandle': 'text',
+                        'targetHandle': 'input',
                     },
                 ],
             },
@@ -394,12 +363,11 @@ class TestEdgeHookBuildValidation:
         )
 
 
-class TestBackwardCompatibility:
-    """Test backward compatibility for existing graphs."""
-
+class TestAuthoredPorts:
     def test_handle_only_graph_builds_correctly(self):
         """Graphs with only handles (no ports) must build correctly."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'gpt-4', 'api_info': {'api_key': 'test-only'}}},
@@ -407,9 +375,9 @@ class TestBackwardCompatibility:
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
-                {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+                {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
         }
         
@@ -419,8 +387,9 @@ class TestBackwardCompatibility:
         assert graph is not None
         # Original: 4 nodes (input, client, llm, end) + void node = 5
         assert len(graph.nodes) == 5
-        # Original: 3 edges + the migrated input.history -> llm.chat edge + void edge = 5
-        assert len(graph.edges) == 5
+        # The sink is automatic, conversation history is explicit.
+        assert len(graph.edges) == 4
+        assert not any(e.targetHandle == "handle-chat" for e in graph.edges)
         
         # Must have contract report
         assert graph.contract_report is not None
@@ -428,19 +397,16 @@ class TestBackwardCompatibility:
     def test_legacy_handle_rejected(self):
         """Legacy handles must still be rejected."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e1', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'id': 'e1', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        
-        # Must have validation errors for legacy handle
-        assert graph._validation_errors is not None
-        legacy_errors = [e for e in graph._validation_errors if e.get('type') == 'LegacyHandleRejected']
-        assert len(legacy_errors) > 0
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end"):
+            build(graph_json, message="test")

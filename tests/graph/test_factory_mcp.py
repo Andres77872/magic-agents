@@ -109,7 +109,9 @@ class TestBuildGraphWithMcp:
     def test_build_graph_with_mcp_node(self):
         """Test build() creates MCP node correctly in graph."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "start", "type": "user_input"},
                 {"id": "mcp-1", "type": "mcp", "data": {
                     "servers": [{"transport": "stdio", "command": "mcp-server"}]
@@ -118,9 +120,10 @@ class TestBuildGraphWithMcp:
                 {"id": "end", "type": "end"}
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "mcp-1"},
-                {"id": "e2", "source": "mcp-1", "target": "llm-1"},
-                {"id": "e3", "source": "llm-1", "target": "end"}
+                {"id": "prompt", "source": "start", "target": "llm-1", "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "model", "source": "client", "target": "llm-1", "sourceHandle": "client", "targetHandle": "client"},
+                {"id": "e2", "source": "mcp-1", "target": "llm-1", "sourceHandle": "tool", "targetHandle": "tools"},
+                {"id": "e3", "source": "llm-1", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
             ]
         }
         
@@ -134,7 +137,9 @@ class TestBuildGraphWithMcp:
     def test_build_assigns_tool_handles_for_mcp_to_llm_edge(self):
         """Test build() auto-assigns tool handles for MCP→LLM edge."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "start", "type": "user_input"},
                 {"id": "mcp-tools", "type": "mcp", "data": {
                     "servers": [{"transport": "stdio", "command": "server"}]
@@ -143,9 +148,10 @@ class TestBuildGraphWithMcp:
                 {"id": "end", "type": "end"}
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "mcp-tools"},
-                {"id": "e2", "source": "mcp-tools", "target": "llm-main"},
-                {"id": "e3", "source": "llm-main", "target": "end"}
+                {"id": "prompt", "source": "start", "target": "llm-main", "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "model", "source": "client", "target": "llm-main", "sourceHandle": "client", "targetHandle": "client"},
+                {"id": "e2", "source": "mcp-tools", "target": "llm-main", "sourceHandle": "tool", "targetHandle": "tools"},
+                {"id": "e3", "source": "llm-main", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
             ]
         }
         
@@ -166,7 +172,9 @@ class TestBuildGraphWithMcp:
     def test_build_multiple_mcp_nodes_to_single_llm(self):
         """Test build() handles multiple MCP nodes feeding one LLM."""
         graph_data = {
+            "schema_version": 2,
             "nodes": [
+                {"id": "client", "type": "client", "data": {"engine": "openai", "model": "scripted"}},
                 {"id": "start", "type": "user_input"},
                 {"id": "mcp-fs", "type": "mcp", "data": {
                     "servers": [{"transport": "stdio", "command": "filesystem-server"}]
@@ -178,11 +186,11 @@ class TestBuildGraphWithMcp:
                 {"id": "end", "type": "end"}
             ],
             "edges": [
-                {"id": "e1", "source": "start", "target": "mcp-fs"},
-                {"id": "e2", "source": "start", "target": "mcp-db"},
-                {"id": "e3", "source": "mcp-fs", "target": "llm-main"},
-                {"id": "e4", "source": "mcp-db", "target": "llm-main"},
-                {"id": "e5", "source": "llm-main", "target": "end"}
+                {"id": "prompt", "source": "start", "target": "llm-main", "sourceHandle": "message", "targetHandle": "message"},
+                {"id": "model", "source": "client", "target": "llm-main", "sourceHandle": "client", "targetHandle": "client"},
+                {"id": "e3", "source": "mcp-fs", "target": "llm-main", "sourceHandle": "tool", "targetHandle": "tools"},
+                {"id": "e4", "source": "mcp-db", "target": "llm-main", "sourceHandle": "tool", "targetHandle": "tools"},
+                {"id": "e5", "source": "llm-main", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
             ]
         }
         

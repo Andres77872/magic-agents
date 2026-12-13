@@ -11,7 +11,7 @@ Entry node that injects the initial user message and optional files, images, and
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -27,8 +27,6 @@ Mode `named` (input: a named graph input. It emits the value passed as build(...
 | --- | --- | --- | --- |
 | out | `value` | ANY (or `data.port`) |  |
 
-Version 1 field aliases, rejected in version 2: `content` → `text`, `message` → `text`.
-
 A `user_input` node without `data.input` is the chat input: `build(spec, message=..., images=..., files=..., extras=...)` feeds its ports. With `data: {"input": "<name>", "port": "<TYPE>", "required": true, "default": ...}` it is a **named input** (mode `named`): it emits the value the caller passes as `build(spec, inputs={"<name>": value})` on its `value` port, typed as `port` declares. A TOOL input takes a list of function tool definitions for an llm's `tools`. `required` defaults to true unless `default` is set (`"required": false` without a default emits null). `description` (optional) says what the input is for; when the graph is a custom node used as an llm tool it is the parameter's description. In a graph used as a custom node (an `inner` node's subgraph) every named input is a port of the `inner` node: the parent connects it (a `TOOL` input takes any number of tools, a `MODEL` input a client) or it keeps its default; see [inner.md](inner.md). `{{env.NAME}}` in a `default` is an env reference, resolved only in a fetch request field it reaches unchanged; a passed value is data ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md), named inputs). `images`, `template`, `value` and `history_messages` are not version 2 fields.
 
 ## Default outputs
@@ -42,23 +40,17 @@ A `user_input` node without `data.input` is the chat input: `build(spec, message
 ## Important behavior
 
 - uses configured `session_id` when present and reuses backend-provided `chat_log.id_chat`
-- when `session_required` is true and no session exists, leaves creation to the backend instead of generating a frontend/runtime UUID
+- session creation belongs to the request. `session_required` is stored metadata only
 - mirrors configured `session_id` into `chat_log.id_thread` when no thread ID is already present
-- resolves text from `text`, `content`, or `message`
-- normalizes legacy scalar `files` and `images` values to one-item lists
+- use `text` for text and up to four [attachment descriptors](../chat-file-attachments.md) in `files`
 - always yields `handle_client_extras`, `{}` when no extras were supplied
 - always yields `handle_user_history` (a copy per run), `[]` when there is no conversation
 
 ## Common fields
 
-- `template`
-- `text` / `content` / `message`
-- `files`
-- `images`
-- `extras`
-- `session_id`
-- `session_required`
-- `handles`
+- `input`, `port`, `default` and `description` for named inputs
+- `text`, `files` and `extras` for chat
+- `session_id` for session context
 
 ## Example
 

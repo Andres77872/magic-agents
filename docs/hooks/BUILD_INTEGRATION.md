@@ -1,29 +1,8 @@
 # Build Integration — JSON/Declarative Hook Support
 
-## Purpose
-
-Documents how `build()` and JSON agent definitions interact with the hooks system — what works, what is stripped, and supported declarative patterns.
-
-## Graph-Level Dict Hooks Are Stripped
-
-**File**: `magic_agents/agt_flow.py`
-
-```python
-if 'hooks' in agt_data and isinstance(agt_data['hooks'], dict):
-    logger.warning(
-        "Graph-level hooks cannot be set from JSON. "
-        "Use type: 'hook' nodes or EdgeHookConfig instead. "
-        "The 'hooks' key in agent data will be ignored."
-    )
-    del agt_data['hooks']
-```
-
-**Status**: ✅ Implemented.
-
-When building from JSON:
-- If `"hooks"` key is a `dict`, it is **deleted** with a `WARNING` log.
-- Graph-level hooks require Python `FlowHooks` instances (not JSON-serializable).
-- Only **programmatic** `AgentFlowModel(hooks=my_hook)` can set graph-level hooks.
+Graph JSON version 2 uses hook nodes and edge bindings. A JSON value in
+the top-level `hooks` field fails validation with `GRAPH_INVALID`.
+Python callers can pass a `FlowHooks` instance programmatically.
 
 ## Supported Declarative Hook Patterns
 
@@ -37,14 +16,18 @@ When building from JSON:
 }
 ```
 
-Works in JSON because it's a regular node with a string `data.function_template` field. Put it under `data`: `validate_graph()` also accepts a top-level `function_template`, but `create_node()` only reads `data`, so a top-level template passes validation and then runs empty. No serialization of Python objects needed.
+Keep the function in `data.function_template`. Top-level node fields other than
+`id`, `type`, `data` and `ui` fail validation.
 
 ### 2. EdgeHookConfig (`edges[].hooks`)
 
 ```json
 {
-  "source": "node-1",
-  "target": "node-2",
+  "id": "deliver",
+  "source": "input",
+  "sourceHandle": "message",
+  "target": "end",
+  "targetHandle": "input",
   "hooks": {
     "hook_node_id": "hook-1",
     "enabled": true

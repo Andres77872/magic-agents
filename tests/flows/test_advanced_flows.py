@@ -60,6 +60,7 @@ class TestAdvancedFlowsFixed:
     async def test_send_message_with_extras(self):
         """Test SendMessage node with extras functionality - properly yields ChatCompletionModel."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "edges": [
@@ -67,22 +68,22 @@ class TestAdvancedFlowsFixed:
                     "id": "user-to-parser",
                     "source": "user-input",
                     "target": "metadata-parser",
-                    "sourceHandle": "handle_user_message",
+                    "sourceHandle": "message",
                     "targetHandle": "handle_parser_input"
                 },
                 {
                     "id": "parser-to-send",
                     "source": "metadata-parser",
                     "target": "send-msg",
-                    "sourceHandle": "handle_parser_output",
-                    "targetHandle": "handle_send_extra"
+                    "sourceHandle": "text",
+                    "targetHandle": "extra"
                 },
                 {
                     "id": "send-to-end",
                     "source": "send-msg",
                     "target": "end-node",
-                    "sourceHandle": "handle_message_output",
-                    "targetHandle": "handle_flow_input"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 }
             ],
             "nodes": [
@@ -101,7 +102,7 @@ class TestAdvancedFlowsFixed:
                     "id": "send-msg",
                     "type": "send_message",
                     "data": {
-                        "json_extras": "Processing message with metadata"
+                        "message": "Processing message with metadata"
                     }
                 },
                 {
@@ -133,6 +134,7 @@ class TestAdvancedFlowsFixed:
         """Test deeply nested inner flows with proper content generation using SendMessage nodes."""
         # Level 3 - innermost flow with SendMessage
         level3_flow = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "edges": [
@@ -140,22 +142,22 @@ class TestAdvancedFlowsFixed:
                     "id": "l3-user-to-parser",
                     "source": "l3-user",
                     "target": "l3-parser",
-                    "sourceHandle": "handle_user_message",
+                    "sourceHandle": "message",
                     "targetHandle": "handle_parser_input"
                 },
                 {
                     "id": "l3-parser-to-send",
                     "source": "l3-parser",
                     "target": "l3-send",
-                    "sourceHandle": "handle_parser_output",
-                    "targetHandle": "handle_send_extra"
+                    "sourceHandle": "text",
+                    "targetHandle": "extra"
                 },
                 {
                     "id": "l3-send-to-end",
                     "source": "l3-send",
                     "target": "l3-end",
-                    "sourceHandle": "handle_message_output",
-                    "targetHandle": "handle_flow_input"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 }
             ],
             "nodes": [
@@ -174,7 +176,7 @@ class TestAdvancedFlowsFixed:
                     "id": "l3-send",
                     "type": "send_message",
                     "data": {
-                        "json_extras": "L3 processed"
+                        "message": "L3 processed"
                     }
                 },
                 {
@@ -186,6 +188,7 @@ class TestAdvancedFlowsFixed:
         
         # Level 2 - middle flow with SendMessage
         level2_flow = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "edges": [
@@ -193,29 +196,29 @@ class TestAdvancedFlowsFixed:
                     "id": "l2-user-to-inner",
                     "source": "l2-user",
                     "target": "l2-inner",
-                    "sourceHandle": "handle_user_message",
-                    "targetHandle": "handle_user_message"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 },
                 {
                     "id": "l2-inner-to-parser",
                     "source": "l2-inner",
                     "target": "l2-parser",
-                    "sourceHandle": "handle_execution_content",
+                    "sourceHandle": "content",
                     "targetHandle": "handle_parser_input"
                 },
                 {
                     "id": "l2-parser-to-send",
                     "source": "l2-parser",
                     "target": "l2-send",
-                    "sourceHandle": "handle_parser_output",
-                    "targetHandle": "handle_send_extra"
+                    "sourceHandle": "text",
+                    "targetHandle": "extra"
                 },
                 {
                     "id": "l2-send-to-end",
                     "source": "l2-send",
                     "target": "l2-end",
-                    "sourceHandle": "handle_message_output",
-                    "targetHandle": "handle_flow_input"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 }
             ],
             "nodes": [
@@ -227,7 +230,8 @@ class TestAdvancedFlowsFixed:
                     "id": "l2-inner",
                     "type": "inner",
                     "data": {
-                        "magic_flow": level3_flow
+                        "forward_streams": True,
+                        "flow": level3_flow
                     }
                 },
                 {
@@ -241,7 +245,7 @@ class TestAdvancedFlowsFixed:
                     "id": "l2-send",
                     "type": "send_message",
                     "data": {
-                        "json_extras": "L2 processed"
+                        "message": "L2 processed"
                     }
                 },
                 {
@@ -253,6 +257,7 @@ class TestAdvancedFlowsFixed:
         
         # Level 1 - outermost flow with SendMessage
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "edges": [
@@ -260,29 +265,29 @@ class TestAdvancedFlowsFixed:
                     "id": "user-to-inner",
                     "source": "user-input",
                     "target": "inner-node",
-                    "sourceHandle": "handle_user_message",
-                    "targetHandle": "handle_user_message"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 },
                 {
                     "id": "inner-to-parser",
                     "source": "inner-node",
                     "target": "final-parser",
-                    "sourceHandle": "handle_execution_content",
+                    "sourceHandle": "content",
                     "targetHandle": "handle_parser_input"
                 },
                 {
                     "id": "parser-to-send",
                     "source": "final-parser",
                     "target": "final-send",
-                    "sourceHandle": "handle_parser_output",
-                    "targetHandle": "handle_send_extra"
+                    "sourceHandle": "text",
+                    "targetHandle": "extra"
                 },
                 {
                     "id": "send-to-end",
                     "source": "final-send",
                     "target": "end-node",
-                    "sourceHandle": "handle_message_output",
-                    "targetHandle": "handle_flow_input"
+                    "sourceHandle": "message",
+                    "targetHandle": "input"
                 }
             ],
             "nodes": [
@@ -294,7 +299,8 @@ class TestAdvancedFlowsFixed:
                     "id": "inner-node",
                     "type": "inner",
                     "data": {
-                        "magic_flow": level2_flow
+                        "forward_streams": True,
+                        "flow": level2_flow
                     }
                 },
                 {
@@ -308,7 +314,7 @@ class TestAdvancedFlowsFixed:
                     "id": "final-send",
                     "type": "send_message",
                     "data": {
-                        "json_extras": "L1 processed"
+                        "message": "L1 processed"
                     }
                 },
                 {

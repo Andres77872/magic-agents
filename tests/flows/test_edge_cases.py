@@ -30,13 +30,14 @@ class TestEdgeCases:
         at the graph timeout with an input timeout on each cycle node.
         """
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "timeout": 1,
             "edges": [
                 {"id": "e1", "source": "node-a", "target": "node-b",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e2", "source": "node-b", "target": "node-a",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -56,15 +57,16 @@ class TestEdgeCases:
     def test_empty_loop_graph_builds(self):
         """Test that a graph with an empty list loop builds correctly."""
         agt = {
+            "schema_version": 2,
             "type": "chat",
             "debug": True,
             "edges": [
                 {"id": "e1", "source": "empty-list", "target": "loop-node",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e2", "source": "loop-node", "target": "final-parser",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "final-parser", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -111,13 +113,14 @@ class TestEdgeCases:
         long_text = "This is a test. " * 100
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "edges": [
                 {"id": "e1", "source": "user-input", "target": "truncator",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "truncator", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -148,13 +151,14 @@ Input truncated (was {{ handle_parser_input | length }} chars): {{ handle_parser
     async def test_special_characters_handling(self):
         """The parser's Jinja environment escapes HTML and JSON locally."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "edges": [
                 {"id": "e1", "source": "user-input", "target": "escaper",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "escaper", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -183,13 +187,14 @@ JSON Safe: {{ handle_parser_input | tojson }}"""
     async def test_unicode_handling(self):
         """The real parser preserves Unicode without a provider round-trip."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "edges": [
                 {"id": "e1", "source": "user-input", "target": "unicode-processor",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "unicode-processor", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -217,13 +222,14 @@ Length: {{ handle_parser_input | length }} characters"""
     async def test_missing_required_inputs(self):
         """A parser can select its real fallback input when user input is absent."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "edges": [
                 {"id": "e1", "source": "default-text", "target": "input-checker",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_default"},
+                 "sourceHandle": "text", "targetHandle": "handle_default"},
                 {"id": "e2", "source": "input-checker", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "user-input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -268,15 +274,16 @@ No user input provided. Using default: {{ handle_default }}
         string to a dict (idempotent fromjson).
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "edges": [
                 {"id": "e0", "source": "input", "target": "complex-json",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e1", "source": "complex-json", "target": "json-navigator",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "json-navigator", "target": "end-node",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
             "nodes": [
                 {"id": "input", "type": ModelAgentFlowTypesModel.USER_INPUT},
@@ -316,4 +323,3 @@ User Profile:
         assert "Theme: dark" in rendered
         assert "Tags: developer, python, ai" in rendered
         assert graph.nodes["end-node"].inputs["handle_flow_input"] == rendered
-

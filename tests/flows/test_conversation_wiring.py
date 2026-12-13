@@ -3,8 +3,7 @@
 The chat input (the user_input node without ``data.input``) emits the history
 build() got on its ``history`` port (MESSAGES). An llm takes a conversation on
 its ``chat`` input: a chat node's output, or that list. A subgraph gets one only
-through its inner node's ``history`` input. A version 1 graph gets these edges
-from migrate_v1_to_v2. Graphs run on a real MagicLLM ``openai`` client whose
+through its inner node's ``history`` input. Graphs run on a real MagicLLM ``openai`` client whose
 HTTP client is scripted; the assertions read the requests it sent.
 """
 from __future__ import annotations
@@ -14,7 +13,7 @@ import json
 
 import pytest
 
-from magic_agents.spec import GraphValidationError, migrate_v1_to_v2
+from magic_agents.spec import GraphValidationError
 from magic_agents.util.aio import wait_for
 from tests.support.openai_wire import (OpenAIWire, call, chunks, edge, failures, llm_graph, node, out, reply, run,
                                        stream_call)
@@ -144,64 +143,6 @@ async def test_no_message_for_an_llm_that_takes_the_chat_message_fails_at_build(
         await run(wired(llm_graph({'stream': False})), message=None, history_messages=HISTORY)
     assert codes(error) == ['MESSAGE_NOT_GIVEN']
     assert wire.requests == []
-
-
-# ── version 1 graphs ─────────────────────────────────────────────────────
-
-
-V1 = {'nodes': [{'id': 'input', 'type': 'user_input'},
-                {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'fake',
-                                                            'api_info': {'api_key': 'test-only'}}},
-                {'id': 'llm', 'type': 'llm', 'data': {'stream': False}},
-                {'id': 'end', 'type': 'end'}],
-      'edges': [{'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message',
-                 'targetHandle': 'handle_user_message'},
-                {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider',
-                 'targetHandle': 'handle-client-provider'},
-                {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content',
-                 'targetHandle': 'handle_flow_input'}]}
-
-
-async def test_the_v1_bridge_wires_the_history_of_an_llm_without_a_chat_and_runs_like_the_v2_graph(monkeypatch):
-    migrated = migrate_v1_to_v2(copy.deepcopy(V1))
-    assert [item for item in migrated['edges'] if item['target'] == 'llm' and item['targetHandle'] == 'chat'] == [
-        {'id': 'history-llm', 'source': 'input', 'sourceHandle': 'history', 'target': 'llm', 'targetHandle': 'chat'}]
-    wire = OpenAIWire(reply('a2'), reply('a2')).install(monkeypatch)
-    _, v1_events = await run(V1, message='now', history_messages=HISTORY)
-    _, v2_events = await run(migrated, message='now', history_messages=HISTORY)
-    assert failures(v1_events) == failures(v2_events) == []
-    assert wire.requests[0] == wire.requests[1]
-    assert sent(wire.requests[0]) == [('user', 'u1'), ('assistant', 'a1'), ('user', 'now')]
-
-
-async def test_the_v1_bridge_adds_nothing_where_a_chat_is_wired(monkeypatch):
-    v1 = copy.deepcopy(V1)
-    v1['nodes'].append({'id': 'chat', 'type': 'chat'})
-    v1['edges'][0] = {'id': 'e1', 'source': 'input', 'target': 'chat', 'sourceHandle': 'handle_user_message',
-                      'targetHandle': 'handle_user_message'}
-    v1['edges'].append({'id': 'e4', 'source': 'chat', 'target': 'llm', 'sourceHandle': 'handle_chat_output',
-                        'targetHandle': 'handle-chat'})
-    migrated = migrate_v1_to_v2(v1)
-    assert [item['id'] for item in migrated['edges']] == ['e1', 'e2', 'e3', 'e4']
-    wire = OpenAIWire(reply('a2')).install(monkeypatch)
-    _, events = await wait_for(run(v1, message='now', history_messages=HISTORY), 10)
-    assert failures(events) == []
-    assert sent(wire.requests[0]) == [('user', 'u1'), ('assistant', 'a1'), ('user', 'now')]
-
-
-async def test_a_v1_continuation_reaches_the_llm_through_the_bridge(monkeypatch):
-    v1 = copy.deepcopy(V1)
-    v1['nodes'].append({'id': 'ask', 'type': 'node_tool', 'data': {'tool': ASK}})
-    v1['edges'].append({'id': 'e5', 'source': 'ask', 'target': 'llm', 'sourceHandle': 'handle-tool-definition',
-                        'targetHandle': 'handle-tool-definition-1'})
-    history = [{'role': 'user', 'content': 'hello'},
-               {'role': 'assistant', 'content': None, 'tool_calls': [call('c1', 'ask_user')]},
-               {'role': 'tool', 'tool_call_id': 'c1', 'content': 'x'}]
-    wire = OpenAIWire(reply('Done.')).install(monkeypatch)
-    built, events = await wait_for(run(v1, message=None, history_messages=history), 10)
-    assert failures(events) == []
-    assert [m['role'] for m in wire.requests[0]['messages']] == ['user', 'assistant', 'tool']
-    assert out(built, 'handle_generated_content') == 'Done.'
 
 
 # ── subgraphs ────────────────────────────────────────────────────────────

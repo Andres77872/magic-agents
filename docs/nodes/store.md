@@ -85,11 +85,16 @@ backend with `GraphValidationError` code `STORE_UNBOUND`.
 Save a page, then read it back (the read waits for the write through `key`):
 
 ```json
-{"nodes": [
+{"schema_version": 2,
+ "nodes": [
+  {"id": "page", "type": "user_input"},
+  {"id": "name", "type": "text", "data": {"text": "page"}},
   {"id": "save", "type": "store", "data": {"operation": "put", "ttl": 86400}},
   {"id": "load", "type": "store"}
  ],
  "edges": [
+  {"id": "page-key", "source": "name", "sourceHandle": "text", "target": "save", "targetHandle": "key"},
+  {"id": "page-value", "source": "page", "sourceHandle": "message", "target": "save", "targetHandle": "value"},
   {"id": "then", "source": "save", "sourceHandle": "key", "target": "load", "targetHandle": "key"}
  ]}
 ```

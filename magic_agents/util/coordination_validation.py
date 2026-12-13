@@ -44,21 +44,10 @@ def supported_participant_callback(event, template):
     return len(body) == 1 and isinstance(body[0], ast.AsyncFunctionDef) and not body[0].decorator_list
 
 
-def normalize_definition(definition: dict[str, Any]) -> dict[str, Any]:
-    """Accept saved/content wrappers without dropping executable graph policy."""
-    if not isinstance(definition.get("content"), dict):
-        return definition
-    content = definition["content"]
-    merged = {**content, **{k: v for k, v in definition.items() if k != "content"}}
-    merged["nodes"] = content.get("nodes", [])
-    merged["edges"] = content.get("edges", [])
-    if "coordination" in content and "coordination" in definition and content["coordination"] != definition["coordination"]:
-        raise CoordinationValidationError([CoordinationDiagnostic("invalid_coordination_config", "Conflicting wrapper and content coordination policies")])
-    return merged
-
-
 def validate_coordination_definition(definition: dict[str, Any], *, path: tuple[str, ...] = (), invocation=False) -> list[CoordinationDiagnostic]:
-    graph = normalize_definition(definition)
+    if "content" in definition:
+        return [CoordinationDiagnostic("invalid_coordination_config", "Use a flat graph with nodes and edges", path)]
+    graph = definition
     policy = CoordinationPolicy.model_validate(graph["coordination"]) if graph.get("coordination") is not None else None
     raw_nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
@@ -94,11 +83,11 @@ def validate_coordination_definition(definition: dict[str, Any], *, path: tuple[
                     error("invalid_coordination_config", "Participant role aliases must be unique within a scope", node_id)
                 actors[config.role] = (node_id, config)
         if node.get("type") == "inner":
-            child = next((data[k] for k in ("magic_flow", "flow", "graph", "subgraph") if data.get(k) is not None), None)
+            child = data.get('flow')
             if isinstance(child, dict):
                 child_diagnostics = validate_coordination_definition(child, path=path + (node_id,), invocation=invocation)
                 diagnostics.extend(child_diagnostics)
-                child_policy = normalize_definition(child).get("coordination") or {}
+                child_policy = child.get("coordination") or {}
                 if data.get("tool_mode") and child_policy.get("enabled"):
                     error("unsupported_coordination_topology", "Coordinated Inner tools require explicit invocation scheduling support", node_id)
 

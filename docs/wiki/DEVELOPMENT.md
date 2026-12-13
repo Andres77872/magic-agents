@@ -11,11 +11,11 @@ This page is for contributors touching docs or runtime internals.
 | `magic_agents/agt_flow.py` | Build entry point and validation behavior |
 | `magic_agents/execution/` | Runtime and loop semantics |
 | `magic_agents/node_system/` | Node behavior |
-| `magic_agents/models/factory/Nodes/` | Node config fields and aliases |
+| `magic_agents/models/factory/Nodes/` | Node configuration fields |
 | `magic_agents/mcp/` | MCP integration |
 | `magic_agents/util/aio.py` | `wait_for`, the timeout helper to use instead of `asyncio.wait_for` |
 | `tests/` | The test suite, organized by area (`graph`, `execution`, `hooks`, `nodes/<node>`, `flows`, `live`, ...) |
-| `tests/fixtures/graphs/` | Complete graph JSON (version 2) used by tests and referenced by docs; `v1/` keeps the version 1 originals the build() bridge tests use |
+| `tests/fixtures/graphs/` | Complete graph JSON (version 2) used by tests and referenced by docs|
 | `library/` | The standard library of custom nodes (`library/nodes/`) and examples that use them (`library/examples/`); see [CUSTOM_NODES.md](CUSTOM_NODES.md) |
 | `tests/support/` | Helpers tests import (`RecordingHook`, `load_fixture_graph`, `debug_errors`, credential helpers) |
 

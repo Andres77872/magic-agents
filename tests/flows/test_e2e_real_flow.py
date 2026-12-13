@@ -53,6 +53,7 @@ class TestCredentialFreeE2EExecution:
     async def test_simple_flow_routes_real_node_values(self):
         """UserInput -> Text -> SendMessage -> END executes end to end."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -63,11 +64,11 @@ class TestCredentialFreeE2EExecution:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "text", "target": "send",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e3", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -91,6 +92,7 @@ class TestCredentialFreeE2EExecution:
     @pytest.mark.asyncio
     async def test_loop_flow_executes_each_real_iteration_and_aggregation(self):
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -103,24 +105,24 @@ class TestCredentialFreeE2EExecution:
                 {"id": "format", "type": "parser", "data": {
                     "text": "Results: {{ handle_parser_input | join(', ') }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "format", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e7", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -154,6 +156,7 @@ class TestCredentialFreeE2EExecution:
     @pytest.mark.asyncio
     async def test_edge_id_preserved_through_execution(self):
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -163,9 +166,9 @@ class TestCredentialFreeE2EExecution:
             ],
             "edges": [
                 {"id": "custom_edge_id_alpha", "source": "input", "target": "text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "custom_edge_id_beta", "source": "text", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         
@@ -188,6 +191,7 @@ class TestCredentialFreeE2EExecution:
     @pytest.mark.asyncio
     async def test_contract_report_is_not_mutated_by_execution(self):
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -196,7 +200,7 @@ class TestCredentialFreeE2EExecution:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "end",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -231,6 +235,7 @@ class TestEdgeIdTrackingThroughRealFlow:
         # One valid start node fans out to two independent branches, which
         # then converge on distinct input handles of the same parser.
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -247,17 +252,17 @@ class TestEdgeIdTrackingThroughRealFlow:
             ],
             "edges": [
                 {"id": "trigger_left", "source": "input", "target": "left",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "trigger_right", "source": "input", "target": "right",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "fan_in_edge_1", "source": "left", "target": "parser",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_parser_input_0"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_0"},
                 {"id": "fan_in_edge_2", "source": "right", "target": "parser",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_parser_input_1"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_1"},
                 {"id": "e3", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e4", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -293,24 +298,22 @@ class TestEdgeIdTrackingThroughRealFlow:
         assert user_messages[0].extras == {"text": "Combined: left and right"}
 
 
-# ─── Contract Mode E2E Tests ─────────────────────────────────────────────────────
-
-class TestContractModeE2E:
-    """Contract modes drive both diagnostics and real graph execution."""
+class TestParserVariableE2E:
+    """Parser variables work as named version 2 ports."""
 
     @staticmethod
-    def build_graph(mode):
+    def build_graph():
         return build(
             {
+                "schema_version": 2,
                 "type": "graph",
                 "debug": True,
-                "contract_config": {"mode": mode},
                 "nodes": [
                     {"id": "input", "type": "user_input"},
                     {
                         "id": "parser",
                         "type": "parser",
-                        "data": {"text": "mode={{ legacy_input }}"},
+                        "data": {"text": "mode={{ prompt }}"},
                     },
                     {"id": "end", "type": "end"},
                 ],
@@ -319,16 +322,16 @@ class TestContractModeE2E:
                         "id": "e1",
                         "source": "input",
                         "target": "parser",
-                        "sourceHandle": "handle_user_message",
+                        "sourceHandle": "message",
                         # A parser variable: a member of its variables port family.
-                        "targetHandle": "legacy_input",
+                        "targetHandle": "prompt",
                     },
                     {
                         "id": "e2",
                         "source": "parser",
                         "target": "end",
-                        "sourceHandle": "handle_parser_output",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "text",
+                        "targetHandle": "input",
                     },
                 ],
             },
@@ -336,16 +339,9 @@ class TestContractModeE2E:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("mode", ["warn", "shadow", "off", "strict"])
-    async def test_version_1_contract_mode_is_dropped_and_the_graph_executes(self, mode, caplog):
-        # Graph JSON version 2 has no contract_config: validation always blocks
-        # at build, and the report keeps the remaining diagnostics. A version 1
-        # graph's mode is dropped by the migration.
-        graph = self.build_graph(mode)
-
-        assert graph.contract_report.mode == "warn"
-        assert [d["code"] for d in graph.contract_report.diagnostics] == ["GRAPH_FORMAT_V1_DEPRECATED"]
-        assert not any("legacy_input" in record.message for record in caplog.records)
+    async def test_named_parser_input_executes_without_diagnostics(self):
+        graph = self.build_graph()
+        assert graph.contract_report.diagnostics == []
 
         await collect_run_agent_results(graph)
 

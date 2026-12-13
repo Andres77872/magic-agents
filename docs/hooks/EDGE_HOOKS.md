@@ -17,7 +17,6 @@
 ```python
 class EdgeHookConfig(BaseModel):
     hook_node_id: Optional[str]   # NodeHook node ID to invoke (REQUIRED)
-    hook_type: str = "on_edge_traversed"  # [DEPRECATED]
     timeout_override: Optional[int]  # Timeout override in seconds
     enabled: bool = True           # Whether this hook is active
 ```
@@ -26,8 +25,11 @@ class EdgeHookConfig(BaseModel):
 
 ```json
 {
-  "source": "node-1",
-  "target": "node-2",
+  "id": "deliver",
+  "source": "input",
+  "sourceHandle": "message",
+  "target": "end",
+  "targetHandle": "input",
   "hooks": {
     "hook_node_id": "my-hook-node",
     "enabled": true
@@ -76,15 +78,8 @@ each iteration.
 | `source_handle` | Optional[str] | Source handle name |
 | `target_handle` | Optional[str] | Target handle name |
 
-## `hook_type` Deprecation
+## Accepted fields
 
-**Status**: ⚠️ Deprecated.
-
-`hook_type` at `EdgeNodeModel.py` is marked with `deprecated=True`. The field still exists but emits a warning on non-default value (`EdgeNodeModel.py`). Edge hook dispatch is determined **solely by `hook_node_id`**.
-
-```python
-if self.hook_type is not None and self.hook_type != "on_edge_traversed":
-    logger.warning("EdgeHookConfig.hook_type is deprecated...")
-```
-
-Migration: use `hook_node_id` only.
+Use `hook_node_id` to choose the hook. The binding also accepts `enabled` and
+`timeout_override`. Unknown keys, including `hook_type`, fail graph validation
+with `EDGE_INVALID` before dispatch.

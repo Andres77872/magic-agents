@@ -7,15 +7,15 @@ from magic_agents.agt_flow import build, run_agent
 
 
 def _wrap(child, node_id='inner'):
-    return {'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': node_id, 'type': 'inner', 'data': {'magic_flow': child}}, {'id': 'end', 'type': 'end'}],
-            'edges': [{'id': 'a', 'source': 'input', 'target': node_id, 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                      {'id': 'b', 'source': node_id, 'target': 'end', 'sourceHandle': 'handle_execution_content', 'targetHandle': 'handle_flow_input'}]}
+    return {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': node_id, 'type': 'inner', 'data': {'forward_streams': True, 'flow': child}}, {'id': 'end', 'type': 'end'}],
+            'edges': [{'id': 'a', 'source': 'input', 'target': node_id, 'sourceHandle': 'message', 'targetHandle': 'input'},
+                      {'id': 'b', 'source': node_id, 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'}]}
 
 
 def _child():
-    return {'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'send', 'type': 'send_message', 'data': {'message': 'VISIBLE'}}, {'id': 'end', 'type': 'end'}],
-            'edges': [{'id': 'a', 'source': 'input', 'target': 'send', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_send_extra'},
-                      {'id': 'b', 'source': 'send', 'target': 'end', 'sourceHandle': 'handle_message_output', 'targetHandle': 'handle_flow_input'}]}
+    return {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'send', 'type': 'send_message', 'data': {'message': 'VISIBLE'}}, {'id': 'end', 'type': 'end'}],
+            'edges': [{'id': 'a', 'source': 'input', 'target': 'send', 'sourceHandle': 'message', 'targetHandle': 'extra'},
+                      {'id': 'b', 'source': 'send', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'}]}
 
 
 @pytest.mark.asyncio
@@ -46,6 +46,7 @@ async def test_inner_forwards_final_chunk_even_when_it_has_no_text():
 
 def _loop_child():
     return {
+        "schema_version": 2,
         "nodes": [
             {"id": "input", "type": "user_input"},
             {"id": "items", "type": "text", "data": {"text": '["one", "two"]'}},
@@ -54,11 +55,11 @@ def _loop_child():
             {"id": "end", "type": "end"},
         ],
         "edges": [
-            {"id": "a", "source": "input", "target": "items", "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
-            {"id": "b", "source": "items", "target": "loop", "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
-            {"id": "c", "source": "loop", "target": "parse", "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
-            {"id": "d", "source": "parse", "target": "loop", "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
-            {"id": "e", "source": "loop", "target": "end", "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+            {"id": "a", "source": "input", "target": "items", "sourceHandle": "message", "targetHandle": "input"},
+            {"id": "b", "source": "items", "target": "loop", "sourceHandle": "text", "targetHandle": "list"},
+            {"id": "c", "source": "loop", "target": "parse", "sourceHandle": "item", "targetHandle": "handle_parser_input"},
+            {"id": "d", "source": "parse", "target": "loop", "sourceHandle": "text", "targetHandle": "loop"},
+            {"id": "e", "source": "loop", "target": "end", "sourceHandle": "end", "targetHandle": "input"},
         ],
     }
 

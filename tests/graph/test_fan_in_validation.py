@@ -71,13 +71,11 @@ class TestPortCardinalityRegistry:
         assert cardinality.exclusive is True
         assert cardinality.cardinality == "one"
 
-    def test_parser_input_multi_compatible(self):
-        """Parser input handle must be multi-compatible (templates)."""
-        cardinality = get_port_cardinality(
-            ModelAgentFlowTypesModel.PARSER,
-            'handle_parser_input'
-        )
-        assert cardinality.multi_compatible is True
+    def test_parser_variables_do_not_have_a_multi_input_override(self):
+        # Any variable name, including the former default, denotes a distinct port.
+        for variable in ('handle_parser_input', 'title'):
+            cardinality = get_port_cardinality(ModelAgentFlowTypesModel.PARSER, variable)
+            assert not cardinality.multi_compatible
 
     def test_text_input_exclusive(self):
         """Text input handle must be exclusive."""
@@ -141,7 +139,7 @@ class TestValidateEdgeFanInCompatibility:
             )
         ]
         
-        errors = validate_edge_fan_in_compatibility(nodes, edges, mode="warn")
+        errors = validate_edge_fan_in_compatibility(nodes, edges)
         
         # No fan-in warnings for single edge
         fan_in_errors = [e for e in errors if 'FanIn' in e.get('type', '') or 'Cardinality' in e.get('type', '')]
@@ -171,12 +169,12 @@ class TestValidateEdgeFanInCompatibility:
             ),
         ]
         
-        errors = validate_edge_fan_in_compatibility(nodes, edges, mode="warn")
+        errors = validate_edge_fan_in_compatibility(nodes, edges)
         
         assert errors == []
 
-    def test_exclusive_port_multiple_edges_warning(self):
-        """Exclusive port with multiple edges should produce warning."""
+    def test_exclusive_port_multiple_edges_error(self):
+        """An exclusive input cannot collect simultaneous values."""
         nodes = {
             'source1': type('MockNode', (), {'node_type': ModelAgentFlowTypesModel.USER_INPUT})(),
             'source2': type('MockNode', (), {'node_type': ModelAgentFlowTypesModel.USER_INPUT})(),
@@ -199,12 +197,12 @@ class TestValidateEdgeFanInCompatibility:
             ),
         ]
         
-        errors = validate_edge_fan_in_compatibility(nodes, edges, mode="warn")
+        errors = validate_edge_fan_in_compatibility(nodes, edges)
         
-        # Should have exclusive violation warning
+        # Should have exclusive violation error
         violation_errors = [e for e in errors if e.get('code') == 'PORT_CARDINALITY_EXCLUSIVE_VIOLATION']
         assert len(violation_errors) >= 1
-        assert violation_errors[0]['severity'] == 'warning'
+        assert violation_errors[0]['severity'] == 'error'
 
     def test_ambiguous_port_multiple_edges_advisory(self):
         """Ambiguous port with multiple edges should produce advisory warning."""
@@ -231,7 +229,7 @@ class TestValidateEdgeFanInCompatibility:
             ),
         ]
         
-        errors = validate_edge_fan_in_compatibility(nodes, edges, mode="warn")
+        errors = validate_edge_fan_in_compatibility(nodes, edges)
         
         # Should have ambiguous cardinality advisory
         ambiguous_errors = [e for e in errors if e.get('code') == 'PORT_FAN_IN_CARDINALITY_AMBIGUOUS']
@@ -249,7 +247,7 @@ class TestValidateEdgeFanInCompatibility:
             EdgeNodeModel(id='edge_beta', source='source2', target='text', targetHandle='handle_flow_input'),
         ]
         
-        errors = validate_edge_fan_in_compatibility(nodes, edges, mode="warn")
+        errors = validate_edge_fan_in_compatibility(nodes, edges)
 
         assert len(errors) == 1
         assert set(errors[0]['edge_ids']) == {'edge_alpha', 'edge_beta'}
@@ -289,7 +287,6 @@ class TestGraphContractReport:
     def test_to_normalized_dict(self):
         """to_normalized_dict produces CI-stable output."""
         report = GraphContractReport(
-            mode="warn",
             edge_count=5,
             node_count=3,
         )
@@ -305,39 +302,38 @@ class TestGraphContractReport:
         assert normalized['diagnostics'][1]['code'] == 'CODE_B'
 
 
-class TestAgentFlowModelContractConfig:
-    """Test AgentFlowModel with ContractConfig."""
-
-    def test_model_has_contract_config(self):
-        """AgentFlowModel should have contract_config field."""
+class TestAgentFlowModelReport:
+    def test_model_has_one_validation_mode(self):
         from magic_agents.agt_flow import build
         
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'end', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
+                {'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
         graph = build(graph_json, message="test")
         
-        assert hasattr(graph, 'contract_config')
-        assert graph.contract_config.mode == "warn"
+        assert not hasattr(graph, 'contract_config')
+        assert graph.contract_report.mode == 'strict'
 
     def test_model_can_get_contract_errors(self):
         """AgentFlowModel can get contract errors."""
         from magic_agents.agt_flow import build
         
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'end', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
+                {'source': 'input', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
@@ -349,5 +345,3 @@ class TestAgentFlowModelContractConfig:
         
         assert isinstance(errors, list)
         assert isinstance(warnings, list)
-
-

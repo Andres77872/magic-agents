@@ -81,8 +81,8 @@ class SubgraphShape:
     """The named inputs and outputs of a subgraph, as an inner node exposes them."""
 
     def __init__(self, flow: Mapping):
-        from magic_agents.spec.interface import graph_interface
-        interface = graph_interface(flow)
+        from magic_agents.spec.interface import _interface
+        interface = _interface(flow)
         self.inputs: list[dict] = interface['inputs']
         self.outputs: list[dict] = interface['outputs']
         self.chat_input: bool = interface['chat_input'] is not None

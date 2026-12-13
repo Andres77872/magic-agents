@@ -4,7 +4,7 @@ unless the author wires them out.
 - every llm and send_message node of the run's own graph streams to the caller;
 - an ``inner`` node forwards its sub-flow's content (reasoning) events only
   when its ``stream`` (``reasoning_stream``) output is wired, or with
-  ``forward_streams: true`` (what version 1 always did; the migrator sets it);
+  ``forward_streams: true``;
 - an edge from a stream output receives the whole text when the node completes;
 - the usage of a hidden sub-flow call is still reported (``TOOL_USAGE``).
 """
@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 from magic_agents.agt_flow import build
-from magic_agents.spec import graph_interface, migrate_v1_to_v2
+from magic_agents.spec import graph_interface
 from tests.support.openai_wire import (OpenAIWire, chunks, deltas, edge, failures, llm_graph, node, of_type, out,
                                        reply, run)
 
@@ -94,27 +94,10 @@ async def test_a_send_message_inside_a_custom_node_is_hidden_unless_forwarded():
     assert [delta.content for delta in deltas(shown, 'content')] == ['working on it']
 
 
-async def test_a_version_1_inner_flow_still_forwards_its_stream(monkeypatch):
-    OpenAIWire(reply('Lima'), reply('Lima')).install(monkeypatch)
-    v1_child = {'nodes': [
-        {'id': 'in', 'type': 'user_input'},
-        {'id': 'model', 'type': 'client', 'data': {'engine': 'openai', 'model': 'fake', 'api_info': {'api_key': 'k'}}},
-        {'id': 'llm', 'type': 'llm', 'data': {}}, {'id': 'out', 'type': 'end'}],
-        'edges': [{'id': 'a', 'source': 'in', 'sourceHandle': 'handle_user_message', 'target': 'llm',
-                   'targetHandle': 'handle_user_message'},
-                  {'id': 'b', 'source': 'model', 'sourceHandle': 'handle-client-provider', 'target': 'llm',
-                   'targetHandle': 'handle-client-provider'},
-                  {'id': 'c', 'source': 'llm', 'sourceHandle': 'handle_generated_content', 'target': 'out',
-                   'targetHandle': 'handle_flow_input'}]}
-    v1 = {'nodes': [{'id': 'in', 'type': 'user_input'}, {'id': 'sub', 'type': 'inner', 'data': {'magic_flow': v1_child}},
-                    {'id': 'out', 'type': 'end'}],
-          'edges': [{'id': 'e1', 'source': 'in', 'sourceHandle': 'handle_user_message', 'target': 'sub',
-                     'targetHandle': 'handle_user_message'},
-                    {'id': 'e2', 'source': 'sub', 'sourceHandle': 'handle_execution_content', 'target': 'out',
-                     'targetHandle': 'handle_flow_input'}]}
-    for spec in (v1, migrate_v1_to_v2(v1)):
-        _, events = await run(spec)
-        assert paths(events, 'content') == [['sub', 'llm']]
+async def test_forward_streams_explicitly_forwards_an_unwired_inner_stream(monkeypatch):
+    OpenAIWire(reply('Lima')).install(monkeypatch)
+    _, events = await run(parent(llm_graph({}), forward_streams=True))
+    assert paths(events, 'content') == [['sub', 'llm']]
 
 
 async def test_a_wired_llm_stream_delivers_the_whole_text_instead_of_never_arriving(monkeypatch):

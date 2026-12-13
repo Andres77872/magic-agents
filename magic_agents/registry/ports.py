@@ -130,10 +130,8 @@ class Port:
     """One input or output of a node type.
 
     ``name`` is the port's name in graph JSON version 2: the one name edges use.
-    ``handle`` is the name the node uses internally (and graph JSON version 1
-    used on edges); build() translates ``name`` to ``handle``. A version 1
-    graph could rename the handle with ``data.handles``; ``rename`` lists the
-    keys the node reads, in order, and the version 1 migrator reads them.
+    ``handle`` is the name used internally after lowering. Constructor
+    overrides are private to the node system.
     """
 
     handle: str
@@ -151,16 +149,9 @@ class Port:
     # Input that overrides config field ``setting`` at run time (an execution
     # setting, not data): lifecycle child calls cannot target it.
     setting: Optional[str] = None
-    # Output name an author may use for another output (``alias_of``); build()
-    # reroutes such an edge to the real one.
-    alias_of: Optional[str] = None
     # Name in graph JSON version 2 (lower snake_case, unique per node, direction
     # and mode). Omitted: derived with default_port_name().
     name: Optional[str] = None
-    # False: the declaration exists only for version 1 graphs (an alias output,
-    # or a default member of a family whose names the graph chooses). It is
-    # not a version 2 port and the catalog does not list it.
-    v2: bool = True
     # Config field whose value is this port's type (a named graph input
     # declares its type in data); ``port`` is the type when the field is unset.
     type_field: Optional[str] = None

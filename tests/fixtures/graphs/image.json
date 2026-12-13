@@ -42,7 +42,6 @@
       "id": "31889173-9c33-4c0f-90ea-9be8953d29e6",
       "type": "llm",
       "data": {
-        "model": "",
         "top_p": 1,
         "temperature": 0.7,
         "stream": true,

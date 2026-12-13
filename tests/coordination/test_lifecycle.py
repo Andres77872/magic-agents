@@ -31,7 +31,7 @@ def parser(name):
 
 def hook(name, template, *, phase='onStart', target='target', failure_policy='preserve'):
     return NodeHook(HookNodeModel(function_template=template, lifecycle_event=phase,
-        target_node_id=target, failure_policy=failure_policy), node_id=name, node_type='hook')
+        target_node_ids=[target] if target is not None else [], failure_policy=failure_policy), node_id=name, node_type='hook')
 
 
 def connection(source, target, handle):

@@ -11,7 +11,7 @@ Execute a user-defined Python function template at a lifecycle point in graph ex
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -31,10 +31,9 @@ Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GR
 | `timeout_override` | `integer` | Optional | `null` | Per-hook timeout in seconds (global default 30s) |
 | `hook_type` | `string` | Optional | `"custom"` | Legacy label; does not select a lifecycle event |
 | `lifecycle_event` | `string or null` | Optional | `null` | `onStart`, `onDeliver`, `onError`, `onFinish`, or `onCancel`; null retains the connection observer |
-| `target_node_id` | `string or null` | Optional | `null` | Node scope; otherwise use the enabled edge attachment |
 | `failure_policy` | `string` | Optional | `"preserve"` | `preserve` current request/outcome or `fail` when a control fails |
 | `hook_mode` | `string` | Optional | `"python"` | `python` runs `function_template`; `messages` makes the Hook the coordination messaging binding for its targets |
-| `target_node_ids` | `array or null` | Optional | `null` | Several target nodes (alternative to `target_node_id`) |
+| `target_node_ids` | `array` | Optional | `[]` | List of unique target IDs, including for a single target. For edge scope leave it empty and use an edge binding. |
 | `messaging_engine` | `string` | Optional | `"in_memory"` | `messages` mode: `in_memory` or `db_persistence` (needs an integrated core storage adapter) |
 | `messaging_by_target` | `object or null` | Optional | `null` | `messages` mode: per-target `messaging` config (`enabled`, `role`, `peers`, …) keyed by target node id |
 
@@ -46,7 +45,7 @@ The function receives `(context, chat_log)`. `context.request["content"]` is an 
 
 Return `None`/`{"action": "pass"}`, `{"action": "input", "content": ...}` before execution/delivery, `{"action": "outcome", "outcome": ...}`, or `{"action": "redirect", "connection": "edge-id", "content": ...}`. Ordinary node results map output handles to content; tool results contain the native tool return. Cancellation is pass-only and cannot start recovery work.
 
-Wire `handle-child-call` (alias `handles.child_call`) to the child's data input. This is an on-demand capability, not a normal scheduler dependency. `await context.call(edge_id, content)` returns the completed child record; redirect adopts its outcome. The child runs its own controls. Nested calls share a bounded deadline and invocation budget. Original failures and child records remain in the execution trace; only the adopted tool result returns under the model's original tool-call ID.
+Wire `child_call` to the child's data input. This is an on-demand capability, not a normal scheduler dependency. `await context.call(edge_id, content)` returns the completed child record; redirect adopts its outcome. The child runs its own controls. Nested calls share a bounded deadline and invocation budget. Original failures and child records remain in the execution trace; only the adopted tool result returns under the model's original tool-call ID.
 
 Controls are awaited. For controlled ordinary nodes, processor output is buffered until finish controls complete; nodes without controls keep their existing streaming behavior. Pass preserves unchanged operational values, including client objects and tool definitions. Hook code has a fresh execution namespace per invocation. The existing observer registry remains responsible for run persistence and accounting.
 

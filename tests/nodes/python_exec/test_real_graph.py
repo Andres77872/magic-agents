@@ -15,8 +15,8 @@ from magic_agents.node_system import NodePythonExec
 async def test_python_exec_runs_real_code_with_dynamic_handler_input():
     graph = build(
         {
+            "schema_version": 2,
             "type": "graph",
-            "contract_config": {"mode": "strict"},
             "nodes": [
                 {
                     "id": "input",
@@ -40,15 +40,15 @@ async def test_python_exec_runs_real_code_with_dynamic_handler_input():
                     "id": "input-python",
                     "source": "input",
                     "target": "python",
-                    "sourceHandle": "handle_user_message",
+                    "sourceHandle": "message",
                     "targetHandle": "message",
                 },
                 {
                     "id": "python-end",
                     "source": "python",
                     "target": "end",
-                    "sourceHandle": "handle-python_exec-result",
-                    "targetHandle": "handle_flow_input",
+                    "sourceHandle": "result",
+                    "targetHandle": "input",
                 },
             ],
         },

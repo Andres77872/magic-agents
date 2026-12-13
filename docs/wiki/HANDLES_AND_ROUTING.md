@@ -1,6 +1,8 @@
 # Handles and routing
 
-Handles are the routing contract of the graph runtime.
+Use [public port names](GRAPH_FORMAT_V2.md#ports) for `sourceHandle`
+and `targetHandle` in graph JSON. The names below that start with
+`handle` describe internal event routing after lowering.
 
 ## The protocol
 
@@ -52,63 +54,33 @@ flowchart LR
 | `codex` | `handle_user_message` |
 | `memory` | `handle_memory_output` |
 
-## Legacy handle migration
+## Edges in graph JSON
 
-**⚠️ Clean-break policy**: Legacy handle `handle_generated_end` is no longer emitted by any node. An edge that still uses it gets a `LegacyHandleRejected` diagnostic; that diagnostic does not block the run, but the edge never receives a value, so its target waits and then times out or is bypassed.
-
-Previous versions emitted `handle_generated_end` from:
-- `llm` → now emits `handle_generated_content`
-- `parser` → now emits `handle_parser_output`
-- `send_message` → now emits `handle_message_output`
-
-The `end` node input handle changed from `handle_generated_end` to `handle_flow_input`.
-
-Users must reconnect edges manually after migration. See [JSON_CONTRACT.md](../JSON_CONTRACT.md) for complete contract.
-
-## Handle overrides
-
-Most nodes allow overrides through `data.handles`.
-
-Example:
+Every edge names its source node, output port, target node and input port.
+The [registry](NODE_REGISTRY.md) determines which ports exist in the
+node's current mode. Public port names are fixed. Parser variables,
+conditional branches and named graph inputs are examples of names an
+author chooses within a port family.
 
 ```json
-{
-  "type": "llm",
-  "data": {
-    "handles": {
-      "output_generated": "answer",
-      "output_content": "stream"
-    }
-  }
-}
+{"id": "lookup", "source": "search", "sourceHandle": "tool", "target": "agent", "targetHandle": "tools"}
 ```
 
-## Tool routing nuance
+Connect each tool to `tools` on the LLM. The runtime assigns a numbered
+internal tool slot to each edge in order. A Fetch used as a step emits
+`response`. Set `tool_mode` to `true` for its `tool` output. A Python
+node in code mode emits `result`.
 
-Tool-capable nodes routed into an `llm` use special handle assignment.
+## Fan-in and completion
 
-- `fetch` in `tool_mode` uses its configured output handle
-- `python_exec` in tool mode, `inner` in `tool_mode`, `mcp`, and `node_tool` use `handle-tool-definition` (`inner` honours `data.handles.tool`)
-- `python_exec` is node mode when `tool_mode` is `false`, or when it has `data.code` and `tool_mode` is not `true`; node mode emits `handle-python_exec-result` and is skipped by automatic LLM tool-handle assignment. `data.code` with `tool_mode: true` is a fixed tool
-- `build()` can auto-fill missing `targetHandle` values as `handle-tool-definition-0`, `handle-tool-definition-1`, and so on
+A `many` input collects its incoming edges. A `one` input may have
+different sources on mutually exclusive branches. The dispatcher tracks
+readiness by edge ID, so separate edges remain distinct even when they
+deliver to the same input. Missing ports and incompatible connections
+fail [validation](VALIDATION.md).
 
-That auto-fill behavior is specific to tool-capable nodes routed into `llm`; it is not a generic missing-handle rule for the whole graph.
-
-## Target-side validation matters now
-
-Routing is no longer documented only from the source side.
-
-- `sourceHandle` is validated against the source node contract
-- `targetHandle` is also validated against the target node contract
-- multiple edges into the same `targetHandle` are checked against port cardinality: a `many` port joins them; a one-value port accepts several only when they are exclusive (different routes of one conditional, or a node's outputs and its error output), see [GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md#one-value-per-input)
-
-See [VALIDATION.md](VALIDATION.md) for the exact enforcement nuances and current `warn`/`shadow`/partial-`strict` behavior.
-
-## `handle-void`
-
-`handle-void` is a special internal sink handle.
-
-During build, edges targeting `handle-void` are rewritten to the injected internal `void` node. An edge with no `targetHandle` (after tool-handle backfilling) defaults to `handle-void`, so it is silently routed to the sink and its target receives nothing.
+`build()` adds an internal sink and a uniquely identified edge from each
+End node to that sink. Always specify an input on authored edges.
 
 ## Edge-level hooks
 
@@ -129,8 +101,6 @@ Those are executor/control signals, not user-defined branch handles.
 
 ## Practical advice
 
-- be explicit with `sourceHandle` and `targetHandle`
-- document custom handles in shared graph specs
-- use canonical handles only — legacy handles get a `LegacyHandleRejected` diagnostic and never deliver
-
-See [VALIDATION.md](VALIDATION.md) for what the build catches and [JSON_CONTRACT.md](../JSON_CONTRACT.md) for the complete contract.
+Use the catalog to select a port in the node’s current mode. Keep a
+stable edge ID when a Hook selects the edge or its trace needs to survive
+edits. See [Graph examples](GRAPH_FORMAT.md).

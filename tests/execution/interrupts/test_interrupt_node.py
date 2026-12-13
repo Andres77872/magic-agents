@@ -227,7 +227,7 @@ async def test_a_coordinated_run_refuses_an_interrupt_before_any_node_runs(monke
     spec = coordinated(participant_in_body=False)
     spec['nodes'].append({'id': 'ask', 'type': 'interrupt', 'data': {'message': 'ok?'}})
     spec['edges'].append({'id': 'to-ask', 'source': 'input', 'target': 'ask',
-                          'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_interrupt_payload'})
+                          'sourceHandle': 'message', 'targetHandle': 'payload'})
     started = counting(monkeypatch, NodeParser)
     with pytest.raises(CoordinationError) as refused:
         async for _ in run_agent(build(spec, message='Hello')):

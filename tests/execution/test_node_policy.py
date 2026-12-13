@@ -263,7 +263,7 @@ async def test_an_onerror_hook_answers_before_the_policy_fallback():
     async with http(500) as (url, _):
         spec = fetch_graph(url, {'on_error': {'fallback': {'response': {'call': 'policy'}}}})
         spec['nodes'].append(node('recover', 'hook', {
-            'lifecycle_event': 'onError', 'target_node_id': 'get', 'failure_policy': 'fail',
+            'lifecycle_event': 'onError', 'target_node_ids': ['get'], 'failure_policy': 'fail',
             'function_template': (
                 'def recover(context, chat_log):\n'
                 '    return {"action": "outcome", "outcome": {"status": "success", '

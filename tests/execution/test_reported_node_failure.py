@@ -34,6 +34,7 @@ def edge(identifier, source, target, source_handle, target_handle):
 
 
 LLM_FLOW = {
+    "schema_version": 2,
     "type": "chat",
     "nodes": [
         {"id": "input", "type": "user_input"},
@@ -42,9 +43,9 @@ LLM_FLOW = {
         {"id": "end", "type": "end"},
     ],
     "edges": [
-        edge("input-llm", "input", "llm", "handle_user_message", "handle_user_message"),
-        edge("client-llm", "client", "llm", "handle-client-provider", "handle-client-provider"),
-        edge("llm-end", "llm", "end", "handle_generated_content", "handle_flow_input"),
+        edge("input-llm", "input", "llm", "message", "message"),
+        edge("client-llm", "client", "llm", "client", "client"),
+        edge("llm-end", "llm", "end", "content", "input"),
     ],
 }
 
@@ -124,6 +125,7 @@ async def test_client_configuration_error_ends_the_run_at_once():
 
 
 PARSER_FLOW = {
+    "schema_version": 2,
     "type": "graph",
     "nodes": [
         {"id": "input", "type": "user_input"},
@@ -131,8 +133,8 @@ PARSER_FLOW = {
         {"id": "end", "type": "end"},
     ],
     "edges": [
-        edge("input-parser", "input", "parser", "handle_user_message", "value"),
-        edge("parser-end", "parser", "end", "handle_parser_output", "handle_flow_input"),
+        edge("input-parser", "input", "parser", "message", "value"),
+        edge("parser-end", "parser", "end", "text", "input"),
     ],
 }
 
@@ -145,16 +147,16 @@ def chain_flow(loop: bool):
         {"id": "after", "type": "parser", "data": {"text": "[{{ v }}]"}},
         {"id": "end", "type": "end"},
     ]
-    chain = [edge("echo-after", "echo", "after", "handle_parser_output", "v")]
+    chain = [edge("echo-after", "echo", "after", "text", "v")]
     if not loop:
-        return {"type": "graph", "nodes": nodes, "edges": [
-            edge("input-echo", "input", "echo", "handle_user_message", "item"), *chain,
-            edge("after-end", "after", "end", "handle_parser_output", "handle_flow_input")]}
-    return {"type": "graph", "nodes": [*nodes, {"id": "loop", "type": "loop"}], "edges": [
-        edge("input-loop", "input", "loop", "handle_user_message", "handle_list"),
-        edge("loop-echo", "loop", "echo", "handle_item", "item"), *chain,
-        edge("after-loop", "after", "loop", "handle_parser_output", "handle_loop"),
-        edge("loop-end", "loop", "end", "handle_end", "handle_flow_input")]}
+        return {"schema_version": 2, "type": "graph", "nodes": nodes, "edges": [
+            edge("input-echo", "input", "echo", "message", "item"), *chain,
+            edge("after-end", "after", "end", "text", "input")]}
+    return {"schema_version": 2, "type": "graph", "nodes": [*nodes, {"id": "loop", "type": "loop"}], "edges": [
+        edge("input-loop", "input", "loop", "message", "list"),
+        edge("loop-echo", "loop", "echo", "item", "item"), *chain,
+        edge("after-loop", "after", "loop", "text", "loop"),
+        edge("loop-end", "loop", "end", "end", "input")]}
 
 
 @pytest.mark.parametrize("loop", [False, True], ids=["reactive", "loop"])
@@ -220,7 +222,7 @@ async def test_a_diagnostic_from_a_node_nothing_waits_on_is_not_a_failure(monkey
     monkeypatch.setattr(NodeParser, "process", report_only)
     flow = copy.deepcopy(PARSER_FLOW)
     flow["nodes"].append({"id": "side", "type": "parser", "data": {"text": "{{ value }}"}})
-    flow["edges"].append(edge("input-side", "input", "side", "handle_user_message", "value"))
+    flow["edges"].append(edge("input-side", "input", "side", "message", "value"))
     graph = build(flow, message="ok")
 
     events, hook, _ = await run(graph)

@@ -435,29 +435,29 @@ class TestEdgeScopedErrorCascade:
         monkeypatch.setattr(NodeParser, "process", delayed)
 
         def sub(prefix, template):
-            return {"type": "graph", "nodes": [
+            return {"schema_version": 2, "type": "graph", "nodes": [
                 {"id": f"{prefix}-in", "type": "user_input"},
                 {"id": f"{prefix}-p", "type": "parser", "data": {"text": template}},
                 {"id": f"{prefix}-end", "type": "end"},
             ], "edges": [
                 {"id": f"{prefix}1", "source": f"{prefix}-in", "target": f"{prefix}-p",
-                 "sourceHandle": "handle_user_message", "targetHandle": "value"},
+                 "sourceHandle": "message", "targetHandle": "value"},
                 {"id": f"{prefix}2", "source": f"{prefix}-p", "target": f"{prefix}-end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ]}
 
         nodes = [{"id": "input", "type": "user_input"},
                  {"id": "fmt", "type": "parser", "data": {"text": "A={{ a }}|B={{ b }}|C={{ c }}"}},
                  {"id": "end", "type": "end"}]
         edges = [{"id": "fmt-end", "source": "fmt", "target": "end",
-                  "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"}]
+                  "sourceHandle": "text", "targetHandle": "input"}]
         for name, template in (("a", "AAA"), ("b", "{{ missing.invalid() }}"), ("c", "CCC")):
-            nodes.append({"id": f"inner-{name}", "type": "inner", "data": {"magic_flow": sub(name, template)}})
+            nodes.append({"id": f"inner-{name}", "type": "inner", "data": {"forward_streams": True, "flow": sub(name, template)}})
             edges += [{"id": f"in-{name}", "source": "input", "target": f"inner-{name}",
-                       "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                       "sourceHandle": "message", "targetHandle": "input"},
                       {"id": f"{name}-fmt", "source": f"inner-{name}", "target": "fmt",
-                       "sourceHandle": "handle_execution_content", "targetHandle": name}]
-        graph = build({"type": "graph", "timeout": 5, "nodes": nodes, "edges": edges}, message="go")
+                       "sourceHandle": "content", "targetHandle": name}]
+        graph = build({"schema_version": 2, "type": "graph", "timeout": 5, "nodes": nodes, "edges": edges}, message="go")
         await wait_for(_drain(run_agent(graph)), 5)
         assert graph.nodes["fmt"].outputs["handle_parser_output"]["content"] == "A=AAA|B=|C=CCC"
 

@@ -16,16 +16,16 @@ from magic_agents.node_system.NodeParser import NodeParser
 def loop_graph():
     edge = lambda source, target, sh, th: {'id': f'{source}-{target}-{th}', 'source': source, 'target': target,
                                            'sourceHandle': sh, 'targetHandle': th}
-    return {'type': 'graph', 'debug': False, 'timeout': 2, 'nodes': [
+    return {'schema_version': 2, 'type': 'graph', 'debug': False, 'timeout': 2, 'nodes': [
         {'id': 'input', 'type': 'user_input'},
         {'id': 'loop', 'type': 'loop'},
         {'id': 'target', 'type': 'parser', 'data': {'text': '{{ handle_parser_input }}'}},
         {'id': 'end', 'type': 'end'},
     ], 'edges': [
-        edge('input', 'loop', 'handle_user_message', 'handle_list'),
-        edge('loop', 'target', 'handle_item', 'handle_parser_input'),
-        edge('target', 'loop', 'handle_parser_output', 'handle_loop'),
-        edge('loop', 'end', 'handle_end', 'handle_flow_input'),
+        edge('input', 'loop', 'message', 'list'),
+        edge('loop', 'target', 'item', 'handle_parser_input'),
+        edge('target', 'loop', 'text', 'loop'),
+        edge('loop', 'end', 'end', 'input'),
     ]}
 
 

@@ -12,21 +12,21 @@ logger = logging.getLogger(__name__)
 
 class NodeParser(Node):
     """
-    Parser node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    Parser node.
+
     """
-    # Default output handle name - can be overridden by JSON data.handles
+    # Default output handle name
     DEFAULT_OUTPUT_HANDLE = 'handle_parser_output'
 
     def __init__(self, data: ParserNodeModel, handles: Optional[dict] = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.text = data.text
+        self.text = data.text or ""
         # The variables whose text value is parsed as JSON (data.parse_json, plus
         # the ones build() found fed by a JSON-typed output).
         self.parse_json = frozenset(data.parse_json)
         # port JSON: the output is the value the rendered text is.
         self.output_json = data.port == 'JSON'
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.OUTPUT_HANDLE = handles.get('output', handles.get('result', self.DEFAULT_OUTPUT_HANDLE))
 
@@ -74,18 +74,12 @@ register_node(NodeDefinition(
                  'parse_json, has its text parsed as JSON first.'),
     node_class=NodeParser,
     config_model=ParserNodeModel,
-    inputs=(
-        # Version 1 default variable name; in version 2 every input is a
-        # variable named by the graph (the family below).
-        Port('handle_parser_input', T.ANY, 'Template variable.', cardinality='many', v2=False),
-    ),
     input_families=(
         PortFamily('variables', T.ANY, 'Template variables: each input is a variable named after its port.',
-                   prefix='handle_parser_input_', open=True, shares='handle_parser_input'),
+                   prefix='handle_parser_input_', open=True),
     ),
     outputs=(
         Port(NodeParser.DEFAULT_OUTPUT_HANDLE, T.TEXT, 'The rendered template (port JSON: the value it is).',
              rename=('output', 'result'), name='text', type_field='port'),
     ),
-    field_aliases={'content': 'text', 'template': 'text'},
 ))

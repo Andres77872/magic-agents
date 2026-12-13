@@ -8,18 +8,19 @@ from magic_agents.agt_flow import build
 
 def _mixed_types_graph():
     return {
+        "schema_version": 2,
         "type": "chat",
         "edges": [
             {"id": "mixed-to-loop", "source": "mixed-data", "target": "loop-node",
-             "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+             "sourceHandle": "text", "targetHandle": "list"},
             {"id": "loop-to-parser", "source": "loop-node", "target": "type-analyzer",
-             "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+             "sourceHandle": "item", "targetHandle": "handle_parser_input"},
             {"id": "parser-to-loop", "source": "type-analyzer", "target": "loop-node",
-             "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+             "sourceHandle": "text", "targetHandle": "loop"},
             {"id": "loop-to-send", "source": "loop-node", "target": "send-results",
-             "sourceHandle": "handle_end", "targetHandle": "handle_send_extra"},
+             "sourceHandle": "end", "targetHandle": "extra"},
             {"id": "send-to-end", "source": "send-results", "target": "end-node",
-             "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+             "sourceHandle": "message", "targetHandle": "input"},
         ],
         "nodes": [
             {"id": "user-input", "type": "user_input"},
@@ -27,7 +28,7 @@ def _mixed_types_graph():
             {"id": "loop-node", "type": "loop", "data": {}},
             {"id": "type-analyzer", "type": "parser",
              "data": {"text": "{{ handle_parser_input | tojson }}"}},
-            {"id": "send-results", "type": "send_message", "data": {"json_extras": "done"}},
+            {"id": "send-results", "type": "send_message", "data": {"message": "done"}},
             {"id": "end-node", "type": "end"},
         ],
     }

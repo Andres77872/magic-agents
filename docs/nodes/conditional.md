@@ -17,7 +17,7 @@ instead (`jev.base_url`, default `https://api.typesafe.ai/v1`, and an optional
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -89,10 +89,7 @@ Context inputs and routes keep the names the node's config gives them.
 }
 ```
 
-Connect a `client` output to `handle-client-provider` and state to `handle_input`.
-Custom handles use `handles.client_provider` (or `handles.client`) and
-`handles.input`/`handles.context`. When both client aliases are provided,
-`client_provider` takes precedence.
+Connect a Client’s `client` output to `client` on the Conditional and send state to `input`.
 Choice questions have 1–255 named criteria; score questions have 2–10 ordered
 descriptions. Instructions and descriptions can be strings, JSON objects, or
 arrays. Choice descriptions may be null. Noul optionally accepts a `criteria`

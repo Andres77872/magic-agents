@@ -5,7 +5,6 @@ Phase 5.4: ChatNodeModel validation tests per spec.md scenarios:
 - Valid ChatNodeModel without session passes with auto-create
 - Invalid custom_messages raises ValidationError
 - Extra fields forbidden, raises ValidationError
-- Legacy fields preserved (message, memory, handles)
 - messages_append_mode=False default (backward compat)
 """
 import pytest
@@ -43,16 +42,9 @@ class TestChatNodeModelValidation:
         assert "Extra inputs are not permitted" in error_str
         assert "measured" in error_str
 
-    def test_legacy_fields_preserved(self):
-        """Legacy fields (message, memory, handles) are preserved for backward compat."""
-        model = ChatNodeModel(
-            message="Hello",  # Legacy message field
-            memory={"stm": 5, "ltm": 10, "max_input_tokens": 4000},
-            handles={"system_context": "custom-system", "user_message": "custom-user"}
-        )
-        assert model.message == "Hello"
-        assert model.memory["stm"] == 5
-        assert model.handles["system_context"] == "custom-system"
+    def test_message_cannot_be_set_in_chat_config(self):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            ChatNodeModel(message="hello")
 
     def test_messages_append_mode_default_false(self):
         """messages_append_mode=False default (backward compat)."""

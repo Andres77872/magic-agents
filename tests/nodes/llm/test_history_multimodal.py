@@ -12,6 +12,7 @@ IMAGE = 'data:image/png;base64,iVBORw0KGgo='
 
 def graph(history):
     return {
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input', 'data': {}},
             {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'fake',
@@ -20,9 +21,9 @@ def graph(history):
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
-            {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-            {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
-            {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+            {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+            {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+            {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
         ],
     }
 

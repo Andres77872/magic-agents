@@ -1,9 +1,4 @@
-"""
-AgentFlowModel - Model representing an agent flow graph.
-
-NEW (Phase 3): Added ContractConfig and GraphContractReport for validation
-mode integration and diagnostic reporting.
-"""
+"""Built execution graph and its validation report."""
 from typing import Any, Optional, Dict, List, Literal
 from datetime import datetime
 
@@ -13,44 +8,6 @@ from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel
 from magic_agents.debug.config import DebugConfig
 from magic_agents.hooks.flow_hooks import FlowHooks
 from magic_agents.models.coordination import CoordinationPolicy
-
-
-class ContractConfig(BaseModel):
-    """
-    Validation enforcement configuration (Phase 3).
-    
-    Controls how validation diagnostics are handled during build and execution.
-    
-    Attributes:
-        mode: Validation mode - "off", "shadow", "warn", or "strict"
-            - off: Disable all contract validation (rollback path)
-            - shadow: Compute diagnostics, attach to report, no surfacing
-            - warn: Surface diagnostics as warnings, execution proceeds (default)
-            - strict: Block on errors (deferred to follow-up)
-        strict_runtime: Runtime delivery validation (Phase 4, deferred)
-    """
-    mode: Literal["off", "shadow", "warn", "strict"] = Field(default="warn")
-    strict_runtime: bool = Field(default=False)
-    
-    @property
-    def is_off(self) -> bool:
-        """Check if mode is off (no validation)."""
-        return self.mode == "off"
-    
-    @property
-    def is_shadow(self) -> bool:
-        """Check if mode is shadow (compute but don't surface)."""
-        return self.mode == "shadow"
-    
-    @property
-    def is_warn(self) -> bool:
-        """Check if mode is warn (surface but don't block)."""
-        return self.mode == "warn"
-    
-    @property
-    def is_strict(self) -> bool:
-        """Check if mode is strict (block on errors)."""
-        return self.mode == "strict"
 
 
 class GraphContractReport(BaseModel):
@@ -73,7 +30,7 @@ class GraphContractReport(BaseModel):
     )
     
     diagnostics: List[Dict[str, Any]] = Field(default_factory=list)
-    mode: str = Field(default="warn")
+    mode: Literal["strict"] = "strict"
     edge_count: int = Field(default=0)
     node_count: int = Field(default=0)
     # Timestamp excluded from normalized serialization for CI stability
@@ -134,7 +91,6 @@ class AgentFlowModel(BaseModel):
         debug_config: Optional debug configuration
         nodes: Dictionary of node_id -> node instance
         edges: List of edge connections
-        contract_config: Validation configuration (Phase 3)
         _validation_errors: Internal list of validation errors (not persisted)
         _contract_report: Internal validation report (Phase 3)
     """
@@ -150,9 +106,6 @@ class AgentFlowModel(BaseModel):
     nodes: dict[str, Any]
     edges: list[EdgeNodeModel]
     timeout: float = Field(default=60.0, ge=1.0, description="Graph-level timeout for node input waiting (seconds)")
-    
-    # NEW: Validation configuration (Phase 3)
-    contract_config: ContractConfig = Field(default_factory=ContractConfig)
     
     # Phase 8.1: Graph-level hook registration
     hooks: Optional[FlowHooks] = Field(

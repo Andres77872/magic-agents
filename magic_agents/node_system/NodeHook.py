@@ -93,7 +93,6 @@ class NodeHook(Node):
             else self.DEFAULT_TIMEOUT_SECONDS
         )
         self.lifecycle_event = data.lifecycle_event
-        self.target_node_id = data.target_node_id
         self.target_node_ids = data.target_ids
         self.failure_policy = data.failure_policy
         self.OUTPUT_HANDLE_CALL = handles.get('child_call', self.DEFAULT_CHILD_CALL)
@@ -387,5 +386,5 @@ register_node(NodeDefinition(
              "A lifecycle Hook's call into a target node's data input.", rename=('child_call',), name='child_call'),
     ),
     # No effect: the lifecycle point comes from lifecycle_event or the bound edge.
-    v1_only_fields=('hook_type',),
+    internal_fields=('hook_type',),
 ))

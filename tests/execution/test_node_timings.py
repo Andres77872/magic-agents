@@ -27,6 +27,7 @@ def edge(identifier, source, target, source_handle, target_handle):
 
 def four_node_graph(debug: bool):
     return build({
+        "schema_version": 2,
         "type": "graph",
         "debug": debug,
         "nodes": [
@@ -36,9 +37,9 @@ def four_node_graph(debug: bool):
             {"id": "end", "type": "end"},
         ],
         "edges": [
-            edge("input-parser", "input", "parser", "handle_user_message", "value"),
-            edge("parser-send", "parser", "send", "handle_parser_output", "handle_send_extra"),
-            edge("send-end", "send", "end", "handle_message_output", "handle_flow_input"),
+            edge("input-parser", "input", "parser", "message", "value"),
+            edge("parser-send", "parser", "send", "text", "extra"),
+            edge("send-end", "send", "end", "message", "input"),
         ],
     }, message="hi")
 

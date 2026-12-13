@@ -162,11 +162,12 @@ class TestCustomHandleOverrides:
         assert node_a.execute_count == 1
 
     @pytest.mark.asyncio
-    async def test_conditional_full_flow_with_custom_handles(self):
-        """Full flow: build → execute → verify routing with custom handle names."""
+    async def test_conditional_full_flow_with_named_outputs(self):
+        """Full flow: build → execute → verify routing with named outputs."""
         from magic_agents.agt_flow import build
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": False,
             "nodes": [
@@ -174,7 +175,6 @@ class TestCustomHandleOverrides:
                 {"id": "cond", "type": "conditional", "data": {
                     "condition": "{{ 'yes_path' if value else 'no_path' }}",
                     "output_handles": ["yes_path", "no_path"],
-                    "handles": {"input": "custom_input"},
                 }},
                 {"id": "text_yes", "type": "text", "data": {"text": "YES"}},
                 {"id": "text_no", "type": "text", "data": {"text": "NO"}},
@@ -182,15 +182,15 @@ class TestCustomHandleOverrides:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "custom_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "text_yes",
-                 "sourceHandle": "yes_path", "targetHandle": "handle_input"},
+                 "sourceHandle": "yes_path", "targetHandle": "input"},
                 {"id": "e3", "source": "cond", "target": "text_no",
-                 "sourceHandle": "no_path", "targetHandle": "handle_input"},
+                 "sourceHandle": "no_path", "targetHandle": "input"},
                 {"id": "e4", "source": "text_yes", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "h1"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "e5", "source": "text_no", "target": "end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "h1"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 

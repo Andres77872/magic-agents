@@ -25,7 +25,7 @@ from magic_agents.node_system.NodeParser import NodeParser
 from magic_llm import MagicLLM
 from magic_llm.model.ModelChatResponse import Choice, FunctionCall, Message, ModelChatResponse, ToolCall
 from magic_agents.util.aio import wait_for
-from tests.support import load_v1_fixture_graph
+from tests.support import load_fixture_graph
 
 
 pytestmark = pytest.mark.asyncio
@@ -160,11 +160,11 @@ def fallback_graph(server, *, scope="edge", callers=1):
             {"id": "end-" + suffix, "type": "end", "data": {}},
         ])
         edges.extend([
-            edge("input-" + suffix, "input", llm_id, "handle_user_message", "handle_user_message"),
-            edge("client-" + suffix, client_id, llm_id, "handle-client-provider", "handle-client-provider"),
-            edge("tool-" + suffix, "fetch-a", llm_id, "handle_fetch_output", "handle-tool-definition-0",
+            edge("input-" + suffix, "input", llm_id, "message", "message"),
+            edge("client-" + suffix, client_id, llm_id, "client", "client"),
+            edge("tool-" + suffix, "fetch-a", llm_id, "tool", "tools",
                  hook="recover-a" if scope == "edge" and index == 0 else None),
-            edge("result-" + suffix, llm_id, "end-" + suffix, "handle_generated_content", "handle_flow_input"),
+            edge("result-" + suffix, llm_id, "end-" + suffix, "content", "input"),
         ])
     for provider in ("a", "b", "c"):
         nodes.append({"id": "fetch-" + provider, "type": "fetch", "data": {
@@ -173,19 +173,19 @@ def fallback_graph(server, *, scope="edge", callers=1):
         }})
     a_data = {"function_template": RECOVER_A, "lifecycle_event": "onError"}
     if scope == "node":
-        a_data["target_node_id"] = "fetch-a"
+        a_data["target_node_ids"] = ["fetch-a"]
     nodes.extend([
         {"id": "recover-a", "type": "hook", "data": a_data},
         {"id": "recover-b", "type": "hook", "data": {"function_template": RECOVER_B,
-                                                        "lifecycle_event": "onError", "target_node_id": "fetch-b"}},
+                                                        "lifecycle_event": "onError", "target_node_ids": ["fetch-b"]}},
         {"id": "finish-c", "type": "hook", "data": {"function_template": FINISH_C,
-                                                      "lifecycle_event": "onFinish", "target_node_id": "fetch-c"}},
+                                                      "lifecycle_event": "onFinish", "target_node_ids": ["fetch-c"]}},
     ])
     edges.extend([
-        edge("a-hook-to-b", "recover-a", "fetch-b", "handle-child-call", "handle_fetch_input"),
-        edge("b-hook-to-c", "recover-b", "fetch-c", "handle-child-call", "handle_fetch_input"),
+        edge("a-hook-to-b", "recover-a", "fetch-b", "child_call", "input"),
+        edge("b-hook-to-c", "recover-b", "fetch-c", "child_call", "input"),
     ])
-    return {"type": "graph", "debug": True, "timeout": 5, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": True, "timeout": 5, "nodes": nodes, "edges": edges}
 
 
 def build_scripted(monkeypatch, data, *, callers=1):
@@ -245,14 +245,14 @@ async def test_real_fetch_three_provider_hooks_finish_before_one_tool_result(mon
     async with http_providers({"a": 429, "b": 429, "c": 200}) as (server, calls, queries, _, __):
         data = fallback_graph(server)
         data["nodes"].extend([
-            {"id": "llm-start", "type": "hook", "data": {"lifecycle_event": "onStart", "target_node_id": "llm-1",
+            {"id": "llm-start", "type": "hook", "data": {"lifecycle_event": "onStart", "target_node_ids": ["llm-1"],
                 "function_template": '''async def start(context, chat_log):
     import json
     json.dumps(context.request["content"])
     context.emit.debug({"phase": "start", "input_snapshot_is_json": True})
     return {"action": "pass"}
 '''}},
-            {"id": "llm-finish", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_id": "llm-1",
+            {"id": "llm-finish", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_ids": ["llm-1"],
                 "function_template": '''async def finish(context, chat_log):
     if context.outcome["status"] != "success":
         return {"action": "pass"}
@@ -363,17 +363,17 @@ def parser_graph(*, start_template, finish_template, child=False):
         {"id": "input", "type": "user_input", "data": {}},
         {"id": "target", "type": "parser", "data": {"text": "core:{{ handle_parser_input }}"}},
         {"id": "prepare", "type": "hook", "data": {"function_template": start_template,
-                                                       "lifecycle_event": "onStart", "target_node_id": "target"}},
+                                                       "lifecycle_event": "onStart", "target_node_ids": ["target"]}},
         {"id": "finish", "type": "hook", "data": {"function_template": finish_template,
-                                                      "lifecycle_event": "onFinish", "target_node_id": "target"}},
+                                                      "lifecycle_event": "onFinish", "target_node_ids": ["target"]}},
         {"id": "end", "type": "end", "data": {}},
     ]
-    edges = [edge("input-target", "input", "target", "handle_user_message", "handle_parser_input"),
-             edge("target-end", "target", "end", "handle_parser_output", "handle_flow_input")]
+    edges = [edge("input-target", "input", "target", "message", "handle_parser_input"),
+             edge("target-end", "target", "end", "text", "input")]
     if child:
         nodes.append({"id": "child", "type": "parser", "data": {"text": "child:{{ handle_parser_input }}"}})
-        edges.append(edge("prepare-child", "prepare", "child", "handle-child-call", "handle_parser_input"))
-    return {"type": "graph", "debug": True, "timeout": 3, "nodes": nodes, "edges": edges}
+        edges.append(edge("prepare-child", "prepare", "child", "child_call", "handle_parser_input"))
+    return {"schema_version": 2, "type": "graph", "debug": True, "timeout": 3, "nodes": nodes, "edges": edges}
 
 
 PARSER_FINISH = '''async def finish(context, chat_log):
@@ -487,11 +487,11 @@ async def test_non_fetch_python_tool_controls_keep_concurrent_callers_isolated(m
         nodes.extend([{"id": client_id, "type": "client", "data": {"engine": "openai", "model": "local-scripted-model"}},
                       {"id": llm_id, "type": "llm", "data": {"stream": False}},
                       {"id": end_id, "type": "end", "data": {}}])
-        edges.extend([edge(f"input-{index}", "input", llm_id, "handle_user_message", "handle_user_message"),
-                      edge(f"client-{index}", client_id, llm_id, "handle-client-provider", "handle-client-provider"),
-                      edge(f"tool-{index}", "compute", llm_id, "handle-tool-definition", "handle-tool-definition-0",
+        edges.extend([edge(f"input-{index}", "input", llm_id, "message", "message"),
+                      edge(f"client-{index}", client_id, llm_id, "client", "client"),
+                      edge(f"tool-{index}", "compute", llm_id, "tool", "tools",
                            hook="prepare" if scope == "edge" and index == 1 else None),
-                      edge(f"result-{index}", llm_id, end_id, "handle_generated_content", "handle_flow_input")])
+                      edge(f"result-{index}", llm_id, end_id, "content", "input")])
     prepare = '''async def prepare(context, chat_log):
     import asyncio
     await asyncio.sleep(0)
@@ -509,11 +509,11 @@ async def test_non_fetch_python_tool_controls_keep_concurrent_callers_isolated(m
 '''
     prepare_data = {"function_template": prepare, "lifecycle_event": "onStart"}
     if scope == "node":
-        prepare_data["target_node_id"] = "compute"
+        prepare_data["target_node_ids"] = ["compute"]
     nodes.extend([{"id": "prepare", "type": "hook", "data": prepare_data},
                   {"id": "finish", "type": "hook", "data": {"function_template": finish,
-                                                               "lifecycle_event": "onFinish", "target_node_id": "compute"}}])
-    graph, clients = build_scripted(monkeypatch, {"type": "graph", "debug": True, "timeout": 5,
+                                                               "lifecycle_event": "onFinish", "target_node_ids": ["compute"]}}])
+    graph, clients = build_scripted(monkeypatch, {"schema_version": 2, "type": "graph", "debug": True, "timeout": 5,
                                                 "nodes": nodes, "edges": edges}, callers=2)
     rendezvous = {"started": 0, "entered": asyncio.Event()}
     for client in clients.values():
@@ -542,7 +542,7 @@ def argument_transform(phase, suffix):
 def hook_node(identifier, phase, suffix, *, target=None):
     data = {"lifecycle_event": phase, "function_template": argument_transform(phase, suffix)}
     if target:
-        data["target_node_id"] = target
+        data["target_node_ids"] = [target]
     return {"id": identifier, "type": "hook", "data": data}
 
 
@@ -633,15 +633,14 @@ async def test_declared_hook_child_edge_delivery_precedes_child_start_and_real_h
 def local_studio_browsing_catalog():
     """The Studio's "browsing provider fallback" catalog graph and Hook code.
 
-    A version 1 copy is tracked in tests/fixtures/graphs/v1 (the Studio
-    catalog is version 1, so this runs through the build() bridge); set
+    Use the tracked v2 fixture by default, or set
     MAGIC_UI_REPO to a magic-ui checkout to run against the live catalog instead.
     """
     configured = os.environ.get("MAGIC_UI_REPO")
     if configured:
         source = Path(configured) / "src/App/Docs/catalog/examples/browsing-provider-fallback.json"
         return json.loads(source.read_text())["graph"]
-    return load_v1_fixture_graph("browsing_provider_fallback.json")
+    return load_fixture_graph("browsing_provider_fallback.json")
 
 
 def catalog_fallback_chain(data):
@@ -654,17 +653,17 @@ def catalog_fallback_chain(data):
     fetch_ids = {node["id"] for node in data["nodes"] if node["type"] == "fetch"}
     hooks = {node["id"]: node["data"] for node in data["nodes"] if node["type"] == "hook"}
     tool_edges = [item for item in data["edges"] if item["source"] in fetch_ids
-                  and item["targetHandle"].startswith("handle-tool-definition")]
+                  and item["targetHandle"] == "tools"]
     assert len(tool_edges) == 1
     chain = [tool_edges[0]["source"]]
     while True:
         current = chain[-1]
         bound = [hook_id for hook_id, hook in hooks.items() if hook.get("lifecycle_event") == "onError"
-                 and (hook.get("target_node_id") == current or any(
+                 and (current in hook.get("target_node_ids", []) or any(
                      item["source"] == current and (item.get("hooks") or {}).get("hook_node_id") == hook_id
                      for item in data["edges"]))]
         following = [item["target"] for item in data["edges"] if item["source"] in bound
-                     and item["sourceHandle"] == "handle-child-call" and item["target"] in fetch_ids]
+                     and item["sourceHandle"] == "child_call" and item["target"] in fetch_ids]
         if not following:
             return chain
         assert len(following) == 1 and following[0] not in chain

@@ -26,10 +26,10 @@ class ClientConfigurationError(ValueError):
 
 class NodeClientLLM(Node):
     """
-    ClientLLM node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    ClientLLM node.
+
     """
-    # Default output handle name - can be overridden by JSON data.handles
+    # Default output handle name
     # Uses hyphen to match JSON graph convention (handle-client-provider)
     DEFAULT_OUTPUT_HANDLE = 'handle-client-provider'
     DEFAULT_INPUT_MODEL = 'handle-client-model'
@@ -49,7 +49,7 @@ class NodeClientLLM(Node):
         self.client = None
         self.init_error = None
         self.init_error_type = None
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE_MODEL = handles.get('model', self.DEFAULT_INPUT_MODEL)
         self.INPUT_HANDLE_ENGINE = handles.get('engine', self.DEFAULT_INPUT_ENGINE)
@@ -205,6 +205,5 @@ register_node(NodeDefinition(
         Port(NodeClientLLM.DEFAULT_OUTPUT_HANDLE, T.MODEL, 'The model client.', rename=('output', 'client'),
              name='client'),
     ),
-    field_aliases={'provider': 'engine', 'config': 'api_info', 'credentials': 'api_info', 'model_name': 'model'},
     extra_data=True,
 ))

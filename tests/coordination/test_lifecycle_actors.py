@@ -289,7 +289,7 @@ async def test_authored_validation_enables_only_proven_participant_callback_cell
     from tests.models.test_coordination_models import graph as definition_graph
     definition=definition_graph()
     definition['nodes'].append({'id':'control','type':'hook','data':{
-        'lifecycle_event':'onFinish','target_node_id':'a',
+        'lifecycle_event':'onFinish','target_node_ids':['a'],
         'function_template':"async def finish(context, chat_log): return {'action':'pass'}"}})
     assert validate_coordination_definition(definition)==[]
     definition['nodes'][-1]['data']['lifecycle_event']='onDeliver'

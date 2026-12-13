@@ -9,10 +9,13 @@ from magic_agents.util.aio import wait_for
 
 
 def definition():
-    return {'nodes': [{'id': 'input', 'type': 'user_input'},
+    return {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'},
         {'id': 'a', 'type': 'llm', 'data': {}}, {'id': 'b', 'type': 'llm', 'data': {}},
+        {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'scripted'}},
         {'id': 'shared', 'type': 'hook', 'data': {'hook_mode': 'messages', 'target_node_ids': ['a', 'b'],
-            'messaging_by_target': {'a': {'enabled': False}, 'b': {'enabled': False}}}}], 'edges': []}
+            'messaging_by_target': {'a': {'enabled': False}, 'b': {'enabled': False}}}}], 'edges': [
+            {'id': f'model-{target}', 'source': 'client', 'sourceHandle': 'client', 'target': target, 'targetHandle': 'client'}
+            for target in ('a', 'b')] }
 
 
 def test_real_hook_factory_binds_distinct_target_configs_and_fresh_invocations():
@@ -56,15 +59,18 @@ def test_invalid_binding_rejects_before_any_node_construction(change, monkeypatc
     assert not validate_graph(raw['nodes'], raw['edges'])['valid']
 
 
-def test_scalar_python_legacy_and_explicit_python_are_preserved():
-    old = HookNodeModel(target_node_id='a', lifecycle_event='onFinish', function_template='async def f(c,l): return None')
-    assert old.hook_mode == 'python' and old.target_ids == ('a',)
+def test_python_bindings_use_the_list_for_one_or_more_targets():
+    assert HookNodeModel(target_node_ids=['a']).target_ids == ('a',)
     assert HookNodeModel(hook_mode='python', target_node_ids=['a', 'b']).target_ids == ('a', 'b')
-    with pytest.raises(ValueError): HookNodeModel(target_node_id='a', target_node_ids=['a'])
+    with pytest.raises(ValueError, match='target_node_id'):
+        HookNodeModel(target_node_id='a')
+    with pytest.raises(ValueError, match='target_node_id'):
+        HookNodeModel(target_node_id='a', target_node_ids=['a'])
 
 
 def test_cross_scope_target_cannot_borrow_inner_identity():
-    raw = definition(); raw['nodes'][2] = {'id': 'inner', 'type': 'inner', 'data': {'magic_flow': {
+    raw = definition(); raw['nodes'][2] = {'id': 'inner', 'type': 'inner', 'data': {'forward_streams': True, 'flow': {
+        'schema_version': 2,
         'nodes': [{'id': 'b', 'type': 'llm'}], 'edges': []}}}
     with pytest.raises(ValueError): require_valid_coordination(raw)
 
@@ -79,14 +85,14 @@ async def test_one_python_hook_runs_concurrently_with_target_local_contexts():
     context.emit.debug({'target': target, 'value': value})
     return {'action': 'outcome', 'outcome': {'status': 'success', 'content': {'handle_parser_output': target + ':' + value}}}
 '''
-    raw = {'nodes': [{'id': 'input', 'type': 'user_input'},
+    raw = {'schema_version': 2, 'nodes': [{'id': 'input', 'type': 'user_input'},
         *[{'id': name, 'type': 'parser', 'data': {'text': 'original'}} for name in ('a', 'b')],
         {'id': 'shared', 'type': 'hook', 'data': {'target_node_ids': ['a', 'b'],
             'lifecycle_event': 'onStart', 'function_template': template}}, {'id': 'end', 'type': 'end'}],
         'edges': [*({'id': 'in-'+name, 'source': 'input', 'target': name,
-            'sourceHandle': 'handle_user_message', 'targetHandle': 'value'} for name in ('a', 'b')),
+            'sourceHandle': 'message', 'targetHandle': 'value'} for name in ('a', 'b')),
             *({'id': 'out-'+name, 'source': name, 'target': 'end',
-            'sourceHandle': 'handle_parser_output', 'targetHandle': 'handle_flow_input'} for name in ('a', 'b'))]}
+            'sourceHandle': 'text', 'targetHandle': 'input'} for name in ('a', 'b'))]}
     graph = build(raw, message='original')
     assert not graph._validation_errors
     await wait_for(_collect(graph), 3)

@@ -1,11 +1,11 @@
 # Graph JSON version 2
 
-`build()` works on graph JSON version 2. A graph without `schema_version`
-(version 1) still builds: `build()` converts it with `migrate_v1_to_v2` first
-and adds one `GRAPH_FORMAT_V1_DEPRECATED` diagnostic to the contract report
-(see [Version 1 graphs](#version-1-graphs)).
+Every authored graph must declare `"schema_version": 2`, including embedded
+flows and saved references. A missing or unsupported declaration raises
+`GraphValidationError` with code `SCHEMA_VERSION`. Supply `nodes` and `edges`
+as top-level arrays. See [runnable examples](GRAPH_FORMAT.md).
 
-The code is in `magic_agents/spec/`: `validate_spec`, `migrate_v1_to_v2`,
+The code in `magic_agents/spec/` includes `validate_spec`,
 `graph_interface`, `ClientBinding`, `lower_spec` (version 2 to the
 internal form the node classes read), and the custom node pieces: `refs`
 (`DirectoryGraphResolver`, `MappingGraphResolver`, `prefetch_graphs`) and
@@ -15,7 +15,7 @@ standard library: [CUSTOM_NODES.md](CUSTOM_NODES.md).
 ## Top level
 
 ```json
-{"schema_version": 2, "nodes": [...], "edges": [...]}
+{"schema_version": 2, "nodes": [], "edges": []}
 ```
 
 | Key | Meaning |
@@ -28,8 +28,7 @@ standard library: [CUSTOM_NODES.md](CUSTOM_NODES.md).
 | `hooks` | A Python `FlowHooks` object a caller passes; JSON cannot express it. |
 | `metadata`, `ui` | Opaque. The runtime never reads them. |
 
-Any other key is an error. `contract_config` is gone: validation is strict and
-blocking; there are no modes.
+Any other key is an error. Validation is always strict.
 
 ## Nodes
 
@@ -39,31 +38,10 @@ blocking; there are no modes.
 
 A node has `id`, `type`, `data` and `ui`, nothing else. `ui` is opaque editor
 state (position, size, custom name, collapsed state...). `data` is validated
-against the type's config model and unknown fields are rejected, including:
-
-- version 1 aliases (table below);
-- `handles` (ports have fixed names) and `position`;
-- editor fields (`customName`, `isCollapsed`, `debugInfo`, `metadata`, parser
-  and conditional `inputs`, llm `toolInputs`...): they belong in `ui`;
-- fields with no effect: hook `hook_type`; user_input `images`, `template` and
-  `value`; chat `message` and `memory`; `extra_data` outside `client` and `llm`.
-
-`end` and `void` nodes read no data, except `end`'s `output` (a named output).
-
-One name per field:
-
-| Node | Field | Version 1 aliases (rejected in version 2) |
-| --- | --- | --- |
-| `text` | `text` | `content` |
-| `parser` | `text` | `content`, `template` |
-| `user_input` | `text` | `content`, `message` |
-| `client` | `engine` | `provider` |
-| `client` | `model` | `model_name` |
-| `client` | `api_info` | `config`, `credentials` |
-| `fetch` | `url`, `params`, `data`, `json_data` | `endpoint`, `query`, `body`, `json_body` |
-| `llm` | `max_tokens`, `json_output` | `max_output_tokens`, `json_mode` |
-| `send_message` | `message`, `json_extras` | `content`, `extras` |
-| `inner` | `flow` | `magic_flow`, `graph`, `subgraph` |
+against the type’s [configuration schema](../JSON_CONTRACT.md). Unknown
+fields fail validation. Store position, size, custom names, collapsed state
+and incomplete editor entries in `ui`. Use `metadata` for graph-level notes.
+Ports have fixed names. A node cannot rename them with `data.handles`.
 
 `inner` (a custom node) has its subgraph inline (`data.flow`) or by
 reference (`data.ref`, optional `data.revision`), exactly one of them; the
@@ -78,7 +56,8 @@ it. See [Custom nodes](#custom-nodes-inner).
 
 An edge has `id`, `source`, `target`, `sourceHandle`, `targetHandle`, `hooks`
 (an edge hook binding) and `ui`. Both handles are required and are port names
-from the table below.
+from the table below. Edge `hooks` accepts `hook_node_id`, `enabled` and
+`timeout_override`. See [edge bindings](../hooks/EDGE_HOOKS.md).
 
 ## Ports
 
@@ -217,7 +196,7 @@ prefixed with its path; errors in a graph loaded by reference also name it
 | `UNKNOWN_NODE_FIELD` / `UNKNOWN_EDGE_FIELD` | Node 'say' (text) has unknown field 'position'; a node has id, type, data and ui (editor state goes in 'ui'). |
 | `DUPLICATE_NODE_ID` / `DUPLICATE_EDGE_ID` | Node id 'say' is used by 2 nodes. |
 | `UNKNOWN_NODE_TYPE` | Node 'odd' has unknown type 'teleporter'; known types: chat, client, ... |
-| `UNKNOWN_DATA_FIELD` | Node 'say' (text) has unknown data field 'content'; it is a version 1 alias, use 'text'. |
+| `UNKNOWN_DATA_FIELD` | Node 'say' (text) has unknown data field 'content'. Use the field `text`. |
 | `INVALID_DATA` | Node 'sub' (inner) has invalid data: flow: Input should be a valid dictionary. (values are never echoed) |
 | `EDGE_UNKNOWN_NODE` | Edge 'e1' starts at node 'ghost', which does not exist. |
 | `SELF_LOOP` | Edge 'loop' starts and ends at node 'say'; a node cannot feed itself. |
@@ -438,82 +417,3 @@ node), so a graph that continues wires one
 (`library/examples/handoff_continuation.json`); without it the continuation is
 `HISTORY_NOT_CONNECTED`. See
 [docs/nodes/llm.md](../nodes/llm.md#caller-run-tools-schema-only).
-
-## Version 1 graphs
-
-`migrate_v1_to_v2(spec)` is a pure function (the input is not modified, and
-migrating a version 2 graph returns an unchanged copy). It changes a graph's
-shape, never what it does:
-
-1. A `{"content": {...}}` wrapper is flattened (outer keys win).
-2. `schema_version: 2` is added; `contract_config` and a JSON `hooks` object are dropped.
-3. Other graph keys the runtime never read (`name`, `version`...) move to `metadata`.
-4. `note` and `section` nodes and their edges move to the graph's `ui`.
-5. Node keys other than `id`/`type`/`data` (`position`, `width`, `selected`...) and
-   editor fields kept in `data` move to the node's `ui`; so does all `end`/`void` data.
-6. Aliases collapse into the version 2 name, with the precedence the config
-   models applied (the first value that is not null).
-7. Fields with no effect are dropped (hook `hook_type`, user_input `template`
-   and `images`, chat `message`, `extra_data` outside client/llm, an edge
-   hook's `hook_type`); chat `memory.max_input_tokens` becomes `max_input_tokens`
-   when that is unset. llm `iterate` stays.
-8. Memory entries lose `id`, `source_id` and `created_at` (generated); codex
-   entries without a trigger or content move to `ui.codex_drafts`.
-9. `{"client_binding": "<role>"}` becomes `{"ref": "<role>"}`.
-10. Edge handles become port names, read through `data.handles` renames (which
-    move to `ui.handles`) and the node's mode. Tool edges into an llm
-    (`handle-tool-<n>` slots, or no targetHandle) become `tool` → `tools`, in
-    the order version 1 gave the provider. Any handle into a `void` becomes
-    `input`. Names the graph chooses stay as written.
-11. Other edge keys (`_comment`, styling...) move to the edge's `ui`.
-12. Inner flows are migrated the same way (into `data.flow`). An `inner` node
-    not in tool mode gets `forward_streams: true`, so its subgraph's streams
-    reach the run as they did in version 1.
-13. Version 1 gave every llm without a chat input the run's history, and every
-    subgraph's chat nodes the parent's. The migrator wires that explicitly from
-    the graph's chat input (its first `user_input`): an edge
-    `history-<llm id>` from `history` to the `chat` input of every llm with no
-    `chat` edge, and one to the `history` input of every `inner` node whose
-    subgraph has an llm or a chat node (at any depth) and no `history` edge.
-    Not reproduced: version 1's default window of 30 messages for such an llm
-    (the llm's own `max_messages` applies, none by default, and counts the
-    llm's `message`); an llm with
-    authored `history_messages` gets them followed by the run's history (version
-    1 replaced them); a version 1 graph without a chat input gets no edge.
-14. Version 1 parsed the text of every parser variable as JSON (a text that
-    is not JSON stayed the text). A version 2 parser parses a variable fed by
-    a JSON-typed output or listed in `parse_json` (see
-    [parser.md](../nodes/parser.md)). Each parser gets `parse_json` listing
-    the variables its edges feed that its template reads as JSON: used in any
-    way other than written out as they are (`{{ v }}`), for example
-    `{{ v.name }}`, `{% for x in v %}`, `{% if v %}`, `{{ v | tojson }}`;
-    every variable when the template does not parse. Not reproduced: a
-    variable only written out, which version 1 wrote as a Python repr of the
-    parsed JSON (`{'a': 1}`), is written as its text.
-15. Version 1 started the agent loop's system prompt with a tool manifest
-    (cut at 4096 characters) and offered magic-llm's `todowrite`/`todoread`
-    tools. Version 2 does each only when the llm declares it
-    ([llm.md](../nodes/llm.md#the-agent-loop)). Every llm gets
-    `tool_manifest: true` and `agent_config.builtin_todo_tools: true`; an llm
-    without `agent_config` gets one, and the agent-loop keys of its
-    `extra_data` (`max_iterations`, `wall_clock_timeout`, `per_tool_timeout`,
-    `max_parallel_tools`, `max_output_chars`) move into it. Not reproduced:
-    the 4096-character cut (the manifest is sent whole), and version 1 sent
-    the last four of those keys to the provider as request options.
-
-### The build() bridge
-
-`build()` calls the migrator in one place, `magic_agents.agt_flow._as_v2`.
-To remove version 1 support, delete that function's call and the `migrated`
-branches of `build()` (`V1_TOLERATED_ERRORS`, the deprecation diagnostic and
-`keep_v1_handles`).
-
-A migrated graph is validated like any other, with one difference: the errors
-version 1 `build()` did not block on (`EDGE_UNKNOWN_NODE`, `UNKNOWN_PORT`,
-`PORT_TYPE_MISMATCH`, `REQUIRED_INPUT`, `CARDINALITY`, `DUPLICATE_NODE_ID`,
-`DUPLICATE_EDGE_ID`, `SELF_LOOP`, `MCP_SERVER_COUNT`, and a malformed inner flow) are tolerated
-so existing callers keep working. The `GRAPH_FORMAT_V1_DEPRECATED` diagnostic
-lists them in `v2_errors` and has severity `warning` (`info` when there are
-none). The node's version 1 handle renames stay its internal handle names,
-so a version 1 graph runs exactly as before. A version 2 graph is never
-lenient.

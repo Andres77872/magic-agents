@@ -8,13 +8,12 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from magic_agents.registry import Port, PortType, get_definition
-from magic_agents.spec.format import inner_flow, is_v2, node_data
-from magic_agents.spec.migrate import migrate_v1_to_v2
+from magic_agents.spec.format import SCHEMA_VERSION, inner_flow, node_data, require_graph_format
 from magic_agents.spec.refs import expand_refs, inner_ref
 
 
 def graph_interface(spec: Any, *, graphs: Any = None) -> dict:
-    """The interface of a graph (version 2, or version 1 read through the migrator).
+    """The interface of a graph in version 2 format.
 
     - ``inputs``: the named inputs (``user_input`` nodes with ``data.input``):
       ``name``, ``port``, ``required``, ``default`` and ``description`` (when
@@ -39,9 +38,13 @@ def graph_interface(spec: Any, *, graphs: Any = None) -> dict:
       references this graph (and its embedded flows) makes; with ``graphs``
       (a resolver, as build() takes) those of the saved graphs too.
     """
-    graph = spec if is_v2(spec) else migrate_v1_to_v2(spec)
-    if graphs is not None and isinstance(graph, Mapping):
-        graph = expand_refs(graph, graphs).spec
+    graph = expand_refs(spec, graphs).spec if graphs is not None else spec
+    require_graph_format(graph)
+    return _interface(graph)
+
+
+def _interface(graph: Mapping) -> dict:
+    """Derive ports even while validation is collecting errors in child graphs."""
     nodes = graph.get('nodes') if isinstance(graph, Mapping) else None
     nodes = [node for node in nodes if isinstance(node, Mapping)] if isinstance(nodes, list) else []
     edges = graph.get('edges') if isinstance(graph, Mapping) and isinstance(graph.get('edges'), list) else []
@@ -73,7 +76,7 @@ def graph_interface(spec: Any, *, graphs: Any = None) -> dict:
     refs: dict[tuple, list] = {}
     _refs(graph, (), refs)
     return {
-        'schema_version': 2,
+        'schema_version': SCHEMA_VERSION,
         'inputs': inputs,
         'chat_input': chat_input,
         'outputs': outputs,

@@ -10,9 +10,9 @@ The UI sends each document as an attachment descriptor, separate from the user p
 }
 ```
 
-Pass descriptors with `magic_agents.agt_flow.build(..., files=[...])`. The request value overrides UserInput's configured files; `None` preserves graph defaults and `[]` clears them. Connect UserInput's `handle_user_files` output to Chat's `handle_user_files` input. Chat accepts file-only turns and files together with images. Each turn supports up to four documents: UTF-8 `.md` and `.txt` files up to 1 MiB each, and `.pdf` files up to 10 MiB each.
+Pass descriptors with `magic_agents.agt_flow.build(..., files=[...])`. The request value overrides UserInput's configured files; `None` preserves graph defaults and `[]` clears them. Connect User Input's `files` output to Chat's `files` input. Chat accepts file-only turns and files together with images. Each turn supports up to four documents: UTF-8 `.md` and `.txt` files up to 1 MiB each, and `.pdf` files up to 10 MiB each.
 
-NodeChat decodes the attachments and injects their contents into user messages immediately before the associated user prompt. Stored history can keep the original descriptors in each user message's `files` field. `await node.prepare_messages(messages)` handles the same conversion for direct chats without a graph, without modifying persisted messages. Legacy extracted `[text, image]` pairs and `{text: ...}` descriptors still work.
+NodeChat decodes the attachments and injects their contents into user messages immediately before the associated user prompt. Stored history can keep the original descriptors in each user message's `files` field. `await node.prepare_messages(messages)` handles the same conversion for direct chats without a graph, without modifying persisted messages. Send extracted text through `message` and image references through `images`. Inline text objects and extracted text and image pairs are rejected.
 
 ## PDF extraction and Redis
 

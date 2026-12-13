@@ -14,7 +14,7 @@ def graph(*, event="onError", target="primary", destination=None, handle="handle
         destination or {"id": "backup", "type": "fetch", "data": {"tool_mode": True}},
         {"id": "hook", "type": "hook", "data": {
             "function_template": "async def hook(context, chat_log):\n    return None",
-            "lifecycle_event": event, "target_node_id": target,
+            "lifecycle_event": event, "target_node_ids": [target] if target is not None else [],
             "handles": hook_handles or {},
         }},
     ]
@@ -74,7 +74,7 @@ def test_legacy_observer_preserved_but_no_target_or_child_capability():
     edges.pop()
     edges[0]["hooks"] = {"hook_node_id": "hook"}
     assert validate_graph(nodes, edges)["valid"]
-    nodes[-1]["data"]["target_node_id"] = "primary"
+    nodes[-1]["data"]["target_node_ids"] = ["primary"]
     assert any("needs a lifecycle_event" in item["error_message"] for item in validate_graph(nodes, edges)["errors"])
 
 

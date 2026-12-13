@@ -167,14 +167,14 @@ def recorded(store, raw):
 
 async def test_a_continued_run_sees_the_time_its_finished_nodes_recorded(monkeypatch):
     clock = Clock(monkeypatch)
-    raw = {'type': 'graph', 'nodes': [
+    raw = {'schema_version': 2, 'type': 'graph', 'nodes': [
         {'id': 'input', 'type': 'user_input'},
         {'id': 'stamp', 'type': 'parser', 'data': {'text': '{{ now().epoch_ms }}'}},
         {'id': 'later', 'type': 'parser', 'data': {'text': '{{ s }}/{{ now().epoch_ms }}'}}],
         'edges': [
-            {'id': 'a', 'source': 'input', 'sourceHandle': 'handle_user_message', 'target': 'stamp',
+            {'id': 'a', 'source': 'input', 'sourceHandle': 'message', 'target': 'stamp',
              'targetHandle': 'go'},
-            {'id': 'b', 'source': 'stamp', 'sourceHandle': 'handle_parser_output', 'target': 'later',
+            {'id': 'b', 'source': 'stamp', 'sourceHandle': 'text', 'target': 'later',
              'targetHandle': 's'}]}
     store = CutAfter(lambda event: event.kind == 'node_end' and event.data.get('node_id') == 'stamp')
     runtime = recorded(store, raw)
@@ -195,23 +195,23 @@ async def test_a_continued_until_loop_keeps_the_decision_it_recorded(monkeypatch
     """Cut after iteration 0, whose until (a deadline) did not hold; the clock passes the deadline
     before the continuation, which still runs iteration 1 as recorded instead of re-deciding."""
     clock = Clock(monkeypatch)
-    raw = {'type': 'graph', 'nodes': [
+    raw = {'schema_version': 2, 'type': 'graph', 'nodes': [
         {'id': 'input', 'type': 'user_input'},
         {'id': 'deadline', 'type': 'text', 'data': {'text': str(T0 + 5000)}},
         {'id': 'poll', 'type': 'loop', 'data': {'until': 'now().epoch_ms >= value | int', 'max_iterations': 5}},
         {'id': 'tick', 'type': 'parser', 'data': {'text': '{{ d }}'}},
         {'id': 'final', 'type': 'parser', 'data': {'text': '{{ ticks | length }}'}}],
         'edges': [
-            {'id': 'a', 'source': 'input', 'sourceHandle': 'handle_user_message', 'target': 'deadline',
-             'targetHandle': 'handle_flow_input'},
-            {'id': 'b', 'source': 'deadline', 'sourceHandle': 'handle_text_output', 'target': 'poll',
-             'targetHandle': 'handle_start'},
-            {'id': 'c', 'source': 'poll', 'sourceHandle': 'handle_item', 'target': 'tick', 'targetHandle': 'go'},
-            {'id': 'd', 'source': 'deadline', 'sourceHandle': 'handle_text_output', 'target': 'tick',
+            {'id': 'a', 'source': 'input', 'sourceHandle': 'message', 'target': 'deadline',
+             'targetHandle': 'input'},
+            {'id': 'b', 'source': 'deadline', 'sourceHandle': 'text', 'target': 'poll',
+             'targetHandle': 'start'},
+            {'id': 'c', 'source': 'poll', 'sourceHandle': 'item', 'target': 'tick', 'targetHandle': 'go'},
+            {'id': 'd', 'source': 'deadline', 'sourceHandle': 'text', 'target': 'tick',
              'targetHandle': 'd'},
-            {'id': 'e', 'source': 'tick', 'sourceHandle': 'handle_parser_output', 'target': 'poll',
-             'targetHandle': 'handle_loop'},
-            {'id': 'f', 'source': 'poll', 'sourceHandle': 'handle_end', 'target': 'final', 'targetHandle': 'ticks'}]}
+            {'id': 'e', 'source': 'tick', 'sourceHandle': 'text', 'target': 'poll',
+             'targetHandle': 'loop'},
+            {'id': 'f', 'source': 'poll', 'sourceHandle': 'end', 'target': 'final', 'targetHandle': 'ticks'}]}
     store = CutAfter(lambda event: event.kind == 'loop_checkpoint' and event.data['next_index'] == 1)
     runtime = recorded(store, raw)
     with pytest.raises(asyncio.CancelledError):

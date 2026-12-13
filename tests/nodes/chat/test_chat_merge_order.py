@@ -24,6 +24,8 @@ ARCHITECTURE NOTE:
 
 UPDATED: 2026-04-26 - Cross-repo wiring fix implemented.
 """
+import base64
+
 import pytest
 
 from magic_agents.models.factory.Nodes.ChatNodeModel import ChatNodeModel
@@ -50,6 +52,11 @@ def extract_model_chat(outputs):
     model_chat = envelope["content"]
     assert hasattr(model_chat, "messages")
     return model_chat
+
+
+def text_attachment(name: str, text: str) -> dict:
+    return {'name': name, 'mime_type': 'text/plain',
+            'data': 'data:text/plain;base64,' + base64.b64encode(text.encode()).decode()}
 
 
 @pytest.mark.asyncio
@@ -101,51 +108,33 @@ class TestChatAttachments:
         node = NodeChat(data=ChatNodeModel())
         node.inputs[node.INPUT_HANDLER_USER_MESSAGE] = "Answer using the attachments"
         node.inputs[node.INPUT_HANDLER_USER_FILES] = [
-            ["Extracted page one", "https://files.invalid/page-one.png"],
-            {"text": "Extracted text document"},
+            text_attachment("one.txt", "Page one"),
+            text_attachment("two.txt", "Page two"),
         ]
 
-        outputs = [item async for item in node.process(MockChatLog())]
-        chat = extract_model_chat(outputs)
-
+        chat = extract_model_chat([item async for item in node.process(MockChatLog())])
         assert chat.messages == [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Extracted page one"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "https://files.invalid/page-one.png"},
-                    },
-                ],
-            },
-            {"role": "user", "content": "Extracted text document"},
+            {"role": "user", "content": "Attached file: one.txt\n\nPage one"},
+            {"role": "user", "content": "Attached file: two.txt\n\nPage two"},
             {"role": "user", "content": "Answer using the attachments"},
         ]
 
-    async def test_process_preserves_legacy_file_pairs_on_images_handle(self):
-        node = NodeChat(data=ChatNodeModel())
-        node.inputs[node.INPUT_HANDLER_USER_MESSAGE] = "Current prompt"
-        node.inputs[node.INPUT_HANDLER_USER_IMAGES] = [
-            ["Legacy extracted page", "https://files.invalid/legacy-page.png"],
-        ]
-
+    @pytest.mark.parametrize("port,value", [
+        ("files", ["text", "https://files.invalid/page.png"]),
+        ("files", {"text": "inline text"}),
+        ("files", {"content": "inline text", "image": "https://files.invalid/page.png"}),
+        ("images", ["text", "https://files.invalid/page.png"]),
+        ("images", {"text": "inline text", "url": "https://files.invalid/page.png"}),
+    ])
+    async def test_rejects_extracted_file_pairs_on_both_ports(self, port, value):
+        node = NodeChat(data=ChatNodeModel(), node_id="reject-pair")
+        handle = node.INPUT_HANDLER_USER_FILES if port == "files" else node.INPUT_HANDLER_USER_IMAGES
+        node.inputs[handle] = [value]
         outputs = [item async for item in node.process(MockChatLog())]
-        chat = extract_model_chat(outputs)
-
-        assert chat.messages == [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Legacy extracted page"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "https://files.invalid/legacy-page.png"},
-                    },
-                ],
-            },
-            {"role": "user", "content": "Current prompt"},
-        ]
+        assert not any(item.get("type") == node.OUTPUT_HANDLE for item in outputs)
+        error = next(item["content"] for item in outputs if item.get("type") == "debug")
+        assert error["error_type"] == "ValidationError"
+        assert "files.invalid" not in error["error_message"]
 
     async def test_real_graph_routes_declared_file_handle_into_chat(self):
         """UserInput -> Chat proves file consumption through production edges."""
@@ -153,14 +142,14 @@ class TestChatAttachments:
 
         graph = build(
             {
+                "schema_version": 2,
                 "type": "graph",
-                "contract_config": {"mode": "strict"},
                 "nodes": [
                     {
                         "id": "input",
                         "type": "user_input",
                         "data": {
-                            "files": [{"text": "Graph-routed document text"}],
+                            "files": [text_attachment("graph.txt", "Graph-routed document text")],
                         },
                     },
                     {"id": "chat", "type": "chat"},
@@ -171,22 +160,22 @@ class TestChatAttachments:
                         "id": "message-chat",
                         "source": "input",
                         "target": "chat",
-                        "sourceHandle": "handle_user_message",
-                        "targetHandle": "handle_user_message",
+                        "sourceHandle": "message",
+                        "targetHandle": "message",
                     },
                     {
                         "id": "files-chat",
                         "source": "input",
                         "target": "chat",
-                        "sourceHandle": "handle_user_files",
-                        "targetHandle": "handle_user_files",
+                        "sourceHandle": "files",
+                        "targetHandle": "files",
                     },
                     {
                         "id": "chat-end",
                         "source": "chat",
                         "target": "end",
-                        "sourceHandle": "handle_chat_output",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "chat",
+                        "targetHandle": "input",
                     },
                 ],
             },
@@ -198,7 +187,7 @@ class TestChatAttachments:
             pass
 
         assert graph.nodes["chat"].chat.messages == [
-            {"role": "user", "content": "Graph-routed document text"},
+            {"role": "user", "content": "Attached file: graph.txt\n\nGraph-routed document text"},
             {"role": "user", "content": "Current graph prompt"},
         ]
         assert graph.nodes["end"].response is not None
@@ -207,12 +196,12 @@ class TestChatAttachments:
         node = NodeChat(data=ChatNodeModel(), node_id="chat-attachments")
         node.inputs[node.INPUT_HANDLER_USER_MESSAGE] = "Inspect"
         node.inputs[node.INPUT_HANDLER_USER_IMAGES] = ["https://images.invalid/one.png"]
-        node.inputs[node.INPUT_HANDLER_USER_FILES] = [{"text": "file text"}]
+        node.inputs[node.INPUT_HANDLER_USER_FILES] = [text_attachment("note.txt", "file text")]
 
         outputs = [item async for item in node.process(MockChatLog())]
         chat = extract_model_chat(outputs)
         assert chat.messages == [
-            {"role": "user", "content": "file text"},
+            {"role": "user", "content": "Attached file: note.txt\n\nfile text"},
             {"role": "user", "content": [
                 {"type": "text", "text": "Inspect"},
                 {"type": "image_url", "image_url": {"url": "https://images.invalid/one.png"}},
@@ -230,7 +219,7 @@ class TestChatAttachments:
         assert not any(item.get("type") == node.OUTPUT_HANDLE for item in outputs)
         diagnostic = next(item for item in outputs if item.get("type") == "debug")
         assert diagnostic["content"]["error_type"] == "ValidationError"
-        assert "must be a [text, image] pair" in diagnostic["content"]["error_message"]
+        assert "must be descriptor objects" in diagnostic["content"]["error_message"]
 
 
 class TestHistoryMessagesInjection:

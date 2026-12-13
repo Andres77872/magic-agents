@@ -14,7 +14,7 @@ from magic_agents.util.aio import wait_for
 
 
 def definition(stream=False, max_tool_calls=30):
-    spec = {'type': 'graph', 'coordination': {'enabled': True,
+    spec = {'schema_version': 2, 'type': 'graph', 'coordination': {'enabled': True,
         'allowedParticipants': ['research', 'review'], 'limits': {
             'maxModelTurns': 12, 'maxInputTokens': 50000, 'maxOutputTokens': 12000,
             'maxToolCalls': 30, 'maxConcurrentModelTurns': 1,
@@ -36,11 +36,11 @@ def definition(stream=False, max_tool_calls=30):
                 'prompt': 'PRIVATE_REVIEW_GUIDE'}]}},
             {'id': 'end', 'type': 'end'}],
         'edges': [*({'id': 'input-'+name, 'source': 'input', 'target': name,
-                     'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'} for name in ('research','review')),
+                     'sourceHandle': 'message', 'targetHandle': 'message'} for name in ('research','review')),
             *({'id': 'client-'+name, 'source': 'client-'+name, 'target': name,
-                'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'} for name in ('research','review')),
-            {'id': 'skill', 'source': 'skills', 'target': 'review', 'sourceHandle': 'handle-skills', 'targetHandle': 'handle-skills'},
-            {'id': 'answer', 'source': 'research', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'}]}
+                'sourceHandle': 'client', 'targetHandle': 'client'} for name in ('research','review')),
+            {'id': 'skill', 'source': 'skills', 'target': 'review', 'sourceHandle': 'skills', 'targetHandle': 'skills'},
+            {'id': 'answer', 'source': 'research', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'}]}
     if max_tool_calls is None:
         # Invocation mode admits an unbounded tool-call limit.
         del spec['coordination']['limits']['maxToolCalls']

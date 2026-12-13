@@ -107,7 +107,7 @@ class FlowStateProbeNode(Node):
 def inner_node_with_child(child_node):
     """Create a real NodeInner around a deterministic in-memory child graph."""
     node = NodeInner(
-        data=InnerNodeModel(magic_flow={"nodes": [], "edges": []}),
+        data=InnerNodeModel(flow={"schema_version": 2, "nodes": [], "edges": []}),
         load_chat=lambda: None,
         node_id="inner",
         node_type="inner",
@@ -130,6 +130,7 @@ class TestInnerNodeBasicExecution:
         """Inner node containing another inner node — recursive build and execution."""
         # Innermost graph
         innermost = {
+            "schema_version": 2,
             "type": "graph",
             "debug": False,
             "nodes": [
@@ -139,50 +140,54 @@ class TestInnerNodeBasicExecution:
             ],
             "edges": [
                 {"id": "ie1", "source": "innermost_input", "target": "innermost_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "ie2", "source": "innermost_text", "target": "innermost_end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
         # Middle graph with inner node
         middle = {
+            "schema_version": 2,
             "type": "graph",
             "debug": False,
             "nodes": [
                 {"id": "middle_input", "type": "user_input"},
                 {"id": "middle_inner", "type": "inner", "data": {
-                    "magic_flow": innermost,
+                    "forward_streams": True,
+                    "flow": innermost,
                 }},
                 {"id": "middle_end", "type": "end"},
             ],
             "edges": [
                 {"id": "me1", "source": "middle_input", "target": "middle_inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "me2", "source": "middle_inner", "target": "middle_end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "content", "targetHandle": "input"},
             ],
         }
 
         # Outer graph
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "outer_inner", "type": "inner", "data": {
-                    "magic_flow": middle,
+                    "forward_streams": True,
+                    "flow": middle,
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "NESTED_DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "NESTED_DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "outer_inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "outer_inner", "target": "send",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "content", "targetHandle": "extra"},
                 {"id": "e3", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -215,69 +220,11 @@ class TestInnerNodeBasicExecution:
         # The innermost text crossed both sub-flow boundaries.
         assert list(graph.nodes["send"].inputs.values()) == ["NESTED"]
 
-    @pytest.mark.asyncio
-    async def test_inner_node_missing_inner_graph_error(self):
-        """Inner node without inner_graph set yields debug error."""
-        agt = {
-            "type": "graph",
-            "debug": True,
-            "nodes": [
-                {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {
-                    # Missing magic_flow — inner graph won't be built
-                }},
-                {"id": "end", "type": "end"},
-            ],
-            "edges": [
-                {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "inner", "target": "end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
-            ],
-        }
-
-        graph = build(agt, message="test")
-        inner_node = graph.nodes.get("inner")
-        assert inner_node is not None
-        assert isinstance(inner_node, NodeInner)
-        # inner_graph should be None since magic_flow is missing
-        assert inner_node.inner_graph is None
-
-        debug_items = []
-        async for item in run_agent(graph):
-            if isinstance(item, dict) and item.get("type") == "debug":
-                debug_items.append(item)
-
-        # Should have a debug error about missing inner_graph
-        assert len(debug_items) > 0
-        error_types = [d.get("content", {}).get("error_type") for d in debug_items]
-        assert "ConfigurationError" in error_types or "InputError" in error_types
-
-    def test_inner_node_missing_magic_flow_build_does_not_crash(self):
-        """App fix: build() handles missing magic_flow gracefully (no TypeError)."""
-        agt = {
-            "type": "graph",
-            "debug": False,
-            "nodes": [
-                {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {}},
-                {"id": "end", "type": "end"},
-            ],
-            "edges": [
-                {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "inner", "target": "end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
-            ],
-        }
-
-        # Before the fix, this would raise TypeError: argument of type 'NoneType' is not iterable
-        graph = build(agt, message="test")
-        inner_node = graph.nodes.get("inner")
-        assert inner_node is not None
-        assert isinstance(inner_node, NodeInner)
-        # inner_graph should remain None since magic_flow was missing
-        assert inner_node.inner_graph is None
+    def test_inner_node_requires_a_graph_or_reference_at_build(self):
+        with pytest.raises(ValueError, match="INNER_FLOW_MISSING"):
+            build({"schema_version": 2, "nodes": [
+                {"id": "in", "type": "user_input"}, {"id": "child", "type": "inner"}],
+                "edges": [{"source": "in", "sourceHandle": "message", "target": "child", "targetHandle": "input"}]})
 
 
 class TestInnerGraphWithConditional:
@@ -291,6 +238,7 @@ class TestInnerGraphWithConditional:
         The text node provides a known value that the conditional evaluates.
         """
         inner_graph = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -310,38 +258,40 @@ class TestInnerGraphWithConditional:
             ],
             "edges": [
                 {"id": "ie0", "source": "inner_input", "target": "inner_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "ie1", "source": "inner_text", "target": "inner_cond",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "ie2", "source": "inner_cond", "target": "parser_hello",
                  "sourceHandle": "hello", "targetHandle": "handle_parser_input"},
                 {"id": "ie3", "source": "inner_cond", "target": "parser_other",
                  "sourceHandle": "other", "targetHandle": "handle_parser_input"},
                 {"id": "ie4", "source": "parser_hello", "target": "inner_end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
                 {"id": "ie5", "source": "parser_other", "target": "inner_end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "inner", "type": "inner", "data": {
-                    "magic_flow": inner_graph,
+                    "forward_streams": True,
+                    "flow": inner_graph,
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "OUTER_DONE"}},
+                {"id": "send", "type": "send_message", "data": {"message": "OUTER_DONE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "inner", "target": "send",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "content", "targetHandle": "extra"},
                 {"id": "e3", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -397,23 +347,24 @@ class TestInnerNodeFlowIntegration:
         extras = {"context": "test_value"}
         
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "parser", "type": "parser", "data": {"text": "EXTRAS_RECEIVED: {{ handle_extras }}"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "PARSED"}},
+                {"id": "send", "type": "send_message", "data": {"message": "PARSED"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_client_extras", "targetHandle": "handle_extras"},
+                 "sourceHandle": "extras", "targetHandle": "handle_extras"},
                 {"id": "e3", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e4", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -441,21 +392,22 @@ class TestInnerNodeFlowIntegration:
     async def test_userinput_no_extras_backward_compat(self):
         """5.3: A graph that does not read Extras runs the same without request extras."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "parser", "type": "parser", "data": {"text": "MSG: {{ handle_parser_input }}"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "BACKWARD_COMPAT"}},
+                {"id": "send", "type": "send_message", "data": {"message": "BACKWARD_COMPAT"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e3", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -479,6 +431,7 @@ class TestInnerNodeFlowIntegration:
     async def test_userinput_extras_output_without_extras_fires_empty_object(self):
         """A wired Extras output with no request extras and no default gives {} at once (no input timeout)."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "timeout": 5,
@@ -489,9 +442,9 @@ class TestInnerNodeFlowIntegration:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_client_extras", "targetHandle": "handle_extras"},
+                 "sourceHandle": "extras", "targetHandle": "handle_extras"},
                 {"id": "e2", "source": "parser", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -626,6 +579,7 @@ class TestInnerNodeFlowIntegration:
     async def test_child_flow_output_propagates(self):
         """5.13: Child output appears on NodeInner handle_execution_content."""
         inner_graph = {
+            "schema_version": 2,
             "type": "graph",
             "debug": False,
             "nodes": [
@@ -635,31 +589,32 @@ class TestInnerNodeFlowIntegration:
             ],
             "edges": [
                 {"id": "ie1", "source": "inner_input", "target": "inner_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "ie2", "source": "inner_text", "target": "inner_end",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
         
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {"magic_flow": inner_graph}},
+                {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": inner_graph}},
                 {"id": "parser", "type": "parser", "data": {"text": "RECEIVED: {{ handle_parser_input }}"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "OUTPUT_OK"}},
+                {"id": "send", "type": "send_message", "data": {"message": "OUTPUT_OK"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "inner", "target": "parser",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "content", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e4", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -725,23 +680,24 @@ class TestRunAgentExtrasInjection:
         """run_agent(graph, extras=...) injects extras into UserInput on pre-built graph."""
         # Build graph WITHOUT extras (simulating pre-built scenario)
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "parser", "type": "parser", "data": {"text": "EXTRAS_OK: {{ handle_extras }}"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "PARSED"}},
+                {"id": "send", "type": "send_message", "data": {"message": "PARSED"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_client_extras", "targetHandle": "handle_extras"},
+                 "sourceHandle": "extras", "targetHandle": "handle_extras"},
                 {"id": "e3", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e4", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -772,23 +728,24 @@ class TestRunAgentExtrasInjection:
         build_extras = {"source": "build_path", "priority": "high"}
         
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
                 {"id": "parser", "type": "parser", "data": {"text": "SOURCE: {{ handle_extras }}"}},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "FINAL"}},
+                {"id": "send", "type": "send_message", "data": {"message": "FINAL"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser",
-                 "sourceHandle": "handle_client_extras", "targetHandle": "handle_extras"},
+                 "sourceHandle": "extras", "targetHandle": "handle_extras"},
                 {"id": "e3", "source": "parser", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e4", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
         
@@ -814,116 +771,37 @@ class TestRunAgentExtrasInjection:
         assert "FINAL" in content_str
 
 
-class TestMalformedMagicFlowHandling:
-    """
-    Tests for malformed embedded child magic_flow validation.
-    
-    Verify that malformed magic_flow produces clear ConfigurationError,
-    not raw KeyError.
-    """
+class TestMalformedFlowHandling:
+    @pytest.mark.parametrize("missing", ["nodes", "edges"])
+    def test_incomplete_flow_is_refused_before_execution(self, missing):
+        child = {"schema_version": 2, "nodes": [], "edges": []}
+        del child[missing]
+        with pytest.raises(ValueError, match="GRAPH_INVALID"):
+            build({"schema_version": 2, "nodes": [
+                {"id": "in", "type": "user_input"},
+                {"id": "child", "type": "inner", "data": {"flow": child}}],
+                "edges": [{"source": "in", "sourceHandle": "message", "target": "child", "targetHandle": "input"}]})
 
     @pytest.mark.asyncio
-    async def test_magic_flow_missing_edges_produces_configuration_error(self):
-        """magic_flow missing 'edges' key yields clear ConfigurationError, not KeyError."""
+    async def test_flow_not_dict_produces_validation_error(self):
+        """flow that is not a dict is a build error (GraphValidationError)."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
                 {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {
-                    # Malformed: missing 'edges' key
-                    "magic_flow": {"nodes": [{"id": "inner_input", "type": "user_input"}]}
+                {"id": "inner", "type": "inner", "data": {"forward_streams": True,
+                    # Malformed: flow is a string, not dict
+                    "flow": "invalid_flow_json"
                 }},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "inner", "target": "end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
-            ],
-        }
-        
-        # Build should NOT crash with KeyError
-        graph = build(agt, message="test")
-        
-        inner_node = graph.nodes.get("inner")
-        assert inner_node is not None
-        assert isinstance(inner_node, NodeInner)
-        # inner_graph should be None due to malformed magic_flow
-        assert inner_node.inner_graph is None
-        
-        # Execution should yield ConfigurationError with clear message
-        debug_items = []
-        async for item in run_agent(graph):
-            if isinstance(item, dict) and item.get("type") == "debug":
-                debug_items.append(item)
-        
-        assert len(debug_items) > 0
-        error_types = [d.get("content", {}).get("error_type") for d in debug_items]
-        assert "ConfigurationError" in error_types
-        
-        # Verify error message mentions missing 'edges' key
-        error_messages = [d.get("content", {}).get("error_message") for d in debug_items]
-        assert any("edges" in msg for msg in error_messages if msg)
-
-    @pytest.mark.asyncio
-    async def test_magic_flow_missing_nodes_produces_configuration_error(self):
-        """magic_flow missing 'nodes' key yields clear ConfigurationError."""
-        agt = {
-            "type": "graph",
-            "debug": True,
-            "nodes": [
-                {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {
-                    # Malformed: missing 'nodes' key
-                    "magic_flow": {"edges": [{"source": "a", "target": "b"}]}
-                }},
-                {"id": "end", "type": "end"},
-            ],
-            "edges": [
-                {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "inner", "target": "end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
-            ],
-        }
-        
-        graph = build(agt, message="test")
-        inner_node = graph.nodes.get("inner")
-        assert inner_node.inner_graph is None
-        
-        debug_items = []
-        async for item in run_agent(graph):
-            if isinstance(item, dict) and item.get("type") == "debug":
-                debug_items.append(item)
-        
-        assert len(debug_items) > 0
-        error_types = [d.get("content", {}).get("error_type") for d in debug_items]
-        assert "ConfigurationError" in error_types
-        
-        error_messages = [d.get("content", {}).get("error_message") for d in debug_items]
-        assert any("nodes" in msg for msg in error_messages if msg)
-
-    @pytest.mark.asyncio
-    async def test_magic_flow_not_dict_produces_validation_error(self):
-        """magic_flow that is not a dict is a build error (GraphValidationError)."""
-        agt = {
-            "type": "graph",
-            "debug": True,
-            "nodes": [
-                {"id": "input", "type": "user_input"},
-                {"id": "inner", "type": "inner", "data": {
-                    # Malformed: magic_flow is a string, not dict
-                    "magic_flow": "invalid_flow_json"
-                }},
-                {"id": "end", "type": "end"},
-            ],
-            "edges": [
-                {"id": "e1", "source": "input", "target": "inner",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-                {"id": "e2", "source": "inner", "target": "end",
-                 "sourceHandle": "handle_execution_content", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "content", "targetHandle": "input"},
             ],
         }
         

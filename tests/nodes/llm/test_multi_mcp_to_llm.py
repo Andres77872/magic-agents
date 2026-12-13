@@ -184,10 +184,6 @@ class TestMultiMCPNodesToLLM:
 class TestNodeMcpNodeRegistration:
 
     def test_mcp_in_tool_capable_types(self):
-        """Test 'mcp' is in _TOOL_CAPABLE_TYPES."""
-        from magic_agents.agt_flow import _TOOL_CAPABLE_TYPES
-        from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
+        from magic_agents.registry import get_definition
 
-        assert ModelAgentFlowTypesModel.MCP in _TOOL_CAPABLE_TYPES
-        assert 'mcp' in _TOOL_CAPABLE_TYPES
-
+        assert get_definition('mcp').tool_output({}).name == 'tool'

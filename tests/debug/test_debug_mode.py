@@ -37,6 +37,7 @@ def graph_summary(debug_events) -> dict:
 
 # Simple test graph with debug enabled
 simple_debug_graph = {
+    "schema_version": 2,
     "type": "chat",
     "debug": True,  # Enable debug mode
     "nodes": [
@@ -61,15 +62,15 @@ simple_debug_graph = {
             "id": "edge-1",
             "source": "user-input-1",
             "target": "text-1",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "message",
+            "targetHandle": "input"
         },
         {
             "id": "edge-2",
             "source": "text-1",
             "target": "end-1",
-            "sourceHandle": "handle_text_output",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "text",
+            "targetHandle": "input"
         }
     ]
 }
@@ -111,6 +112,7 @@ async def test_debug_mode_basic():
 
 # Conditional flow graph with debug
 conditional_debug_graph = {
+    "schema_version": 2,
     "type": "chat",
     "debug": True,
     "nodes": [
@@ -149,32 +151,32 @@ conditional_debug_graph = {
         {
             "source": "user-input-1",
             "target": "conditional-1",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_input"
+            "sourceHandle": "message",
+            "targetHandle": "input"
         },
         {
             "source": "conditional-1",
             "target": "text-long",
             "sourceHandle": "handle_true",
-            "targetHandle": "handle_flow_input"
+            "targetHandle": "input"
         },
         {
             "source": "conditional-1",
             "target": "text-short",
             "sourceHandle": "handle_false",
-            "targetHandle": "handle_flow_input"
+            "targetHandle": "input"
         },
         {
             "source": "text-long",
             "target": "end-1",
-            "sourceHandle": "handle_text_output",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "text",
+            "targetHandle": "input"
         },
         {
             "source": "text-short",
             "target": "end-1",
-            "sourceHandle": "handle_text_output",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "text",
+            "targetHandle": "input"
         }
     ]
 }

@@ -434,6 +434,7 @@ class TestBuildRunAgentIntegration:
         from magic_agents.agt_flow import validate_graph
 
         json_data = {
+            "schema_version": 2,
             "nodes": [
                 {"id": "hook-logger", "type": "hook"},  # No function_template
             ],
@@ -462,43 +463,15 @@ class TestBuildRunAgentIntegration:
 # ─── GAP-2: JSON Dict Hooks Diagnostic Warning ────────────────────────
 
 
-class TestJsonDictHooksWarning:
-    """JSON dict hooks diagnostic warning (GAP-2 from test-coverage-audit).
-
-    Spec §6.1: When JSON agent data contains a "hooks" key with a dict value,
-    build() must emit a WARNING-level log. The hooks key must NOT be passed
-    to AgentFlowModel to prevent silent misconfiguration.
-    """
-
-    def test_json_dict_hooks_key_emits_warning(self, caplog):
-        """Dict hooks key in JSON emits WARNING diagnostic message."""
+class TestJsonGraphHooks:
+    def test_json_dict_hooks_key_is_rejected(self):
         from magic_agents.agt_flow import build
+        from magic_agents.spec import GraphValidationError
 
-        caplog.set_level(logging.WARNING)
-
-        json_data = {
-            "hooks": {"on_graph_start": "not_a_real_hook"},
-            "nodes": [
-                {"id": "test-1", "type": "text", "data": {"content": "hello"}},
-            ],
-            "edges": [],
-        }
-
-        # This should emit a WARNING but not fail
-        result = build(json_data, message="test")
-
-        # Verify warning was emitted
-        warning_messages = [r.message for r in caplog.records]
-        hooks_warnings = [
-            m for m in warning_messages
-            if "hooks" in m.lower() and "JSON" in m
-        ]
-        assert len(hooks_warnings) >= 1, (
-            f"Expected WARNING about JSON hooks limitation, got: {warning_messages}"
-        )
-
-        # Verify model was still created successfully
-        assert result is not None, "build() must succeed despite hooks warning"
+        graph = {"schema_version": 2, "hooks": {"on_graph_start": "not_a_real_hook"},
+                 "nodes": [{"id": "prompt", "type": "user_input"}], "edges": []}
+        with pytest.raises(GraphValidationError, match="GRAPH_INVALID.*FlowHooks"):
+            build(graph, message="hello")
 
     def test_no_hooks_key_no_warning(self, caplog):
         """No hooks key in JSON emits no warning."""
@@ -507,8 +480,9 @@ class TestJsonDictHooksWarning:
         caplog.set_level(logging.WARNING)
 
         json_data = {
+            "schema_version": 2,
             "nodes": [
-                {"id": "test-1", "type": "text", "data": {"content": "hello"}},
+                {"id": "test-1", "type": "text", "data": {"text": "hello"}},
             ],
             "edges": [],
         }

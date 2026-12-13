@@ -88,8 +88,8 @@ def _make_memory_graph(
             "id": "e_input_memory",
             "source": "input",
             "target": "memory",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_memory_input",
+            "sourceHandle": "message",
+            "targetHandle": "input",
         },
     ]
 
@@ -106,8 +106,8 @@ def _make_memory_graph(
             "id": "e_client_memory",
             "source": "client",
             "target": "memory",
-            "sourceHandle": "handle-client-provider",
-            "targetHandle": "handle-client-provider",
+            "sourceHandle": "client",
+            "targetHandle": "client",
         })
 
     # Consumer: SendMessage by default
@@ -119,37 +119,37 @@ def _make_memory_graph(
         edges.append({
             "id": "e_memory_llm",
             "source": "memory", "target": "llm",
-            "sourceHandle": "handle_memory_output",
-            "targetHandle": "handle_user_message",
+            "sourceHandle": "output",
+            "targetHandle": "message",
         })
         if include_client:
             edges.append({
                 "id": "e_client_llm",
                 "source": "client", "target": "llm",
-                "sourceHandle": "handle-client-provider",
-                "targetHandle": "handle-client-provider",
+                "sourceHandle": "client",
+                "targetHandle": "client",
             })
         # LLM → SendMessage
         nodes.append({
             "id": "send", "type": "send_message",
-            "data": {"message": "", "json_extras": ""},
+            "data": {"message": ""},
         })
         edges.append({
             "id": "e_llm_send",
             "source": "llm", "target": "send",
-            "sourceHandle": "handle_generated_content",
-            "targetHandle": "handle_send_extra",
+            "sourceHandle": "content",
+            "targetHandle": "extra",
         })
     else:
         nodes.append({
             "id": "send", "type": "send_message",
-            "data": {"message": "", "json_extras": ""},
+            "data": {"message": ""},
         })
         edges.append({
             "id": "e_memory_send",
             "source": "memory", "target": "send",
-            "sourceHandle": "handle_memory_output",
-            "targetHandle": "handle_send_extra",
+            "sourceHandle": "output",
+            "targetHandle": "extra",
         })
 
     # END node
@@ -157,8 +157,8 @@ def _make_memory_graph(
     edges.append({
         "id": "e_send_end",
         "source": "send", "target": "end",
-        "sourceHandle": "handle_message_output",
-    })
+        "sourceHandle": "message",
+        "targetHandle": "input"})
 
     # Append extra nodes/edges (e.g. for client sharing tests)
     if extra_consumer_nodes:
@@ -166,7 +166,7 @@ def _make_memory_graph(
     if extra_consumer_edges:
         edges.extend(extra_consumer_edges)
 
-    return {"type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
 
 
 def _make_memory_graph_for_validation(
@@ -191,26 +191,26 @@ def _make_memory_graph_for_validation(
         {"id": "input", "type": "user_input"},
         {"id": "memory", "type": "memory", "data": memory_data},
         {"id": "send", "type": "send_message",
-         "data": {"message": "", "json_extras": ""}},
+         "data": {"message": ""}},
         {"id": "end", "type": "end"},
     ]
     edges = [
         {
             "id": "e1", "source": "input", "target": "memory",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_memory_input",
+            "sourceHandle": "message",
+            "targetHandle": "input",
         },
         {
             "id": "e2", "source": "memory", "target": "send",
-            "sourceHandle": "handle_memory_output",
-            "targetHandle": "handle_send_extra",
+            "sourceHandle": "output",
+            "targetHandle": "extra",
         },
         {
             "id": "e3", "source": "send", "target": "end",
-            "sourceHandle": "handle_message_output",
-        },
+            "sourceHandle": "message",
+            "targetHandle": "input"},
     ]
-    return {"type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
 
 
 def _make_memory_graph_dual_memory(debug=True) -> dict:
@@ -223,44 +223,44 @@ def _make_memory_graph_dual_memory(debug=True) -> dict:
         {"id": "memory-1", "type": "memory", "data": {}},
         {"id": "memory-2", "type": "memory", "data": {}},
         {"id": "send-1", "type": "send_message",
-         "data": {"message": "", "json_extras": ""}},
+         "data": {"message": ""}},
         {"id": "send-2", "type": "send_message",
-         "data": {"message": "", "json_extras": ""}},
+         "data": {"message": ""}},
         {"id": "end", "type": "end"},
     ]
     edges = [
         # input → memory-1
         {"id": "e1", "source": "input", "target": "memory-1",
-         "sourceHandle": "handle_user_message",
-         "targetHandle": "handle_memory_input"},
+         "sourceHandle": "message",
+         "targetHandle": "input"},
         # input → memory-2
         {"id": "e2", "source": "input", "target": "memory-2",
-         "sourceHandle": "handle_user_message",
-         "targetHandle": "handle_memory_input"},
+         "sourceHandle": "message",
+         "targetHandle": "input"},
         # client → memory-1
         {"id": "e3", "source": "client", "target": "memory-1",
-         "sourceHandle": "handle-client-provider",
-         "targetHandle": "handle-client-provider"},
+         "sourceHandle": "client",
+         "targetHandle": "client"},
         # client → memory-2
         {"id": "e4", "source": "client", "target": "memory-2",
-         "sourceHandle": "handle-client-provider",
-         "targetHandle": "handle-client-provider"},
+         "sourceHandle": "client",
+         "targetHandle": "client"},
         # memory-1 → send-1
         {"id": "e5", "source": "memory-1", "target": "send-1",
-         "sourceHandle": "handle_memory_output",
-         "targetHandle": "handle_send_extra"},
+         "sourceHandle": "output",
+         "targetHandle": "extra"},
         # memory-2 → send-2
         {"id": "e6", "source": "memory-2", "target": "send-2",
-         "sourceHandle": "handle_memory_output",
-         "targetHandle": "handle_send_extra"},
+         "sourceHandle": "output",
+         "targetHandle": "extra"},
         # send-1 → end
         {"id": "e7", "source": "send-1", "target": "end",
-         "sourceHandle": "handle_message_output"},
+         "sourceHandle": "message", "targetHandle": "input"},
         # send-2 → end
         {"id": "e8", "source": "send-2", "target": "end",
-         "sourceHandle": "handle_message_output"},
+         "sourceHandle": "message", "targetHandle": "input"},
     ]
-    return {"type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
+    return {"schema_version": 2, "type": "graph", "debug": debug, "nodes": nodes, "edges": edges}
 
 
 # ─── Output Extractors ────────────────────────────────────────────────────────

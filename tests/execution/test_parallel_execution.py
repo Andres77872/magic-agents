@@ -68,6 +68,7 @@ class TestParallelExecution:
     async def test_parallel_execution_concurrent_launch(self):
         """Independent graph nodes both start before either can complete."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -81,15 +82,15 @@ class TestParallelExecution:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "branch_a",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "branch_b",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "branch_a", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_0"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_0"},
                 {"id": "e4", "source": "branch_b", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_1"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_1"},
                 {"id": "e5", "source": "merge", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -122,6 +123,7 @@ class TestParallelExecution:
     async def test_parallel_execution_combined_output(self):
         """Both parser outputs combined correctly at downstream node."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -135,22 +137,22 @@ class TestParallelExecution:
                 {"id": "merge", "type": "parser", "data": {
                     "text": "Merged: {{ handle_parser_input_0.source }} + {{ handle_parser_input_1.source }}"
                 }},
-                {"id": "send", "type": "send_message", "data": {"message": "", "json_extras": "MERGED"}},
+                {"id": "send", "type": "send_message", "data": {"message": "MERGED"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser_a",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser_b",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "parser_a", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_0"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_0"},
                 {"id": "e4", "source": "parser_b", "target": "merge",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input_1"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input_1"},
                 {"id": "e5", "source": "merge", "target": "send",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e6", "source": "send", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -174,6 +176,7 @@ class TestParallelExecution:
     async def test_parallel_execution_three_independent_branches(self):
         """Three completely independent branches all execute from a single input."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -181,30 +184,30 @@ class TestParallelExecution:
                 {"id": "branch_a", "type": "parser", "data": {"text": "BRANCH_A"}},
                 {"id": "branch_b", "type": "parser", "data": {"text": "BRANCH_B"}},
                 {"id": "branch_c", "type": "parser", "data": {"text": "BRANCH_C"}},
-                {"id": "send_a", "type": "send_message", "data": {"message": "", "json_extras": "A"}},
-                {"id": "send_b", "type": "send_message", "data": {"message": "", "json_extras": "B"}},
-                {"id": "send_c", "type": "send_message", "data": {"message": "", "json_extras": "C"}},
+                {"id": "send_a", "type": "send_message", "data": {"message": "A"}},
+                {"id": "send_b", "type": "send_message", "data": {"message": "B"}},
+                {"id": "send_c", "type": "send_message", "data": {"message": "C"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "branch_a",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "branch_b",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "input", "target": "branch_c",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "branch_a", "target": "send_a",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e5", "source": "branch_b", "target": "send_b",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e6", "source": "branch_c", "target": "send_c",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "text", "targetHandle": "extra"},
                 {"id": "e7", "source": "send_a", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e8", "source": "send_b", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e9", "source": "send_c", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 

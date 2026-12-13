@@ -52,6 +52,7 @@ from magic_agents import run_agent
 from magic_agents.agt_flow import build
 
 spec = {
+    "schema_version": 2,
     "type": "chat",
     "debug": True,
     "nodes": [
@@ -69,9 +70,9 @@ spec = {
         {"id": "finish", "type": "end"}
     ],
     "edges": [
-        {"source": "user_input", "sourceHandle": "handle_user_message", "target": "answer", "targetHandle": "handle_user_message"},
-        {"source": "llm_client", "sourceHandle": "handle-client-provider", "target": "answer", "targetHandle": "handle-client-provider"},
-        {"source": "answer", "sourceHandle": "handle_generated_content", "target": "finish", "targetHandle": "handle_flow_input"}
+        {"source": "user_input", "sourceHandle": "message", "target": "answer", "targetHandle": "message"},
+        {"source": "llm_client", "sourceHandle": "client", "target": "answer", "targetHandle": "client"},
+        {"source": "answer", "sourceHandle": "content", "target": "finish", "targetHandle": "input"}
     ]
 }
 

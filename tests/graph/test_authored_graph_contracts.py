@@ -46,6 +46,7 @@ Output: {"query":"winner most recent FIFA World Cup"}
 Provide only the JSON object as your response, without any additional text or explanation.
     """
 agt = {
+    "schema_version": 2,
     "type": "chat",
     "debug": True,
     "edges": [
@@ -53,99 +54,99 @@ agt = {
             "id": "user_input__llm-final",
             "source": "user_input",
             "target": "llm-final",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle_user_message"
+            "sourceHandle": "message",
+            "targetHandle": "message"
         },
         {
             "id": "user_input__system-prompt-rewrite",
             "source": "user_input",
             "target": "system-prompt-rewrite",
-            "sourceHandle": "handle_user_message",
+            "sourceHandle": "message",
             "targetHandle": "handle_parser_input"
         },
         {
             "id": "llm-client__llm-rewrite",
             "source": "llm-client",
             "target": "llm-rewrite",
-            "sourceHandle": "handle-client-provider",
-            "targetHandle": "handle-client-provider"
+            "sourceHandle": "client",
+            "targetHandle": "client"
         },
         {
             "id": "system-prompt-rewrite__llm-rewrite",
             "source": "system-prompt-rewrite",
             "target": "llm-rewrite",
-            "sourceHandle": "handle_parser_output",
-            "targetHandle": "handle_user_message"
+            "sourceHandle": "text",
+            "targetHandle": "message"
         },
         {
             "id": "llm-rewrite__parser-browsing-rewrite",
             "source": "llm-rewrite",
             "target": "parser-browsing-rewrite",
-            "sourceHandle": "handle_generated_content",
+            "sourceHandle": "content",
             "targetHandle": "handle_parser_input"
         },
         {
             "id": "parser-browsing-rewrite__fetch",
             "source": "parser-browsing-rewrite",
             "target": "fetch",
-            "sourceHandle": "handle_parser_output",
-            "targetHandle": "handle_fetch_input"
+            "sourceHandle": "text",
+            "targetHandle": "input"
         },
         {
             "id": "fetch__parser",
             "source": "fetch",
             "target": "parser-browsing-response",
-            "sourceHandle": "handle_fetch_output",
+            "sourceHandle": "response",
             "targetHandle": "handle_parser_input"
         },
         {
             "id": "fetch__parser-browsing-references",
             "source": "fetch",
             "target": "parser-browsing-references",
-            "sourceHandle": "handle_fetch_output",
+            "sourceHandle": "response",
             "targetHandle": "handle_parser_input"
         },
         {
             "id": "parser-browsing-references__send-message",
             "source": "parser-browsing-references",
             "target": "send-message",
-            "sourceHandle": "handle_parser_output",
-            "targetHandle": "handle_send_extra"
+            "sourceHandle": "text",
+            "targetHandle": "extra"
         },
         {
             "id": "send-message__finish",
             "source": "send-message",
             "target": "finish",
-            "sourceHandle": "handle_message_output",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "message",
+            "targetHandle": "input"
         },
         {
             "id": "parser__system-prompt",
             "source": "parser-browsing-response",
             "target": "system-prompt",
-            "sourceHandle": "handle_parser_output",
+            "sourceHandle": "text",
             "targetHandle": "handle_parser_input"
         },
         {
             "id": "system-prompt__llm-final",
             "source": "system-prompt",
             "target": "llm-final",
-            "sourceHandle": "handle_parser_output",
-            "targetHandle": "handle-system-context"
+            "sourceHandle": "text",
+            "targetHandle": "system"
         },
         {
             "id": "llm-client__llm-final",
             "source": "llm-client",
             "target": "llm-final",
-            "sourceHandle": "handle-client-provider",
-            "targetHandle": "handle-client-provider"
+            "sourceHandle": "client",
+            "targetHandle": "client"
         },
         {
             "id": "llm-final__finish",
             "source": "llm-final",
             "target": "finish",
-            "sourceHandle": "handle_generated_content",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "content",
+            "targetHandle": "input"
         }
     ],
     "nodes": [
@@ -212,7 +213,7 @@ agt = {
         {
             "id": "send-message",
             "data": {
-                "json_extras": '{{handle_user_message}}',
+                "message": '{{handle_user_message}}',
             },
             "type": "send_message"
         },
@@ -248,7 +249,7 @@ agt = {
             "type": "llm"
         }
     ],
-    "master": "1"
+    "metadata": {"master": "1"}
 }
 
 
@@ -277,6 +278,7 @@ def test_browsing_graph_uses_current_handles():
 
 
 agt_2 = {
+    "schema_version": 2,
     "type": "chat",
     "debug": True,
     "edges": [
@@ -284,105 +286,100 @@ agt_2 = {
             "id": "xy-edge__0handle_user_message-bb3c62ae-396c-4743-9f61-71064f19b65fhandle-system-context",
             "source": "0",
             "target": "bb3c62ae-396c-4743-9f61-71064f19b65f",
-            "sourceHandle": "handle_user_message",
-            "targetHandle": "handle-system-context"
+            "sourceHandle": "message",
+            "targetHandle": "system"
         },
         {
             "id": "xy-edge__a7c43855-5b27-4a56-9f81-84a3ad1ae662handle-client-provider-bb3c62ae-396c-4743-9f61-71064f19b65fhandle-client-provider",
             "source": "a7c43855-5b27-4a56-9f81-84a3ad1ae662",
             "target": "bb3c62ae-396c-4743-9f61-71064f19b65f",
-            "sourceHandle": "handle-client-provider",
-            "targetHandle": "handle-client-provider"
+            "sourceHandle": "client",
+            "targetHandle": "client"
         },
         {
             "id": "xy-edge__a7c43855-5b27-4a56-9f81-84a3ad1ae662handle-client-provider-77984a46-f85c-4fb4-917a-787058bdafaehandle-client-provider",
             "source": "a7c43855-5b27-4a56-9f81-84a3ad1ae662",
             "target": "77984a46-f85c-4fb4-917a-787058bdafae",
-            "sourceHandle": "handle-client-provider",
-            "targetHandle": "handle-client-provider"
+            "sourceHandle": "client",
+            "targetHandle": "client"
         },
         {
             "id": "xy-edge__7a8ee9ee-adc3-4472-a53a-921f7ced36a0handle_text_output-3cd55aef-e446-4614-8fe4-9310dbe77ccahandle_list",
             "source": "7a8ee9ee-adc3-4472-a53a-921f7ced36a0",
             "target": "3cd55aef-e446-4614-8fe4-9310dbe77cca",
-            "sourceHandle": "handle_text_output",
-            "targetHandle": "handle_list"
+            "sourceHandle": "text",
+            "targetHandle": "list"
         },
         {
             "id": "xy-edge__bb3c62ae-396c-4743-9f61-71064f19b65fhandle_generated_content-3cd55aef-e446-4614-8fe4-9310dbe77ccahandle_loop",
             "source": "bb3c62ae-396c-4743-9f61-71064f19b65f",
             "target": "3cd55aef-e446-4614-8fe4-9310dbe77cca",
-            "sourceHandle": "handle_generated_content",
-            "targetHandle": "handle_loop"
+            "sourceHandle": "content",
+            "targetHandle": "loop"
         },
         {
             "id": "xy-edge__feb1223d-8f98-43cb-b428-2a87714fce41handle_text_output-77984a46-f85c-4fb4-917a-787058bdafaehandle-system-context",
             "source": "feb1223d-8f98-43cb-b428-2a87714fce41",
             "target": "77984a46-f85c-4fb4-917a-787058bdafae",
-            "sourceHandle": "handle_text_output",
-            "targetHandle": "handle-system-context"
+            "sourceHandle": "text",
+            "targetHandle": "system"
         },
         {
             "id": "xy-edge__3cd55aef-e446-4614-8fe4-9310dbe77ccahandle_item-bb3c62ae-396c-4743-9f61-71064f19b65fhandle_user_message",
             "source": "3cd55aef-e446-4614-8fe4-9310dbe77cca",
             "target": "bb3c62ae-396c-4743-9f61-71064f19b65f",
-            "sourceHandle": "handle_item",
-            "targetHandle": "handle_user_message"
+            "sourceHandle": "item",
+            "targetHandle": "message"
         },
         {
             "id": "xy-edge__3cd55aef-e446-4614-8fe4-9310dbe77ccahandle_end-77984a46-f85c-4fb4-917a-787058bdafaehandle_user_message",
             "source": "3cd55aef-e446-4614-8fe4-9310dbe77cca",
             "target": "77984a46-f85c-4fb4-917a-787058bdafae",
-            "sourceHandle": "handle_end",
-            "targetHandle": "handle_user_message"
+            "sourceHandle": "end",
+            "targetHandle": "message"
         },
         {
             "id": "final-llm__finish",
             "source": "77984a46-f85c-4fb4-917a-787058bdafae",
             "target": "5",
-            "sourceHandle": "handle_generated_content",
-            "targetHandle": "handle_flow_input"
+            "sourceHandle": "content",
+            "targetHandle": "input"
         }
     ],
     "nodes": [
         {
             "id": "0",
             "type": "user_input",
-            "measured": {
+            "ui": {"measured": {
                 "width": 506,
                 "height": 179
-            },
-            "position": {
+            }, "position": {
                 "x": -1666.7350815992695,
                 "y": 369.6754907927339
-            }
+            }}
         },
         {
             "id": "5",
             "type": "end",
-            "dragging": False,
-            "measured": {
+            "ui": {"measured": {
                 "width": 370,
                 "height": 179
-            },
-            "position": {
+            }, "position": {
                 "x": 1827.6361753428084,
                 "y": 1327.8314985233858
-            },
-            "selected": False
+            }},
         },
         {
             "id": "3cd55aef-e446-4614-8fe4-9310dbe77cca",
             "data": {},
             "type": "loop",
-            "measured": {
+            "ui": {"measured": {
                 "width": 355,
                 "height": 324
-            },
-            "position": {
+            }, "position": {
                 "x": 305.0178762547595,
                 "y": 1549.5650238720527
-            }
+            }}
         },
         {
             "id": "a7c43855-5b27-4a56-9f81-84a3ad1ae662",
@@ -395,19 +392,17 @@ agt_2 = {
                 }
             },
             "type": "client",
-            "measured": {
+            "ui": {"measured": {
                 "width": 329,
                 "height": 739
-            },
-            "position": {
+            }, "position": {
                 "x": -986.4856640928764,
                 "y": 762.5258604478856
-            }
+            }}
         },
         {
             "id": "bb3c62ae-396c-4743-9f61-71064f19b65f",
             "data": {
-                "model": "",
                 "top_p": 1,
                 "stream": True,
                 "iterate": True,
@@ -416,14 +411,13 @@ agt_2 = {
                 "temperature": 0.7
             },
             "type": "llm",
-            "measured": {
+            "ui": {"measured": {
                 "width": 280,
                 "height": 1323
-            },
-            "position": {
+            }, "position": {
                 "x": 386.89511202650374,
                 "y": -11.550584590174504
-            }
+            }}
         },
         {
             "id": "7a8ee9ee-adc3-4472-a53a-921f7ced36a0",
@@ -431,19 +425,17 @@ agt_2 = {
                 "text": "[1,2,3]"
             },
             "type": "text",
-            "measured": {
+            "ui": {"measured": {
                 "width": 294,
                 "height": 325
-            },
-            "position": {
+            }, "position": {
                 "x": -462.64093948861154,
                 "y": 1592.8627621547648
-            }
+            }}
         },
         {
             "id": "77984a46-f85c-4fb4-917a-787058bdafae",
             "data": {
-                "model": "",
                 "top_p": 1,
                 "stream": True,
                 "iterate": False,
@@ -452,14 +444,13 @@ agt_2 = {
                 "temperature": 0.7
             },
             "type": "llm",
-            "measured": {
+            "ui": {"measured": {
                 "width": 280,
                 "height": 1323
-            },
-            "position": {
+            }, "position": {
                 "x": 1203.0720591976494,
                 "y": 516.8306555430545
-            }
+            }}
         },
         {
             "id": "feb1223d-8f98-43cb-b428-2a87714fce41",
@@ -467,17 +458,16 @@ agt_2 = {
                 "text": "Describe the content"
             },
             "type": "text",
-            "measured": {
+            "ui": {"measured": {
                 "width": 294,
                 "height": 325
-            },
-            "position": {
+            }, "position": {
                 "x": 739.8972164714987,
                 "y": 1090.8467279103088
-            }
+            }}
         }
     ],
-    "master": "1"
+    "metadata": {"master": "1"}
 }
 
 
@@ -485,5 +475,3 @@ def test_loop_graph_uses_current_handles():
     graph = _build_smoke_graph(agt_2, message="Write N times the user input")
 
     _assert_clean_contract(graph)
-
-

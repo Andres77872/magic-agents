@@ -7,16 +7,6 @@ Tests cover:
 - max_input_tokens: valid values, zero rejection
 - truncation_strategy: valid literals ('tail', 'token_budget'), invalid rejection
 - Default values: all None / 'tail' on no input
-- Legacy memory fallback: model-level coexistence of memory dict and new field
-- Legacy memory precedence: model-level coexistence both set
-- Deprecation warning: model-level coexistence check (NodeChat runtime test pending)
-
-ARCHITECTURE NOTE:
-Tests 1-8 are pure Pydantic model validation tests — no NodeChat dependency.
-Tests 9-11 verify model-level field coexistence (ChatNodeModel can hold both
-memory dict and first-class fields simultaneously). The actual resolution
-logic (precedence, deprecation warning) lives in NodeChat.__init__ (task 2.1)
-and will be fully tested when Batch C wiring is complete.
 """
 import pytest
 from pydantic import ValidationError
@@ -79,33 +69,7 @@ class TestChatNodeModelStmFields:
         assert model.truncation_strategy == 'tail'
         assert model.model is None
 
-    # ── Legacy memory dict coexistence (model-level) ────────────────────
-
-    def test_legacy_memory_fallback_coexistence(self):
-        """X2: max_input_tokens=None, memory.max_input_tokens set.
-
-        Model-level verification: ChatNodeModel accepts both fields without
-        validation error. The first-class max_input_tokens is None, and the
-        legacy memory dict holds the key. Actual fallback resolution is a
-        NodeChat runtime concern (task 2.1).
-        """
-        model = ChatNodeModel(memory={'max_input_tokens': 32000})
-        assert model.max_input_tokens is None  # first-class field is unset
-        assert model.memory == {'max_input_tokens': 32000}  # legacy dict preserved
-
-    def test_legacy_precedence_coexistence(self):
-        """X2: New field wins over legacy memory.max_input_tokens.
-
-        Model-level verification: ChatNodeModel accepts both first-class
-        max_input_tokens AND memory dict with max_input_tokens simultaneously
-        without validation error. This verifies backward-compatible coexistence.
-        Actual precedence resolution (new field > legacy) is NodeChat runtime
-        behavior (task 2.1).
-        """
-        model = ChatNodeModel(
-            max_input_tokens=64000,
-            memory={'max_input_tokens': 32000},
-        )
-        assert model.max_input_tokens == 64000  # first-class field takes precedence
-        assert model.memory == {'max_input_tokens': 32000}  # legacy dict preserved
-
+    @pytest.mark.parametrize('limit', [None, 64000])
+    def test_memory_cannot_override_the_history_budget(self, limit):
+        with pytest.raises(ValidationError, match='Extra inputs are not permitted'):
+            ChatNodeModel(max_input_tokens=limit, memory={'max_input_tokens': 32000})

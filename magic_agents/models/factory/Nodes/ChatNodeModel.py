@@ -21,7 +21,7 @@ class ChatNodeModel(BaseNodeModel):
     
     # Session configuration
     session_id: Optional[str] = None  # Thread/conversation ID for persistence
-    session_required: bool = False  # If True, enforce session presence (auto-create fallback)
+    session_required: bool = False  # Stored v2 metadata. Thread policy belongs to the request.
     
     # History configuration - BACKEND-AUTHORITATIVE
     # history_messages: Backend-injected persisted + runtime messages (Slot 1)
@@ -30,11 +30,8 @@ class ChatNodeModel(BaseNodeModel):
     # chat is wired to its chat input.
     history_messages: Optional[list[dict[str, Any]]] = None  # Backend-authoritative history base
     custom_messages: Optional[list[dict[str, Any]]] = None  # Pre-user context injection (Slot 3)
-    messages_append_mode: bool = False  # False=legacy REPLACE, True=APPEND
+    messages_append_mode: bool = False
     
-    # Existing fields (legacy compatibility)
-    message: Optional[str] = None  # Kept for backward compat; not primary input
-    memory: Optional[dict[str, Any]] = None  # {stm, ltm, max_input_tokens} — DEPRECATED for max_input_tokens
     handles: Optional[dict[str, str]] = None  # Handle name overrides
 
     # STM windowing fields
@@ -52,8 +49,7 @@ class ChatNodeModel(BaseNodeModel):
         description="Token budget of the conversation, carried by the chat and applied once by "
                     "magic-llm's ModelChat when the request is sent: whole older turns are left "
                     "out; system messages and the current turn are always sent, and when they "
-                    "alone exceed it the request fails with COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT. "
-                    "When None and legacy memory.max_input_tokens is set, falls back to legacy value."
+                    "alone exceed it the request fails with COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT."
     )
     truncation_strategy: Literal['tail', 'token_budget'] = Field(
         default='tail',

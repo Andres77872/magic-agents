@@ -279,8 +279,7 @@ def test_the_interface_lists_inputs_outputs_and_roles():
     }
 
 
-def test_the_interface_includes_roles_of_inner_flows_and_reads_version_1():
-    v1_child = {'nodes': [{'id': 'm', 'type': 'client', 'data': {'client_binding': 'critic'}}], 'edges': []}
+def test_the_interface_includes_roles_of_inner_flows():
     spec = chat_graph()
     spec['nodes'].append(node('sub', 'inner', {'flow': {'schema_version': 2, 'nodes': [
         node('m2', 'client', {'ref': 'critic'})], 'edges': []}}))
@@ -288,6 +287,8 @@ def test_the_interface_includes_roles_of_inner_flows_and_reads_version_1():
     assert interface['client_roles'] == [{'role': 'critic', 'nodes': ['sub/m2']},
                                          {'role': 'writer', 'nodes': ['model']}]
     assert interface['chat_input'] == {'node_ids': ['in'], 'ports': ['message', 'files', 'images', 'extras', 'history']}
-    v1 = graph_interface({'nodes': [{'id': 'sub', 'type': 'inner', 'data': {'magic_flow': v1_child}}], 'edges': []})
-    assert v1['client_roles'] == [{'role': 'critic', 'nodes': ['sub/m']}]
-    assert (v1['inputs'], v1['outputs'], v1['chat_input']) == ([], [], None)
+    del spec['nodes'][-1]['data']['flow']['schema_version']
+    with pytest.raises(GraphValidationError) as rejected:
+        graph_interface(spec)
+    assert rejected.value.codes == ['SCHEMA_VERSION']
+    assert rejected.value.errors[0]['path'] == ['sub']

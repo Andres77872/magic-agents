@@ -532,10 +532,10 @@ class NodeFetch(Node):
     coordination_external_dispatch_version = 1
 
     """
-    Fetch node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    Fetch node.
+
     """
-    # Default output handle name - can be overridden by JSON data.handles
+    # Default output handle name
     DEFAULT_OUTPUT_HANDLE = 'handle_fetch_output'
     DEFAULT_INPUT_URL = 'handle-url'
     DEFAULT_INPUT_METHOD = 'handle-fetch-method'
@@ -570,7 +570,7 @@ class NodeFetch(Node):
         self._default_files = data.files
         self.binary = self._default_binary
         self.files = self._default_files
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE_URL = handles.get('url', self.DEFAULT_INPUT_URL)
         self.INPUT_HANDLE_METHOD = handles.get('method', self.DEFAULT_INPUT_METHOD)
@@ -812,9 +812,6 @@ register_node(NodeDefinition(
                  outputs=(
                      Port(NodeFetch.DEFAULT_OUTPUT_HANDLE, T.TOOL, 'The request as a tool.',
                           rename=_FETCH_RESPONSE_RENAME, name='tool'),
-                     Port('handle-tool-definition', T.TOOL, 'Tool output name used by older graphs.',
-                          alias_of=NodeFetch.DEFAULT_OUTPUT_HANDLE, name='tool', v2=False),
                  )),
     ),
-    field_aliases={'endpoint': 'url', 'query': 'params', 'body': 'data', 'json_body': 'json_data'},
 ))

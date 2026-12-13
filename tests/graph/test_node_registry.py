@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from magic_agents import run_agent
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build, create_node
 from magic_agents.models.factory.Nodes import ModelAgentFlowTypesModel
 from magic_agents.node_system.Node import Node
@@ -150,8 +151,9 @@ def test_port_compatibility_rules():
     assert not port_compatibility('VECTOR', 'JSON')
 
 
-def test_mismatched_edge_warns_with_edge_and_both_port_types():
+def test_mismatched_edge_blocks_with_edge_and_both_port_types():
     graph = {
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input'},
             {'id': 'label', 'type': 'text', 'data': {'text': 'gpt'}},
@@ -159,36 +161,32 @@ def test_mismatched_edge_warns_with_edge_and_both_port_types():
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
-            edge('input-llm', 'input', 'llm', 'handle_user_message', 'handle_user_message'),
-            edge('label-llm', 'label', 'llm', 'handle_text_output', 'handle-client-provider'),
-            edge('llm-end', 'llm', 'end', 'handle_generated_content', 'handle_flow_input'),
+            edge('input-llm', 'input', 'llm', 'message', 'message'),
+            edge('label-llm', 'label', 'llm', 'text', 'client'),
+            edge('llm-end', 'llm', 'end', 'content', 'input'),
         ],
     }
 
-    model = build(graph, message='hi')
+    with pytest.raises(GraphValidationError, match="PORT_TYPE_MISMATCH") as exc:
+        build(graph, message='hi')
 
-    warnings = [d for d in model.get_contract_warnings() if d['code'] == PORT_TYPE_MISMATCH]
-    assert len(warnings) == 1
-    warning = warnings[0]
-    assert warning['severity'] == 'warning'
-    assert warning['edge_id'] == 'label-llm'
-    assert (warning['source_port_type'], warning['target_port_type']) == ('TEXT', 'MODEL')
-    for part in ('label-llm', 'TEXT', 'MODEL', 'handle_text_output', 'handle-client-provider'):
-        assert part in warning['error_message']
-    # Warning only: it never blocks the graph.
-    assert not any(e.get('code') == PORT_TYPE_MISMATCH for e in (model._validation_errors or []))
+    issue, = [d for d in exc.value.errors if d['code'] == PORT_TYPE_MISMATCH]
+    assert issue['edge_id'] == 'label-llm'
+    assert (issue['source_port_type'], issue['target_port_type']) == ('TEXT', 'MODEL')
+    for part in ('label-llm', 'TEXT', 'MODEL', 'text', 'client'):
+        assert part in issue['message']
 
 
-def test_version_1_contract_mode_off_no_longer_hides_port_type_warnings():
-    # Graph JSON version 2 has no contract_config; the migration drops it.
+def test_contract_mode_off_cannot_hide_type_errors():
     graph = {
+        'schema_version': 2,
         'contract_config': {'mode': 'off'},
-        'nodes': [{'id': 'input', 'type': 'user_input'}, {'id': 'label', 'type': 'text', 'data': {'text': 'x'}},
-                  {'id': 'llm', 'type': 'llm', 'data': {}}],
-        'edges': [edge('label-llm', 'label', 'llm', 'handle_text_output', 'handle-client-provider')],
+        'nodes': [{'id': 'label', 'type': 'text', 'data': {'text': 'x'}}, {'id': 'llm', 'type': 'llm'}],
+        'edges': [edge('label-llm', 'label', 'llm', 'text', 'client')],
     }
-    warnings = build(graph, message='hi').get_contract_warnings()
-    assert [d['edge_id'] for d in warnings if d['code'] == PORT_TYPE_MISMATCH] == ['label-llm']
+    with pytest.raises(GraphValidationError) as exc:
+        build(graph, message='hi')
+    assert {'UNKNOWN_GRAPH_FIELD', 'PORT_TYPE_MISMATCH'} <= set(exc.value.codes)
 
 
 def test_port_types_follow_renames_and_modes():
@@ -220,7 +218,7 @@ def test_port_types_follow_renames_and_modes():
 OLD_OUTPUT_HANDLES = {
     'chat': {'handle_chat_output'}, 'client': {'handle-client-provider'}, 'codex': {'handle_user_message'},
     'conditional': set(), 'constant': {'handle_constant_output'}, 'end': {'handle_end_output'},
-    'fetch': {'handle-tool-definition', 'handle_fetch_output'},
+    'fetch': {'handle_fetch_output'},
     'hook': {'handle-debug-output', 'handle-feedback-output', 'handle-user-output'},
     'inner': {'handle_content_stream', 'handle_execution_content', 'handle_execution_extras'},
     'llm': {'handle-tool-calls', 'handle_generated_content', 'handle_streaming_content'},
@@ -241,7 +239,7 @@ OLD_INPUT_HANDLES = {
     'llm': {'handle-chat', 'handle-client-provider', 'handle-llm-reasoning_effort', 'handle-skills',
             'handle-system-context', 'handle-tool-definition', 'handle_user_message'},
     'loop': {'handle_list', 'handle_loop'}, 'mcp': set(), 'memory': {'handle-client-provider', 'handle_memory_input'},
-    'node_tool': set(), 'parser': {'handle_parser_input'},
+    'node_tool': set(), 'parser': set(),
     'python_exec': {'handle-python_exec-max_output_chars', 'handle-python_exec-safety_mode',
                     'handle-python_exec-timeout'},
     'send_message': {'handle_send_extra'}, 'skills': set(), 'text': {'handle_flow_input'}, 'user_input': set(),
@@ -262,7 +260,7 @@ OLD_PORT_CARDINALITY = {
             'handle-tool-definition': ('many', False, 'collect', True), 'handle_user_message': _ONE},
     'loop': {'handle_list': _ONE, 'handle_loop': ('many', False, 'collect', True)},
     'mcp': {}, 'memory': {'handle_memory_input': _ONE}, 'node_tool': {},
-    'parser': {'handle_parser_input': ('many', False, 'first-wins', True)},
+    'parser': {},
     'python_exec': {h: _ONE for h in ('handle-python_exec-max_output_chars', 'handle-python_exec-safety_mode',
                                       'handle-python_exec-timeout')},
     'send_message': {'handle_send_extra': _ONE}, 'text': {'handle_flow_input': _ONE}, 'user_input': {},
@@ -275,7 +273,7 @@ OLD_INPUT_ALIASES = {
     'llm': {'handle-client-provider': ('client_provider', 'client'), 'handle-chat': ('chat',),
             'handle-system-context': ('system_context', 'system'), 'handle_user_message': ('user_message', 'message'),
             **{f'handle-llm-{key}': (key,) for key in _LLM_SETTINGS},
-            'handle-llm-json_output': ('json_output', 'json_mode')},
+            'handle-llm-json_output': ('json_output',)},
     'fetch': {'handle-url': ('url',), 'handle-fetch-method': ('method',), 'handle-fetch-data': ('data',),
               'handle-fetch-json_data': ('json_data',), 'handle-fetch-headers': ('headers',),
               'handle_fetch_input': ('input',)},
@@ -438,6 +436,7 @@ async def test_registered_node_type_builds_and_runs(upper_node_type):
     assert 'test_upper' in lifecycle_hook_validation.EXECUTABLE_TYPES
 
     graph = build({
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input'},
             {'id': 'upper', 'type': 'test_upper', 'data': {'suffix': '!'}},
@@ -445,9 +444,9 @@ async def test_registered_node_type_builds_and_runs(upper_node_type):
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
-            edge('input-upper', 'input', 'upper', 'handle_user_message', 'handle_upper_input'),
-            edge('upper-send', 'upper', 'send', 'handle_upper_output', 'handle_send_extra'),
-            edge('send-end', 'send', 'end', 'handle_message_output', 'handle_flow_input'),
+            edge('input-upper', 'input', 'upper', 'message', 'input'),
+            edge('upper-send', 'upper', 'send', 'output', 'extra'),
+            edge('send-end', 'send', 'end', 'message', 'input'),
         ],
     }, message='hi')
 

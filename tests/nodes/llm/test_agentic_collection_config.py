@@ -328,18 +328,18 @@ async def test_closing_node_stream_closes_provider_and_resets_loop_context(monke
 async def test_real_graph_tool_parallel_usage_keeps_call_identity_and_child_text_private(monkeypatch,stream):
     from magic_agents.agt_flow import build
     from magic_llm.agent.tool_executor import CURRENT_TOOL_CALL
-    child={'nodes':[
+    child={'schema_version': 2, 'nodes':[
         {'id':'child-input','type':'user_input','data':{}},
-        {'id':'calculate','type':'parser','data':{'template':'{{ request.value * 2 }}'}},
+        {'id':'calculate','type':'parser','data':{'text':'{{ request.value * 2 }}', 'parse_json': ['request']}},
         {'id':'child-end','type':'end','data':{}}],
         'edges':[
-        {'source':'child-input','target':'calculate','sourceHandle':'handle_user_message','targetHandle':'request'},
-        {'source':'calculate','target':'child-end','sourceHandle':'handle_parser_output','targetHandle':'handle_flow_input'}]}
-    graph=build({'nodes':[
-        {'id':'graph-tool','type':'inner','data':{'magic_flow':child,'tool_mode':True,'tool_name':'double',
+        {'source':'child-input','target':'calculate','sourceHandle':'message','targetHandle':'request'},
+        {'source':'calculate','target':'child-end','sourceHandle':'text','targetHandle':'input'}]}
+    graph=build({'schema_version': 2, 'nodes':[
+        {'id':'graph-tool','type':'inner','data':{'flow':child,'tool_mode':True,'tool_name':'double',
             'tool_parameters':schema('double')['function']['parameters']}},
         {'id':'input','type':'user_input','data':{}},{'id':'end','type':'end','data':{}}],
-        'edges':[{'source':'input','target':'end','sourceHandle':'handle_user_message','targetHandle':'handle_flow_input'}]},message='parent')
+        'edges':[{'source':'input','target':'end','sourceHandle':'message','targetHandle':'input'}]},message='parent')
     tool_node=graph.nodes['graph-tool']
     tool=[event async for event in tool_node.process(None) if event['type']=='handle-tool-definition'][0]['content']['content']
     factory=tool_node._tool_graph_factory

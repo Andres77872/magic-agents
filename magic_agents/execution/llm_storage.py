@@ -217,6 +217,15 @@ def _tool(scope, node, name, function):
             'name': name, 'status': 'completed', 'result_digest': effect.result_digest},
             node_id=node.node_id, effect=effect)
         return result
+
+    # wraps copies instance attributes, but not a callable object's methods
+    # or class flags. Drain the actual tool's buffer and keep per-call Hooks
+    # out of the executor's argument cache when recording is enabled.
+    drain = getattr(function, 'drain_events', None)
+    if callable(drain):
+        call.drain_events = drain
+    if getattr(function, '_disable_dedup', False):
+        call._disable_dedup = True
     return call
 
 

@@ -12,12 +12,11 @@ logger = logging.getLogger(__name__)
 
 class NodeSendMessage(Node):
     """
-    SendMessage node - handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
-    
+    SendMessage node.
+
     Emits content directly to the user stream via OUTPUT_HANDLE_CONTENT.
     """
-    # Default handle names - can be overridden by JSON data.handles
+    # Default handle names
     DEFAULT_INPUT_SEND_EXTRA = 'handle_send_extra'
     # Output handle for routing to downstream nodes
     DEFAULT_OUTPUT_HANDLE = 'handle_message_output'
@@ -31,8 +30,7 @@ class NodeSendMessage(Node):
                  ) -> None:
         super().__init__(**kwargs)
         self.message = data.message
-        self.json_extras = data.json_extras
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE_SEND_EXTRA = handles.get('send_extra', handles.get('extra', self.DEFAULT_INPUT_SEND_EXTRA))
         # Output handle
@@ -52,15 +50,10 @@ class NodeSendMessage(Node):
             output = {}
         logger.info("NodeSendMessage:%s sending message with extras", self.node_id)
 
-        # ``message`` is the canonical user-facing content.  Older graphs used
-        # ``json_extras`` as the visible text while leaving ``message`` empty,
-        # so keep that as a compatibility fallback.
-        content = self.message if self.message else self.json_extras
-        
         message = ChatCompletionModel(
             id='',
             model='',
-            choices=[ChoiceModel(delta=DeltaModel(content=content))],
+            choices=[ChoiceModel(delta=DeltaModel(content=self.message))],
             extras=output
         )
         
@@ -76,7 +69,6 @@ class NodeSendMessage(Node):
         
         # Add SendMessage-specific variables
         state['message'] = self.message
-        state['json_extras'] = self.json_extras
         
         return state
 
@@ -99,5 +91,4 @@ register_node(NodeDefinition(
         Port(NodeSendMessage.OUTPUT_HANDLE_CONTENT, T.TEXT, 'The message on the run stream.', stream=True,
              name='stream'),
     ),
-    field_aliases={'content': 'message', 'extras': 'json_extras'},
 ))

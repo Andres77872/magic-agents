@@ -27,7 +27,6 @@ class DebugConfig:
         redact_sensitive: Whether to redact sensitive data
         max_payload_length: Maximum length for string values
         max_list_items: Maximum items in lists
-        use_legacy_format: Use NodeDebugInfo-compatible format
         include_event_types: If set, only include these event types
         exclude_event_types: Exclude these event types
         include_nodes: If set, only debug these nodes
@@ -63,9 +62,6 @@ class DebugConfig:
     capture_inputs: bool = True
     capture_outputs: bool = True
     capture_internal_state: bool = True
-    
-    # Format
-    use_legacy_format: bool = True
     
     # Logging
     emit_to_log: bool = False
@@ -164,7 +160,6 @@ class DebugConfig:
                 capture_inputs=data.get("capture_inputs", base_config.capture_inputs),
                 capture_outputs=data.get("capture_outputs", base_config.capture_outputs),
                 capture_internal_state=data.get("capture_internal_state", base_config.capture_internal_state),
-                use_legacy_format=data.get("use_legacy_format", base_config.use_legacy_format),
                 emit_to_log=data.get("emit_to_log", base_config.emit_to_log),
                 log_level=data.get("log_level", base_config.log_level),
                 log_format_json=data.get("log_format_json", base_config.log_format_json),
@@ -196,7 +191,6 @@ class DebugConfig:
             "capture_inputs": self.capture_inputs,
             "capture_outputs": self.capture_outputs,
             "capture_internal_state": self.capture_internal_state,
-            "use_legacy_format": self.use_legacy_format,
             "emit_to_log": self.emit_to_log,
             "log_level": self.log_level,
             "log_format_json": self.log_format_json,
@@ -229,7 +223,6 @@ class DebugConfig:
             capture_inputs=self.capture_inputs,
             capture_outputs=self.capture_outputs,
             capture_internal_state=self.capture_internal_state,
-            use_legacy_format=self.use_legacy_format,
             emit_to_log=self.emit_to_log,
             log_level=self.log_level,
             log_format_json=self.log_format_json,

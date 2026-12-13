@@ -248,7 +248,7 @@ def validate_edge_handles(
     1. sourceHandle must be valid for the source node's output contract
     2. Legacy rejected handles fail validation with clear error
     3. Dynamic handles (handle-tool-definition-*, handle_parser_input_*) pass
-    4. Nodes with custom handles (data.handles) validated against instance
+    4. Check constructor overrides against the node instance
     
     Args:
         nodes: Dictionary of node_id -> Node instance
@@ -342,31 +342,8 @@ def validate_edge_handles(
 def validate_edge_target_handles(
     nodes: Dict[str, Any],
     edges: List['EdgeNodeModel'],
-    mode: str = "warn"
 ) -> List[Dict[str, Any]]:
-    """
-    Validate edge targetHandle values against node input handle contracts.
-    
-    NEW function (Phase 1) - parallel to validate_edge_handles() for input side.
-    
-    Validation mode: shadow + warn by default (first release).
-    - shadow/warn: unknown handles pass with warning (legacy synthesis)
-    - strict: unknown handles rejected (deferred to follow-up)
-    
-    Checks:
-    1. targetHandle must be valid for the target node's input contract
-    2. Dynamic handles (handle-tool-definition-*, handle_parser_input_*) pass
-    3. VOID nodes accept any handle (sink node)
-    4. Nodes with custom handles validated against instance
-    
-    Args:
-        nodes: Dictionary of node_id -> Node instance
-        edges: List of EdgeNodeModel
-        mode: Validation mode ("shadow", "warn", "strict")
-        
-    Returns:
-        List of validation errors/warnings
-    """
+    """Validate every lowered target against its runtime node's input ports."""
     errors = []
     
     for edge in edges:
@@ -409,16 +386,12 @@ def validate_edge_target_handles(
             target_handle,
             target_node_type,
             instance_handles if instance_handles else None,
-            mode
         )
         
         if not is_valid:
-            # In shadow/warn mode, this produces a warning (not blocking)
-            # In strict mode, this would be an error (deferred)
-            severity = "warning" if mode in ("shadow", "warn") else "error"
             errors.append({
                 "type": "InvalidTargetHandle",
-                "severity": severity,
+                "severity": "error",
                 "code": "PORT_TARGET_HANDLE_UNKNOWN",
                 "edge_id": getattr(edge, 'id', 'unknown'),
                 "source": edge.source,
@@ -436,39 +409,13 @@ def validate_edge_target_handles(
                     f"See docs/JSON_CONTRACT.md for valid handles."
                 )
             })
-        elif "Opaque/legacy" in reason:
-            # Shadow mode computes the same advisory diagnostics as warn mode;
-            # only agt_flow decides whether to surface them in logs.
-            if mode in ("shadow", "warn"):
-                errors.append({
-                    "type": "OpaqueTargetHandle",
-                    "severity": "warning",
-                    "code": "PORT_TARGET_HANDLE_LEGACY",
-                    "edge_id": getattr(edge, 'id', 'unknown'),
-                    "source": edge.source,
-                    "target": edge.target,
-                    "sourceHandle": edge.sourceHandle,
-                    "targetHandle": target_handle,
-                    "error_message": (
-                        f"Edge targetHandle '{target_handle}' is not in canonical registry "
-                        f"for node '{edge.target}' (type: {target_node_type}). "
-                        f"Using legacy synthesis - consider declaring input handles."
-                    ),
-                    "node_type": target_node_type,
-                    "reason": reason,
-                    "suggestion": (
-                        f"Consider adding '{target_handle}' to the input handle registry "
-                        f"for {target_node_type} for explicit validation."
-                    )
-                })
-    
+
     return errors
 
 
 def validate_edge_fan_in_compatibility(
     nodes: Dict[str, Any],
     edges: List['EdgeNodeModel'],
-    mode: str = "warn"
 ) -> List[Dict[str, Any]]:
     """
     Validate fan-in compatibility for multi-edge scenarios.
@@ -477,7 +424,7 @@ def validate_edge_fan_in_compatibility(
     
     Rules:
     1. Multi-edge fan-in to the same targetHandle is SUPPORTED (not banned)
-    2. Exclusive ports (cardinality="one", exclusive=True) with multiple edges: warning/error
+    2. Exclusive ports (cardinality="one", exclusive=True) with multiple edges: error
     3. Ambiguous ports (no declaration) with multiple edges: advisory warning
     4. Multi-compatible ports (cardinality="many", multi_compatible=True): pass
     5. Mixed-type fan-in allowed ONLY with explicit multi-compatibility declaration
@@ -485,7 +432,6 @@ def validate_edge_fan_in_compatibility(
     Args:
         nodes: Dictionary of node_id -> Node instance
         edges: List of EdgeNodeModel
-        mode: Validation mode ("shadow", "warn", "strict")
         
     Returns:
         List of validation errors/warnings
@@ -539,10 +485,9 @@ def validate_edge_fan_in_compatibility(
             
             # Case 1: Exclusive port with multiple edges
             if cardinality.exclusive and cardinality.cardinality == "one":
-                severity = "error" if mode == "strict" else "warning"
                 errors.append({
                     "type": "PortCardinalityViolation",
-                    "severity": severity,
+                    "severity": "error",
                     "code": "PORT_CARDINALITY_EXCLUSIVE_VIOLATION",
                     "target_node": target_node_id,
                     "target_handle": target_handle,
@@ -596,24 +541,7 @@ def validate_edge_fan_in_compatibility(
                     "Safe fan-in: %d edges to %s.%s (cardinality=%s, multi_compatible=true)",
                     len(edges_to_handle), target_node_id, target_handle, cardinality.cardinality
                 )
-                # Optionally: produce informational message in shadow mode
-                if mode == "shadow":
-                    errors.append({
-                        "type": "FanInInfo",
-                        "severity": "info",
-                        "code": "PORT_FAN_IN_DECLARED_MULTI",
-                        "target_node": target_node_id,
-                        "target_handle": target_handle,
-                        "node_type": target_node_type,
-                        "edge_count": len(edges_to_handle),
-                        "edge_ids": [e.id for e in edges_to_handle],
-                        "error_message": (
-                            f"Port '{target_handle}' on node '{target_node_id}' has {len(edges_to_handle)} "
-                            f"incoming edges (safe: port declares multi_compatibility=true)."
-                        ),
-                        "merge_policy": cardinality.merge_policy,
-                    })
-            
+
             # Case 4: Non-exclusive, non-multi-compatible with multiple edges (unusual)
             elif not cardinality.exclusive and not cardinality.multi_compatible:
                 # Warning - this configuration is unusual
@@ -640,41 +568,12 @@ def validate_edge_fan_in_compatibility(
     return errors
 
 
-def run_all_validations(graph: 'AgentFlowModel', mode: str = "warn") -> List[Dict[str, Any]]:
-    """
-    Run all graph validations.
-    
-    NEW (Phase 2): Includes fan-in compatibility validation.
-    
-    Validation order:
-    1. Edge connectivity (structural)
-    2. Source handle validation (clean-break policy)
-    3. Target handle validation (Phase 1)
-    4. Fan-in compatibility validation (Phase 2 NEW)
-    5. Conditional-specific validation
-    
-    Args:
-        graph: The agent flow model to validate
-        mode: Validation mode ("shadow", "warn", "strict")
-        
-    Returns:
-        Combined list of all validation errors/warnings
-    """
-    errors = []
-    
-    # Basic edge connectivity
-    errors.extend(validate_edge_connectivity(graph.nodes, graph.edges))
-    
-    # Edge handle validation (clean-break: reject legacy handles)
-    errors.extend(validate_edge_handles(graph.nodes, graph.edges))
-    
-    # Target handle validation (Phase 1)
-    errors.extend(validate_edge_target_handles(graph.nodes, graph.edges, mode))
-    
-    # NEW: Fan-in compatibility validation (Phase 2)
-    errors.extend(validate_edge_fan_in_compatibility(graph.nodes, graph.edges, mode))
-    
-    # Conditional-specific validation
-    errors.extend(validate_graph_conditionals(graph))
-    
-    return errors
+def run_all_validations(graph: 'AgentFlowModel') -> List[Dict[str, Any]]:
+    """Check structural, port, fan-in and conditional contracts on the built graph."""
+    return [
+        *validate_edge_connectivity(graph.nodes, graph.edges),
+        *validate_edge_handles(graph.nodes, graph.edges),
+        *validate_edge_target_handles(graph.nodes, graph.edges),
+        *validate_edge_fan_in_compatibility(graph.nodes, graph.edges),
+        *validate_graph_conditionals(graph),
+    ]

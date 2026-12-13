@@ -238,14 +238,15 @@ class TestDispatcherFromBuild:
         This tests the REAL build path, not mock construction.
         """
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'text', 'type': 'text', 'data': {'text': 'hello'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'id': 'e_custom_1', 'source': 'input', 'target': 'text', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
-                {'id': 'e_custom_2', 'source': 'text', 'target': 'end', 'sourceHandle': 'handle_text_output', 'targetHandle': 'handle_flow_input'},
+                {'id': 'e_custom_1', 'source': 'input', 'target': 'text', 'sourceHandle': 'message', 'targetHandle': 'input'},
+                {'id': 'e_custom_2', 'source': 'text', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
         
@@ -264,4 +265,3 @@ class TestDispatcherFromBuild:
         tracker_end = dispatcher.get_tracker('end')
         # Note: end node might have void edge, so we check at least one edge
         assert len(tracker_end._expected_inputs) >= 1
-

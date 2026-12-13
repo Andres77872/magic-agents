@@ -206,6 +206,7 @@ async def test_real_inner_graph_persists_distinct_parent_and_child_runs():
     from magic_agents.agt_flow import build, execute_graph
 
     inner_spec = {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
@@ -217,41 +218,42 @@ async def test_real_inner_graph_persists_distinct_parent_and_child_runs():
             {
                 "id": "child-input-text",
                 "source": "child_input",
-                "sourceHandle": "handle_user_message",
+                "sourceHandle": "message",
                 "target": "child_text",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
             {
                 "id": "child-text-end",
                 "source": "child_text",
-                "sourceHandle": "handle_text_output",
+                "sourceHandle": "text",
                 "target": "child_end",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
         ],
     }
     outer_spec = {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
             {"id": "outer_input", "type": "user_input"},
-            {"id": "inner", "type": "inner", "data": {"magic_flow": inner_spec}},
+            {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": inner_spec}},
             {"id": "outer_end", "type": "end"},
         ],
         "edges": [
             {
                 "id": "outer-input-inner",
                 "source": "outer_input",
-                "sourceHandle": "handle_user_message",
+                "sourceHandle": "message",
                 "target": "inner",
-                "targetHandle": "handle_user_message",
+                "targetHandle": "input",
             },
             {
                 "id": "outer-inner-end",
                 "source": "inner",
-                "sourceHandle": "handle_execution_content",
+                "sourceHandle": "content",
                 "target": "outer_end",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
         ],
     }
@@ -310,6 +312,7 @@ async def test_recursive_inner_graph_persists_depth_and_parent_links():
     from magic_agents.agt_flow import build, execute_graph
 
     leaf_spec = {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
@@ -321,66 +324,68 @@ async def test_recursive_inner_graph_persists_depth_and_parent_links():
             {
                 "id": "leaf-input-text",
                 "source": "leaf_input",
-                "sourceHandle": "handle_user_message",
+                "sourceHandle": "message",
                 "target": "leaf_text",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
             {
                 "id": "leaf-text-end",
                 "source": "leaf_text",
-                "sourceHandle": "handle_text_output",
+                "sourceHandle": "text",
                 "target": "leaf_end",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
         ],
     }
     middle_spec = {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
             {"id": "middle_input", "type": "user_input"},
-            {"id": "middle_inner", "type": "inner", "data": {"magic_flow": leaf_spec}},
+            {"id": "middle_inner", "type": "inner", "data": {"forward_streams": True, "flow": leaf_spec}},
             {"id": "middle_end", "type": "end"},
         ],
         "edges": [
             {
                 "id": "middle-input-inner",
                 "source": "middle_input",
-                "sourceHandle": "handle_user_message",
+                "sourceHandle": "message",
                 "target": "middle_inner",
-                "targetHandle": "handle_user_message",
+                "targetHandle": "input",
             },
             {
                 "id": "middle-inner-end",
                 "source": "middle_inner",
-                "sourceHandle": "handle_execution_content",
+                "sourceHandle": "content",
                 "target": "middle_end",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
         ],
     }
     outer_spec = {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
             {"id": "outer_input", "type": "user_input"},
-            {"id": "outer_inner", "type": "inner", "data": {"magic_flow": middle_spec}},
+            {"id": "outer_inner", "type": "inner", "data": {"forward_streams": True, "flow": middle_spec}},
             {"id": "outer_end", "type": "end"},
         ],
         "edges": [
             {
                 "id": "outer-input-inner",
                 "source": "outer_input",
-                "sourceHandle": "handle_user_message",
+                "sourceHandle": "message",
                 "target": "outer_inner",
-                "targetHandle": "handle_user_message",
+                "targetHandle": "input",
             },
             {
                 "id": "outer-inner-end",
                 "source": "outer_inner",
-                "sourceHandle": "handle_execution_content",
+                "sourceHandle": "content",
                 "target": "outer_end",
-                "targetHandle": "handle_flow_input",
+                "targetHandle": "input",
             },
         ],
     }

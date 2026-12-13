@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from magic_agents.agt_flow import build, _assign_tool_handles
+from magic_agents.agt_flow import build
 from magic_agents.models.factory.Nodes.InnerNodeModel import InnerNodeModel
 from magic_agents.models.factory.Nodes.PythonExecNodeModel import PythonExecNodeModel
 from magic_agents.node_system.NodePythonExec import NodePythonExec
@@ -16,21 +16,21 @@ LOG = SimpleNamespace(id_chat='test-tools', id_thread=None, id_user='local-revie
 
 
 def child_graph(template='{{ value.x * 2 }}'):
-    return {'nodes': [
+    return {'schema_version': 2, 'nodes': [
         {'id': 'input', 'type': 'user_input', 'data': {}},
-        {'id': 'calculate', 'type': 'parser', 'data': {'template': template}},
+        {'id': 'calculate', 'type': 'parser', 'data': {'text': template, 'parse_json': ['value']}},
         {'id': 'end', 'type': 'end', 'data': {}},
     ], 'edges': [
-        {'source': 'input', 'target': 'calculate', 'sourceHandle': 'handle_user_message', 'targetHandle': 'value'},
-        {'source': 'calculate', 'target': 'end', 'sourceHandle': 'handle_parser_output', 'targetHandle': 'handle_flow_input'},
+        {'source': 'input', 'target': 'calculate', 'sourceHandle': 'message', 'targetHandle': 'value'},
+        {'source': 'calculate', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
     ]}
 
 
 async def graph_tool(child=None, **config):
-    graph = build({'nodes': [{'id': 'flow-tool', 'type': 'inner', 'data': {
-        'magic_flow': child or child_graph(), 'tool_mode': True, 'tool_name': 'double',
+    graph = build({'schema_version': 2, 'nodes': [{'id': 'flow-tool', 'type': 'inner', 'data': {
+        'flow': child or child_graph(), 'tool_mode': True, 'tool_name': 'double',
         'tool_parameters': PARAMETERS, **config,
-    }}, {'id': 'root-input', 'type': 'user_input', 'data': {}}, {'id': 'root-end', 'type': 'end', 'data': {}}], 'edges': [{'source': 'root-input', 'target': 'root-end', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'}]}, message='ignored')
+    }}, {'id': 'root-input', 'type': 'user_input', 'data': {}}, {'id': 'root-end', 'type': 'end', 'data': {}}], 'edges': [{'source': 'root-input', 'target': 'root-end', 'sourceHandle': 'message', 'targetHandle': 'input'}]}, message='ignored')
     node = graph.nodes['flow-tool']
     events = [event async for event in node.process(LOG) if event['type'] == 'handle-tool-definition']
     assert len(events) == 1
@@ -178,14 +178,14 @@ async def test_python_existing_modes_remain_compatible(mode, code, expected):
 @pytest.mark.parametrize('parameters', [{'type': 'array'}, {'type':'object','properties':{'x':{'type':'bogus'}}}, {'type':'object','$ref':'https://example.com/schema.json'}])
 def test_invalid_custom_tool_schemas_fail_at_build(parameters):
     with pytest.raises(ValueError):
-        InnerNodeModel(tool_mode=True, magic_flow=child_graph(), tool_parameters=parameters)
+        InnerNodeModel(tool_mode=True, flow=child_graph(), tool_parameters=parameters)
     with pytest.raises(ValueError):
         PythonExecNodeModel(tool_mode=True, code='def run(handler): return handler', tool_parameters=parameters)
 
 
 def test_graph_tool_requires_terminal_result_contract():
     with pytest.raises(ValueError, match='End node'):
-        InnerNodeModel(tool_mode=True, magic_flow={'nodes': [], 'edges': []})
+        InnerNodeModel(tool_mode=True, flow={'schema_version': 2, 'nodes': [], 'edges': []})
 
 
 def test_graph_tools_reject_unresolved_client_tool_handoffs():
@@ -193,7 +193,7 @@ def test_graph_tools_reject_unresolved_client_tool_handoffs():
     child['nodes'].extend([{'id': 'schema', 'type': 'node_tool'}, {'id': 'llm', 'type': 'llm'}])
     child['edges'].append({'source': 'schema', 'target': 'llm'})
     with pytest.raises(ValueError, match='schema-only client tools'):
-        InnerNodeModel(tool_mode=True, magic_flow=child)
+        InnerNodeModel(tool_mode=True, flow=child)
 
 
 @pytest.mark.asyncio
@@ -249,13 +249,3 @@ async def test_fixed_python_subprocess_cancellation_terminates_child():
     with pytest.raises(asyncio.CancelledError):
         await wait_for(task, timeout=2)
     assert not ({p.pid for p in multiprocessing.active_children()} - baseline)
-
-
-def test_assign_tool_handles_preserves_explicit_slots_and_resolves_new_custom_sources():
-    nodes = [{'id':'llm','type':'llm','data':{'handles':{'tool_prefix':'custom-'}}},
-        {'id':'flow','type':'inner','data':{'tool_mode':True,'handles':{'tool':'flow-tool'}}},
-        {'id':'python','type':'python_exec','data':{'tool_mode':True,'code':'def run(handler): return handler'}}]
-    edges = [{'source':'flow','target':'llm','targetHandle':'custom-definition-0'}, {'source':'python','target':'llm'}]
-    _assign_tool_handles(nodes, edges)
-    assert edges[0]['sourceHandle']=='flow-tool'
-    assert edges[1]['targetHandle']=='custom-definition-1'

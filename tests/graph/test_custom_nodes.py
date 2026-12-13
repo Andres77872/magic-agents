@@ -13,7 +13,7 @@ import pytest
 from magic_agents import run_agent
 from magic_agents.agt_flow import build
 from magic_agents.registry import catalog, get_definition
-from magic_agents.spec import (DirectoryGraphResolver, GraphValidationError, graph_interface, migrate_v1_to_v2,
+from magic_agents.spec import (DirectoryGraphResolver, GraphValidationError, graph_interface,
                                prefetch_graphs, validate_spec)
 from tests.support.openai_wire import edge, node
 from tests.support.scripted_llm import ScriptedProvider
@@ -178,37 +178,25 @@ def test_an_inner_node_runs_exactly_one_subgraph():
     neither = {'schema_version': 2, 'nodes': [node('in', 'user_input'), node('sub', 'inner', {}), node('out', 'end')],
                'edges': [edge('a', 'in', 'message', 'sub', 'input'), edge('b', 'sub', 'content', 'out', 'input')]}
     assert codes(validate_spec(neither)) == ['INNER_FLOW_MISSING']
-    # Version 1 built an inner node without a flow (it failed when run); the bridge still does.
-    v1 = {'nodes': [{'id': 'in', 'type': 'user_input'}, {'id': 'sub', 'type': 'inner', 'data': {}},
-                    {'id': 'out', 'type': 'end'}],
-          'edges': [{'id': 'a', 'source': 'in', 'sourceHandle': 'handle_user_message', 'target': 'sub',
-                     'targetHandle': 'handle_user_message'}]}
-    assert build(v1, message='hi') is not None
+    with pytest.raises(GraphValidationError, match="INNER_FLOW_MISSING"):
+        build(neither, message='hi')
 
 
-def test_a_saved_version_1_graph_goes_through_the_bridge():
-    v1_echo = {'metadata': {'id': 'echo'}, 'nodes': [
-        {'id': 'in', 'type': 'user_input'}, {'id': 'say', 'type': 'parser', 'data': {'template': 'echo {{ m }}'}},
-        {'id': 'out', 'type': 'end'}],
-        'edges': [{'id': 'a', 'source': 'in', 'sourceHandle': 'handle_user_message', 'target': 'say', 'targetHandle': 'm'},
-                  {'id': 'b', 'source': 'say', 'sourceHandle': 'handle_parser_output', 'target': 'out',
-                   'targetHandle': 'handle_flow_input'},
-                  # Version 1 tolerated an edge to a missing node; so does the bridge.
-                  {'id': 'c', 'source': 'say', 'sourceHandle': 'handle_parser_output', 'target': 'ghost',
-                   'targetHandle': 'handle_flow_input'}]}
-    spec = {'schema_version': 2, 'nodes': [node('in', 'user_input'), node('sub', 'inner', {'ref': 'echo'}),
-                                           node('out', 'end', {'output': 'reply'})],
-            'edges': [edge('x', 'in', 'message', 'sub', 'input'), edge('y', 'sub', 'content', 'out', 'input')]}
-    graph, _ = run(spec, message='hi', graphs=Saved(keys={('echo', None): v1_echo}))
-    assert graph.nodes['out'].inputs == {'handle_flow_input': 'echo hi'}
-    notices = [d for d in graph.contract_report.diagnostics if d['code'] == 'GRAPH_FORMAT_V1_DEPRECATED']
-    assert [notice['node_path'] for notice in notices] == [['sub']]
-    # The same error in a saved version 2 graph blocks.
-    v2_echo = migrate_v1_to_v2(v1_echo)
+def test_referenced_graphs_have_the_same_format_and_validation_as_embedded_graphs():
+    child = shout_graph()
+    del child['schema_version']
+    saved = Saved(keys={('shout', None): child})
+    for entry in (build, graph_interface):
+        with pytest.raises(GraphValidationError) as raised:
+            entry(uses('shout'), graphs=saved)
+        error = next(item for item in raised.value.errors if item['code'] == 'SCHEMA_VERSION')
+        assert error['path'] == ['custom']
+
+    child['schema_version'] = 2
+    child['edges'][0]['target'] = 'absent'
     with pytest.raises(GraphValidationError) as raised:
-        build(spec, message='hi', graphs=Saved(keys={('echo', None): v2_echo}))
-    assert raised.value.codes == ['EDGE_UNKNOWN_NODE']
-    assert raised.value.errors[0]['message'].startswith("In inner flow 'sub' (saved graph 'echo'): ")
+        build(uses('shout'), inputs={'word': 'hi'}, graphs=Saved(keys={('shout', None): child}))
+    assert 'EDGE_UNKNOWN_NODE' in raised.value.codes
 
 
 def test_roles_of_saved_graphs_need_bindings_and_are_in_the_interface():

@@ -13,6 +13,7 @@ def graph():
         return {'id': f'{source}-{target}-{target_handle}', 'source': source, 'target': target,
                 'sourceHandle': source_handle, 'targetHandle': target_handle}
     return {
+        'schema_version': 2,
         'nodes': [
             {'id': 'input', 'type': 'user_input', 'data': {}},
             {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'fake',
@@ -27,16 +28,16 @@ def graph():
             {'id': 'sink', 'type': 'void'},
         ],
         'edges': [
-            edge('input', 'chat', 'handle_user_message', 'handle_user_message'),
-            edge('chat', 'llm-a', 'handle_chat_output', 'handle-chat'),
-            edge('chat', 'llm-b', 'handle_chat_output', 'handle-chat'),
-            edge('prompt-a', 'llm-a', 'handle_text_output', 'handle_user_message'),
-            edge('system-a', 'llm-a', 'handle_text_output', 'handle-system-context'),
-            edge('prompt-b', 'llm-b', 'handle_text_output', 'handle_user_message'),
-            edge('client', 'llm-a', 'handle-client-provider', 'handle-client-provider'),
-            edge('client', 'llm-b', 'handle-client-provider', 'handle-client-provider'),
-            edge('llm-a', 'end', 'handle_generated_content', 'handle_flow_input'),
-            edge('llm-b', 'sink', 'handle_generated_content', 'handle-void'),
+            edge('input', 'chat', 'message', 'message'),
+            edge('chat', 'llm-a', 'chat', 'chat'),
+            edge('chat', 'llm-b', 'chat', 'chat'),
+            edge('prompt-a', 'llm-a', 'text', 'message'),
+            edge('system-a', 'llm-a', 'text', 'system'),
+            edge('prompt-b', 'llm-b', 'text', 'message'),
+            edge('client', 'llm-a', 'client', 'client'),
+            edge('client', 'llm-b', 'client', 'client'),
+            edge('llm-a', 'end', 'content', 'input'),
+            edge('llm-b', 'sink', 'content', 'input'),
         ],
     }
 

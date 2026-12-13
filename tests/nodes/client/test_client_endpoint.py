@@ -10,7 +10,7 @@ from magic_agents.node_system.NodeClientLLM import NodeClientLLM
 @pytest.mark.parametrize('config', [
     {'endpoint': 'responses'},
     {'api_info': {'api_key': 'test-only', 'endpoint': 'responses'}},
-    {'config': '{"api_key":"test-only","endpoint":"responses"}'},
+    {'api_info': '{"api_key":"test-only","endpoint":"responses"}'},
     {'extra_data': {'endpoint': 'responses'}},
 ])
 def test_client_initializes_real_responses_engine(config):
@@ -97,17 +97,7 @@ async def test_runtime_model_change_keeps_endpoint():
     assert node.client.llm.endpoint == 'responses'
 
 
-@pytest.mark.parametrize(("authored", "expected"), [
-    ({"provider": "anthropic"}, {"engine": "anthropic"}),
-    ({"engine": "openai", "provider": "anthropic"}, {"engine": "openai"}),
-    ({"model_name": "m-1"}, {"model": "m-1"}),
-    ({"model": "m-2", "model_name": "m-1"}, {"model": "m-2"}),
-    ({"config": {"api_key": "k"}}, {"api_info": {"api_key": "k"}}),
-    ({"credentials": {"api_key": "k"}}, {"api_info": {"api_key": "k"}}),
-    ({"config": {"a": 1}, "credentials": {"b": 2}}, {"api_info": {"a": 1}}),
-    ({"api_info": {"x": 1}, "config": {"a": 1}}, {"api_info": {"x": 1}}),
-])
-def test_client_model_resolves_documented_aliases_with_canonical_fields_winning(authored, expected):
-    model = ClientNodeModel(**authored)
-
-    assert {field: getattr(model, field) for field in expected} == expected
+@pytest.mark.parametrize('alias', ['provider', 'model_name', 'config', 'credentials'])
+def test_client_config_rejects_alternate_field_names(alias):
+    with pytest.raises(ValidationError, match='Extra inputs are not permitted'):
+        ClientNodeModel(engine='openai', model='test', **{alias: 'ignored'})

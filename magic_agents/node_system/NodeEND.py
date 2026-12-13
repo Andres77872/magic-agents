@@ -71,10 +71,10 @@ def declared_failure(value: Any) -> dict:
 
 class NodeEND(Node):
     """
-    END node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    END node.
+
     """
-    # Default output handle name - can be overridden by JSON data.handles
+    # Default output handle name
     DEFAULT_OUTPUT_HANDLE = 'handle_end_output'
 
     def __init__(self, data: Optional[EndNodeModel] = None, handles: Optional[dict] = None, **kwargs) -> None:
@@ -83,7 +83,7 @@ class NodeEND(Node):
         self.output_name = data.output if data is not None else None
         # An error end: the graph finishes as the failure it receives.
         self.is_error = bool(data is not None and data.error)
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.OUTPUT_HANDLE = handles.get('output', handles.get('end', self.DEFAULT_OUTPUT_HANDLE))
 

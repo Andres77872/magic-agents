@@ -58,7 +58,7 @@ See [NODE_REFERENCE.md](NODE_REFERENCE.md) and [../nodes/README.md](../nodes/REA
 
 - exactly one `user_input` node is required by `validate_graph()`
 - `loop` has dedicated executor semantics; it is not a generic cycle mechanism
-- `mcp` is v1-limited to **exactly one server per node at runtime**
+- `mcp` requires **exactly one server per node** during validation
 - a hidden `void` sink node is added during build for unrouted outputs
 - graph-level `timeout` defaults to 60 seconds for input waiting
 - contract validation defaults to `warn`; stricter runtime enforcement is only partially implemented today

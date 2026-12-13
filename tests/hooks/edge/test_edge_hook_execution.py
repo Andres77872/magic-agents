@@ -19,8 +19,10 @@ Covers:
 5. NodeHook error isolation (error doesn't crash graph)
 6. NodeHook emit.user produces expected output shape
 """
-import pytest
 from unittest.mock import MagicMock
+
+import pytest
+from pydantic import ValidationError
 
 from magic_agents.models.factory.EdgeNodeModel import EdgeNodeModel, EdgeHookConfig
 from magic_agents.models.factory.Nodes.HookNodeModel import (
@@ -264,41 +266,9 @@ class TestFullGraphEdgeHookE2E:
             "Disabled edge hook must NOT set hook context"
         )
 
-    @pytest.mark.asyncio
-    async def test_edge_hook_config_hook_type_ignored(self):
-        """EdgeHookConfig.hook_type is ignored (M1) — dispatch uses hook_node_id only."""
-        hook_node = self._make_hook_node_mock("hook-ignored")
-        src_node = self._make_node_mock("src")
-        tgt_node = self._make_node_mock("tgt")
-
-        nodes = {"src": src_node, "hook-ignored": hook_node, "tgt": tgt_node}
-        legacy_hook = EdgeHookConfig(
-            hook_node_id="hook-ignored",
-            enabled=True,
-            hook_type="legacy_edge_event",
-        )
-        with pytest.warns(DeprecationWarning, match="^deprecated$"):
-            assert legacy_hook.hook_type == "legacy_edge_event"
-
-        edges = [
-            EdgeNodeModel(
-                id="e1",
-                source="src",
-                target="tgt",
-                sourceHandle="handle-default",
-                hooks=legacy_hook,
-            ),
-        ]
-
-        dispatcher = GraphEventDispatcher(nodes, edges, execution_id="test-ignored")
-
-        await dispatcher.propagate_outputs("src", {"handle-default": {"content": "data"}})
-
-        # The legacy hook_type value is ignored because dispatch is based on
-        # hook_node_id only.
-        assert DEFAULT_INPUT_HOOK_CONTEXT in hook_node.inputs, (
-            "Edge hook must dispatch regardless of hook_type value"
-        )
+    def test_edge_hook_config_rejects_retired_hook_type(self):
+        with pytest.raises(ValidationError, match="hook_type"):
+            EdgeHookConfig(hook_node_id="hook", hook_type="legacy_edge_event")
 
 
 class TestPublicGraphEdgeHookExecution:
@@ -314,6 +284,7 @@ class TestPublicGraphEdgeHookExecution:
 
         return build(
             {
+                "schema_version": 2,
                 "type": "graph",
                 "debug": False,
                 "timeout": 1,
@@ -324,7 +295,6 @@ class TestPublicGraphEdgeHookExecution:
                         "id": "edge-hook",
                         "type": "hook",
                         "data": {
-                            "hook_type": "custom",
                             "function_template": """
 async def capture_edge(context, chat_log):
     return {
@@ -357,15 +327,15 @@ async def capture_edge(context, chat_log):
                         "id": "input-route",
                         "source": "input",
                         "target": "route",
-                        "sourceHandle": "handle_user_message",
-                        "targetHandle": "handle_input",
+                        "sourceHandle": "message",
+                        "targetHandle": "input",
                     },
                     {
                         "id": "selected-edge",
                         "source": "route",
                         "target": "yes",
                         "sourceHandle": "yes",
-                        "targetHandle": "handle_flow_input",
+                        "targetHandle": "input",
                         **(
                             {
                                 "hooks": {
@@ -382,7 +352,7 @@ async def capture_edge(context, chat_log):
                         "source": "route",
                         "target": "no",
                         "sourceHandle": "no",
-                        "targetHandle": "handle_flow_input",
+                        "targetHandle": "input",
                         **(
                             {
                                 "hooks": {
@@ -398,15 +368,15 @@ async def capture_edge(context, chat_log):
                         "id": "yes-end",
                         "source": "yes",
                         "target": "end",
-                        "sourceHandle": "handle_text_output",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "text",
+                        "targetHandle": "input",
                     },
                     {
                         "id": "no-end",
                         "source": "no",
                         "target": "end",
-                        "sourceHandle": "handle_text_output",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "text",
+                        "targetHandle": "input",
                     },
                 ],
             },
@@ -422,6 +392,7 @@ async def capture_edge(context, chat_log):
 
         return build(
             {
+                "schema_version": 2,
                 "type": "graph",
                 "debug": False,
                 "timeout": 1,
@@ -430,7 +401,6 @@ async def capture_edge(context, chat_log):
                         "id": "edge-hook",
                         "type": "hook",
                         "data": {
-                            "hook_type": "custom",
                             "function_template": """
 async def capture_loop_edge(context, chat_log):
     calls = chat_log.flow_state.get("edge_hook_calls", 0) + 1
@@ -468,21 +438,21 @@ async def capture_loop_edge(context, chat_log):
                         "id": "input-list",
                         "source": "input",
                         "target": "list-source",
-                        "sourceHandle": "handle_user_message",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "message",
+                        "targetHandle": "input",
                     },
                     {
                         "id": "list-loop",
                         "source": "list-source",
                         "target": "loop",
-                        "sourceHandle": "handle_text_output",
-                        "targetHandle": "handle_list",
+                        "sourceHandle": "text",
+                        "targetHandle": "list",
                     },
                     {
                         "id": "loop-item",
                         "source": "loop",
                         "target": "transform",
-                        "sourceHandle": "handle_item",
+                        "sourceHandle": "item",
                         "targetHandle": "handle_parser_input",
                         "hooks": {
                             "hook_node_id": "edge-hook",
@@ -493,15 +463,15 @@ async def capture_loop_edge(context, chat_log):
                         "id": "transform-loop",
                         "source": "transform",
                         "target": "loop",
-                        "sourceHandle": "handle_parser_output",
-                        "targetHandle": "handle_loop",
+                        "sourceHandle": "text",
+                        "targetHandle": "loop",
                     },
                     {
                         "id": "loop-end",
                         "source": "loop",
                         "target": "end",
-                        "sourceHandle": "handle_end",
-                        "targetHandle": "handle_flow_input",
+                        "sourceHandle": "end",
+                        "targetHandle": "input",
                     },
                 ],
             },

@@ -11,7 +11,7 @@ Run LLM generation in batch or streaming mode, optionally with tools, a JSON Sch
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -36,13 +36,11 @@ Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GR
 | out | `reasoning` | TEXT | the model's reasoning text, every response's joined by a blank line; `""` when there is none |
 | out | `reasoning_stream` | TEXT | streams to the run (`reasoning` events) |
 
-Mode `json_output` (json_output (or json_mode): the complete reply is parsed as JSON) changes `content` to JSON; the other outputs stay.
+Mode `json_output` (json_output: the complete reply is parsed as JSON) changes `content` to JSON; the other outputs stay.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
 | out | `content` | JSON |  |
-
-Version 1 field aliases, rejected in version 2: `json_mode` → `json_output`, `max_output_tokens` → `max_tokens`.
 
 One `tools` input (cardinality many) takes every tool provider: `node_tool`, `fetch` in tool mode, `python_exec`, `inner` in tool mode, `mcp` and TOOL named inputs. There are no numbered `handle-tool-N` ports in version 2; `build()` numbers the internal slots in edge order. `iterate` is unchanged. Schema-only tools (`node_tool`, TOOL inputs) and executed ones (`fetch`, `mcp`, `python_exec`, `inner`) can share one llm: see [Caller-run tools](#caller-run-tools-schema-only).
 
@@ -51,16 +49,15 @@ One `tools` input (cardinality many) takes every tool provider: `node_tool`, `fe
 | Field | Default | Notes |
 |-------|---------|-------|
 | `stream` | `false` | Streaming mode. |
-| `json_output` | `false` | `json_mode` aliases this field. |
+| `json_output` | `false` | Parse the complete response as JSON. |
 | `temperature` | `null` | Can be overridden at runtime. |
 | `top_p` | `null` | Can be overridden at runtime. |
-| `max_tokens` | `null` | `max_output_tokens` aliases this field. |
+| `max_tokens` | `null` | Output token limit. |
 | `iterate` | `false` | Re-run inside loop iterations when true. |
-| `history_messages` | `null` | Version 1 only: history written on the node; a list on the `chat` input follows it. `build(..., history_messages=...)` never reaches an llm by itself: wire the chat input's `history` (or a chat node) to `chat`. |
+| `history_messages` | `null` | Initial history on the node. a list on the `chat` input follows it. `build(..., history_messages=...)` never reaches an llm by itself: wire the chat input's `history` (or a chat node) to `chat`. |
 | `max_messages` | `null` | Most messages other than system messages a request carries when no chat is wired, the current message included; magic-llm's `ModelChat` applies it when the request is sent (whole older turns left out; `COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT` when the current turn alone exceeds it). No default: unset, the conversation is sent whole. See [chat.md](chat.md#stm-windowing). |
 | `max_input_tokens` | `null` | Token budget of the request when no chat is wired; magic-llm's `ModelChat` applies it once when the request is sent (whole older turns left out; `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT` when system messages and the current turn alone exceed it). See [chat.md](chat.md#max_input_tokens-precedence). |
 | `truncation_strategy` | `"tail"` | `"tail"` (both budgets) or `"token_budget"` (the token budget alone). |
-| `model` | `null` | Usage/logging only. |
 | `reasoning_effort` | `null` | Provider-defined reasoning effort (OpenAI suggests `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); empty/null inherits provider defaults. Sent as magic-llm's `reasoning_config`, which each engine maps to its own setting (an engine with no mapping fails the call before any request, `PROVIDER_FEATURE_UNSUPPORTED`). A `reasoning_effort` only in `extra_data` stays a raw provider option. |
 | `reasoning_budget_tokens` | `null` | Reasoning token budget (≥ 1), in the same `reasoning_config`. Providers with a budget take it (Anthropic, Gemini); OpenAI Chat Completions refuses it before any request (`PROVIDER_FEATURE_UNSUPPORTED`). |
 | `structured_output` | `null` | `{"schema": <JSON Schema>, "name": "response", "strict": true, "description": null}`: the provider is asked for a reply that follows the schema (magic-llm `StructuredOutput`) and the reply is validated. `schema` may be left out when the `schema` input is connected (the input wins). An invalid JSON Schema is `INVALID_DATA`. |
@@ -72,7 +69,7 @@ One `tools` input (cardinality many) takes every tool provider: `node_tool`, `fe
 
 - `handle-client-provider`
 - `handle-chat`
-- `handle-skills` (collects distinct embedded Skills sources, alias `handles.skills`)
+- `handle-skills` (collects distinct embedded Skills sources)
 - `handle-system-context`
 - `handle_user_message`
 - dynamic tool handles with prefix `handle-tool-`
@@ -88,7 +85,7 @@ The runtime also supports input handles that can override selected generation se
 - `handle-llm-iterate`
 - `handle-llm-json_output`
 - `handle-llm-reasoning_effort`
-- `handle-llm-schema` (the `schema` input; `handles.schema` renames it)
+- `handle-llm-schema` (the `schema` input)
 
 ## Default outputs
 
@@ -234,17 +231,15 @@ tools, and nothing else unless the llm declares it:
 | `tool_manifest: true` | The system prompt starts with a markdown manifest: `## Available Tools` with, per tool, its name, description, parameter names and types and source node; `## Subagent Tools`; `## Usage Guidance` with the instructions of connected MCP servers. Then a blank line and the graph's system text. Sent whole (no length cut). Not on a continuation (a conversation that ends with tool results), and not for an llm whose tools are all schema-only (no agent loop). |
 | `agent_config.builtin_todo_tools: true` | magic-llm's `todowrite`/`todoread` tools are added to the request's tools (their schemas only, no system text). Never offered to a messaging participant, nor to an llm with executed tools in a graph with a `coordination` block (coordination runs those loops). |
 
-Without them, an MCP server's instructions do not reach the model. A version
-1 graph declares both (migration rule 15,
-[GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md#version-1-graphs)).
+Set `tool_manifest` to include instructions from connected MCP servers.
 
 `extra_data` is sent with every request of the loop. A key that names an
 agent-loop argument (`stream`, `messages`, `chat`, `user_input`,
 `system_prompt`, `extra_messages`, `initial_chat`, `continuation`,
 `task_executor`, `heartbeat_cb`, `control_clock`) or a value that is not JSON
-data fails the node with magic-llm's `TypeError`. `max_iterations` in
-`extra_data` is taken as the loop's iteration budget when `agent_config` is
-not set.
+data fails the node with magic-llm's `TypeError`. Keep `reasoning_effort` and `structured_output` on the LLM node.
+Set iteration limits, timeouts and parallel tool limits in `agent_config`.
+Those settings in `extra_data` are rejected before a provider call.
 
 ### Host-connected tools
 

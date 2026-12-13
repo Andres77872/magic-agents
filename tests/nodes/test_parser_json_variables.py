@@ -1,7 +1,5 @@
 """A parser variable is used as it arrives: text stays text. Its text is parsed as
 JSON when the variable is fed by a JSON-typed output or listed in ``parse_json``.
-A version 1 graph keeps parsing a variable its template reads as JSON (the migrator
-lists those); a variable it only writes out (``{{ v }}``) is text.
 
 Built with build() and run with run_agent().
 """
@@ -13,7 +11,6 @@ import pytest
 
 from magic_agents import run_agent
 from magic_agents.agt_flow import build
-from magic_agents.spec import migrate_v1_to_v2
 
 pytestmark = pytest.mark.asyncio
 
@@ -63,40 +60,8 @@ async def test_a_variable_fed_by_a_json_output_is_parsed():
     assert await rendered(spec, message='hi', inputs={'payload': {'name': 'Bo'}}) == 'Bo'
 
 
-def v1_parser(template):
-    return {'nodes': [{'id': 'in', 'type': 'user_input'},
-                      {'id': 'p', 'type': 'parser', 'data': {'text': template}},
-                      {'id': 'out', 'type': 'end'}],
-            'edges': [edge('a', 'in', 'handle_user_message', 'p', 'handle_parser_input_0'),
-                      edge('b', 'p', 'handle_parser_output', 'out', 'handle_flow_input')]}
-
-
-def parse_json_of(v1):
-    return next(n for n in migrate_v1_to_v2(v1)['nodes'] if n['id'] == 'p')['data'].get('parse_json')
-
-
-@pytest.mark.parametrize('template,message,expected', [
-    ('{{ handle_parser_input_0.name }}', TEXT, 'Ada'),
-    ("{{ handle_parser_input_0['n'] + 1 }}", TEXT, '2'),
-    ('{% for key in handle_parser_input_0 %}{{ key }};{% endfor %}', TEXT, 'name;n;'),
-    ('{% if handle_parser_input_0 %}yes{% else %}no{% endif %}', 'false', 'no'),
-    ('{{ handle_parser_input_0 | tojson }}', TEXT, '{"name": "Ada", "n": 1}'),
-])
-async def test_a_version_1_parser_that_reads_a_variable_as_json_keeps_parsing_it(template, message, expected):
-    v1 = v1_parser(template)
-    assert parse_json_of(v1) == ['handle_parser_input_0']
-    assert await rendered(v1, message=message) == await rendered(migrate_v1_to_v2(v1), message=message) == expected
-
-
-async def test_a_version_1_variable_only_written_out_is_text():
-    """Version 1 turned JSON-looking text written as ``{{ v }}`` into a Python repr; the migrated graph writes the text."""
-    v1 = v1_parser('Said: {{ handle_parser_input_0 }}')
-    assert parse_json_of(v1) is None
-    assert await rendered(v1, message=TEXT) == 'Said: ' + TEXT
-
-
-async def test_a_version_1_template_that_does_not_parse_keeps_every_variable_parsed():
-    assert parse_json_of(v1_parser('{{ handle_parser_input_0 ')) == ['handle_parser_input_0']
+async def test_text_only_template_does_not_coerce_json_looking_text():
+    assert await rendered(graph({'text': 'Said: {{ v }}'}), message=TEXT) == 'Said: ' + TEXT
 
 
 async def test_a_variable_edge_is_a_known_port_of_the_parser(caplog):

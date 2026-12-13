@@ -185,7 +185,7 @@ async def test_a_loop_inside_an_inner_flow_iterates_its_list():
 
 def coordinated(participant_in_body: bool):
     """Two coordinated participants beside a loop; optionally ``review`` runs inside the loop body."""
-    spec = {'type': 'graph', 'coordination': {'enabled': True, 'allowedParticipants': ['research', 'review']},
+    spec = {'schema_version': 2, 'type': 'graph', 'coordination': {'enabled': True, 'allowedParticipants': ['research', 'review']},
             'nodes': [
                 {'id': 'input', 'type': 'user_input'},
                 *[{'id': 'client-' + name, 'type': 'client', 'data': {'engine': 'openai', 'model': name}}
@@ -200,26 +200,26 @@ def coordinated(participant_in_body: bool):
                 {'id': 'end', 'type': 'end'}],
             'edges': [
                 *({'id': 'client-' + name, 'source': 'client-' + name, 'target': name,
-                   'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'}
+                   'sourceHandle': 'client', 'targetHandle': 'client'}
                   for name in ('research', 'review')),
                 {'id': 'ask-research', 'source': 'input', 'target': 'research',
-                 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
+                 'sourceHandle': 'message', 'targetHandle': 'message'},
                 {'id': 'list-in', 'source': 'input', 'target': 'items',
-                 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
-                {'id': 'list', 'source': 'items', 'target': 'loop', 'sourceHandle': 'handle_text_output',
-                 'targetHandle': 'handle_list'},
-                {'id': 'item', 'source': 'loop', 'target': 'each', 'sourceHandle': 'handle_item',
+                 'sourceHandle': 'message', 'targetHandle': 'input'},
+                {'id': 'list', 'source': 'items', 'target': 'loop', 'sourceHandle': 'text',
+                 'targetHandle': 'list'},
+                {'id': 'item', 'source': 'loop', 'target': 'each', 'sourceHandle': 'item',
                  'targetHandle': 'v'},
-                {'id': 'back', 'source': 'each', 'target': 'loop', 'sourceHandle': 'handle_parser_output',
-                 'targetHandle': 'handle_loop'},
-                {'id': 'all', 'source': 'loop', 'target': 'join', 'sourceHandle': 'handle_end', 'targetHandle': 'all'},
-                {'id': 'answer', 'source': 'research', 'target': 'join', 'sourceHandle': 'handle_generated_content',
+                {'id': 'back', 'source': 'each', 'target': 'loop', 'sourceHandle': 'text',
+                 'targetHandle': 'loop'},
+                {'id': 'all', 'source': 'loop', 'target': 'join', 'sourceHandle': 'end', 'targetHandle': 'all'},
+                {'id': 'answer', 'source': 'research', 'target': 'join', 'sourceHandle': 'content',
                  'targetHandle': 'r'},
-                {'id': 'done', 'source': 'join', 'target': 'end', 'sourceHandle': 'handle_parser_output',
-                 'targetHandle': 'handle_flow_input'}]}
+                {'id': 'done', 'source': 'join', 'target': 'end', 'sourceHandle': 'text',
+                 'targetHandle': 'input'}]}
     review_message = {'id': 'ask-review', 'source': 'loop' if participant_in_body else 'input', 'target': 'review',
-                      'sourceHandle': 'handle_item' if participant_in_body else 'handle_user_message',
-                      'targetHandle': 'handle_user_message'}
+                      'sourceHandle': 'item' if participant_in_body else 'message',
+                      'targetHandle': 'message'}
     spec['edges'].append(review_message)
     return spec
 
@@ -253,11 +253,11 @@ async def test_a_participant_inside_a_loop_body_is_refused_at_build():
 
 @pytest.mark.parametrize('inside', [True, False])
 async def test_coordination_checks_before_and_after_lowering_agree(inside):
-    from magic_agents.spec import migrate_v1_to_v2
+    from magic_agents.spec import lower_spec
     from magic_agents.util.coordination_validation import validate_coordination_definition
 
-    internal = coordinated(participant_in_body=inside)
-    authored = migrate_v1_to_v2(copy.deepcopy(internal))
+    authored = coordinated(participant_in_body=inside)
+    internal = lower_spec(authored)
     for scope in (internal, authored):
         diagnostics = validate_coordination_definition(scope, invocation=True)
         if inside:
@@ -268,17 +268,15 @@ async def test_coordination_checks_before_and_after_lowering_agree(inside):
             assert not diagnostics
 
 
-async def test_nested_coordination_honors_hook_dependencies_and_custom_handles():
+async def test_nested_coordination_honors_hook_dependencies():
     from magic_agents.util.coordination_validation import validate_coordination_definition
 
     child = coordinated(participant_in_body=False)
-    loop = next(n for n in child['nodes'] if n['id'] == 'loop')
-    loop['data'] = {'handles': {'output_item': 'custom'}}
     child['nodes'].append(node('observe', 'hook'))
     item = next(e for e in child['edges'] if e['id'] == 'item')
-    item.update(sourceHandle='custom', hooks={'hook_node_id': 'observe'})
+    item.update(hooks={'hook_node_id': 'observe'})
     next(e for e in child['edges'] if e['id'] == 'ask-review').update(source='observe')
-    parent = {'nodes': [node('child', 'inner', {'magic_flow': child})], 'edges': []}
+    parent = {'schema_version': 2, 'nodes': [node('child', 'inner', {'forward_streams': True, 'flow': child})], 'edges': []}
     issue, = validate_coordination_definition(parent, invocation=True)
     assert (issue.node_path, issue.loop_id) == (('child', 'review'), 'loop')
     item['hooks']['enabled'] = False

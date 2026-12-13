@@ -1,8 +1,7 @@
 """Graph JSON version 2: build() validates the spec and blocks on any error.
 
 One test per rule; each asserts that the error names its offender (node, edge,
-port, and both port types for a mismatch). A version 1 graph goes through the
-migration bridge, which keeps building with the errors version 1 tolerated.
+port, and both port types for a mismatch).
 """
 import copy
 
@@ -49,10 +48,23 @@ def only(errors, code):
     return found[0]
 
 
-def test_a_valid_version_2_graph_builds_with_no_version_1_notice():
+@pytest.mark.parametrize('hooks', [
+    {'hook_node_id': 'notify', 'hook_type': 'on_edge_traversed'},
+    {'hook_node_id': 'notify', 'unknown': 'private-value'},
+    'private-value',
+])
+def test_invalid_edge_hook_settings_are_refused_before_dispatch(hooks):
+    spec = echo_graph()
+    spec['edges'][0]['hooks'] = hooks
+    error = only(build_errors(spec), 'EDGE_INVALID')
+    assert error['edge_id'] == 'e1' and error['field'] == 'hooks'
+    assert 'private-value' not in error['message']
+
+
+def test_a_valid_graph_builds_without_errors():
     built = build(echo_graph(), message='hi')
     assert set(built.nodes) >= {'in', 'say', 'out'}
-    assert not [d for d in built.contract_report.diagnostics if d.get('code') == 'GRAPH_FORMAT_V1_DEPRECATED']
+    assert built.get_contract_errors() == []
 
 
 def test_schema_version_must_be_2():
@@ -97,7 +109,7 @@ def test_unknown_node_type_is_named():
 
 
 @pytest.mark.parametrize('field, hint', [
-    ('content', "it is a version 1 alias, use 'text'"),
+    ('content', "its fields are: policy, text"),
     ('handles', 'version 2 ports have one name each'),
     ('customName', "editor state belongs in the node's 'ui'"),
     ('colour', 'its fields are: policy, text'),
@@ -236,43 +248,76 @@ def test_an_inner_flow_must_declare_version_2():
     spec['nodes'].append(node('sub', 'inner', {'flow': inner}))
     spec['edges'].append(edge('e3', 'in', 'message', 'sub', 'input'))
     error = only(build_errors(spec), 'SCHEMA_VERSION')
-    assert error['message'] == "In inner flow 'sub': The inner flow must declare schema_version 2, got None."
+    assert error['message'] == "In inner flow 'sub': The inner flow must declare schema_version 2."
 
 
-# ── the version 1 bridge ────────────────────────────────────────────────
-
-def v1_echo_graph():
-    return {'nodes': [{'id': 'in', 'type': 'user_input'}, {'id': 'say', 'type': 'text', 'data': {'text': 'hello'}},
-                      {'id': 'out', 'type': 'end'}],
-            'edges': [edge('e1', 'in', 'handle_user_message', 'say', 'handle_flow_input'),
-                      edge('e2', 'say', 'handle_text_output', 'out', 'handle_flow_input')]}
-
-
-def notice(built):
-    found = [d for d in built.contract_report.diagnostics if d.get('code') == 'GRAPH_FORMAT_V1_DEPRECATED']
-    assert len(found) == 1
-    return found[0]
+@pytest.mark.parametrize('version', [None, False, True, '2', 2.0, 1, 3, {}, []])
+def test_only_integer_schema_version_2_is_accepted(version):
+    from magic_agents.spec import graph_interface, is_v2, lower_spec
+    spec = {**echo_graph(), 'schema_version': version}
+    assert not is_v2(spec)
+    for entry in (build, graph_interface, lower_spec):
+        with pytest.raises(GraphValidationError) as rejected:
+            entry(spec)
+        assert rejected.value.codes == ['SCHEMA_VERSION']
 
 
-def test_a_version_1_graph_builds_with_one_deprecation_notice():
-    built = build(v1_echo_graph(), message='hi')
-    assert (notice(built)['severity'], notice(built)['v2_errors']) == ('info', [])
+def test_missing_schema_version_blocks_before_reference_lookup():
+    from magic_agents.spec import graph_interface
+    spec = graph([node('inner', 'inner', {'ref': 'child'})], [])
+    del spec['schema_version']
+    for entry in (build, graph_interface):
+        with pytest.raises(GraphValidationError, match='SCHEMA_VERSION'):
+            entry(spec, graphs=lambda *_: pytest.fail('resolved a reference from an invalid document'))
+    assert [error['code'] for error in validate_spec({'content': spec})] == ['SCHEMA_VERSION']
 
 
-def test_a_version_1_graph_keeps_building_with_the_errors_version_1_tolerated():
-    # Version 1 built a graph with an edge to a port no node has (and warned);
-    # the bridge still builds it and the notice lists what version 2 rejects.
-    spec = v1_echo_graph()
-    spec['edges'][1]['targetHandle'] = 'handle_generated_end'
-    built = build(copy.deepcopy(spec), message='hi')
-    listed = notice(built)
-    assert listed['severity'] == 'warning'
-    assert [(e['code'], e['edge_id']) for e in listed['v2_errors']] == [('UNKNOWN_PORT', 'e2')]
-    assert "[UNKNOWN_PORT] Edge 'e2' ends at input port 'handle_generated_end'" in listed['error_message']
+@pytest.mark.parametrize('old_field', ['graph', 'subgraph', 'magic_flow'])
+def test_an_inner_graph_has_one_authored_field(old_field):
+    spec = graph([node('sub', 'inner', {old_field: echo_graph()})], [])
+    assert only(build_errors(spec), 'UNKNOWN_DATA_FIELD')['field'] == old_field
 
 
-def test_a_version_1_graph_still_blocks_on_what_version_1_blocked():
-    spec = v1_echo_graph()
-    spec['nodes'].append({'id': 'odd', 'type': 'teleporter'})
-    with pytest.raises(GraphValidationError, match=r"\[UNKNOWN_NODE_TYPE\] Node 'odd'"):
-        build(spec, message='hi')
+@pytest.mark.parametrize('flag', [True, False])
+def test_graphs_cannot_select_an_obsolete_debug_event_format(flag):
+    from magic_agents.spec import require_graph_format
+    spec = {**echo_graph(), 'debug_config': {'use_legacy_format': flag}}
+    with pytest.raises(GraphValidationError, match='use_legacy_format'):
+        require_graph_format(spec)
+    assert only(build_errors(spec), 'GRAPH_INVALID')['field'] == 'debug_config.use_legacy_format'
+
+
+def test_old_port_names_are_never_backfilled_from_ui():
+    spec = echo_graph()
+    spec['nodes'][0]['ui'] = {'handles': {'message': 'former_message'}}
+    spec['edges'][0]['sourceHandle'] = 'former_message'
+    assert only(build_errors(spec), 'UNKNOWN_PORT')['port'] == 'former_message'
+
+
+@pytest.mark.parametrize("value", [[], "hook", 7, False, {"name": "on_end"}])
+def test_json_cannot_supply_graph_level_python_hooks(value):
+    assert only(build_errors({**echo_graph(), 'hooks': value}), 'GRAPH_INVALID')['field'] == 'hooks'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deps", [None, {}])
+async def test_run_agent_never_executes_an_unsupported_raw_graph(deps):
+    from magic_agents import run_agent
+
+    with pytest.raises(GraphValidationError, match='SCHEMA_VERSION'):
+        async for _ in run_agent({'nodes': [], 'edges': []}, deps=deps):
+            pytest.fail('No events should precede the graph-format check')
+
+
+@pytest.mark.parametrize("kind, data, code", [
+    ('llm', {'model': 'ignored'}, 'UNKNOWN_DATA_FIELD'),
+    ('llm', {'extra_data': {'max_iterations': 4}}, 'INVALID_DATA'),
+    ('llm', {'extra_data': {'reasoning_effort': 'high'}}, 'INVALID_DATA'),
+    ('llm', {'extra_data': {'structured_output': {}}}, 'INVALID_DATA'),
+    ('send_message', {'json_extras': 'fallback'}, 'UNKNOWN_DATA_FIELD'),
+    ('chat', {'memory': {'max_input_tokens': 500}}, 'UNKNOWN_DATA_FIELD'),
+    ('user_input', {'files': 'single-file'}, 'INVALID_DATA'),
+])
+def test_retired_settings_fail_at_the_authored_boundary(kind, data, code):
+    spec = graph([node('target', kind, data)], [])
+    assert only(build_errors(spec), code)['node_id'] == 'target'

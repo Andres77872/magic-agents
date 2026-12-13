@@ -11,7 +11,7 @@ Construct and yield a `MagicLLM` client instance.
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -19,9 +19,7 @@ Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GR
 | in | `engine` | TEXT | one edge |
 | out | `client` | MODEL |  |
 
-Version 1 field aliases, rejected in version 2: `provider` → `engine`, `config` → `api_info`, `credentials` → `api_info`, `model_name` → `model`.
-
-`data: {"ref": "<role>"}` is a client by role: the caller binds the role with `build(spec, clients={"<role>": {"engine": ..., "model": ..., "api_info": ..., ...}})`. The binding also sets `max_tokens`, `temperature`, `top_p`, `reasoning_effort` and `timeout` of every llm this client feeds, and `max_messages`, `max_input_tokens` and `truncation_strategy` of the chat nodes feeding those llms. An unbound role is a build error naming it. Concrete clients (`engine`, `model`, `api_info`) are still allowed. Version 1 `client_binding` becomes `ref`.
+`data: {"ref": "<role>"}` is a client by role: the caller binds the role with `build(spec, clients={"<role>": {"engine": ..., "model": ..., "api_info": ..., ...}})`. The binding also sets `max_tokens`, `temperature`, `top_p`, `reasoning_effort` and `timeout` of every llm this client feeds, and `max_messages`, `max_input_tokens` and `truncation_strategy` of the chat nodes feeding those llms. An unbound role is a build error naming it. Concrete clients (`engine`, `model`, `api_info`) are still allowed.
 
 ## Default output
 
@@ -34,7 +32,6 @@ Version 1 field aliases, rejected in version 2: `provider` → `engine`, `config
 
 ## Important behavior
 
-- aliases `provider -> engine`, `config/credentials -> api_info`, `model_name -> model`
 - runtime input handles can override `engine` and `model` before client creation/yield
 - resolves `{{env.NAME}}` in API info and extra data
 - maps `api_key` to `private_key` when needed for MagicLLM

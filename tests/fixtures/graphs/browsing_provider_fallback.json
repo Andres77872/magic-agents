@@ -107,7 +107,9 @@
       "type": "hook",
       "data": {
         "lifecycle_event": "onError",
-        "target_node_id": "exa",
+        "target_node_ids": [
+          "exa"
+        ],
         "failure_policy": "preserve",
         "function_template": "async def recover(context, chat_log):\n    error = context.outcome.get(\"error\", {})\n    if error.get(\"code\") == \"HTTP_ERROR\":\n        return {\"action\": \"redirect\", \"connection\": \"recover-exa.handle-child-call->serper.handle_fetch_input\", \"content\": context.request[\"content\"]}\n    return None\n"
       },

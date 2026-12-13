@@ -1,14 +1,8 @@
-"""
-Tests for target handle validation (Phase 1).
+"""Target handle validation after lowering and v2 public port checks."""
 
-Tests that:
-1. Valid canonical targetHandle passes validation
-2. Invalid targetHandle produces diagnostic with code PORT_TARGET_HANDLE_UNKNOWN
-3. Dynamic pattern handles (tool-definition-{N}) recognized as valid
-4. Legacy/undeclared handles pass in shadow/warn mode with warning
-5. validate_edge_target_handles() integrated in run_all_validations()
-"""
+import pytest
 
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build
 from magic_agents.util.handle_registry import (
     is_valid_target_handle,
@@ -40,9 +34,10 @@ class TestCanonicalInputHandlesRegistry:
         assert 'handle_flow_input' in text_inputs
 
     def test_parser_input_handles(self):
-        """Parser must have input handle defined."""
+        """A parser has a family of named variables and no fixed input."""
         parser_inputs = get_canonical_input_handles(ModelAgentFlowTypesModel.PARSER)
-        assert 'handle_parser_input' in parser_inputs
+        assert not parser_inputs
+        assert is_valid_target_handle('article', 'parser') == (True, 'Port family member')
 
     def test_user_input_has_no_inputs(self):
         """User input node has no inputs (source node)."""
@@ -53,7 +48,7 @@ class TestCanonicalInputHandlesRegistry:
         """VOID node declares its sink input and accepts any handle, also in strict mode."""
         void_inputs = get_canonical_input_handles(ModelAgentFlowTypesModel.VOID)
         assert void_inputs == {'handle-void'}
-        is_valid, _ = is_valid_target_handle('any_name', ModelAgentFlowTypesModel.VOID, mode='strict')
+        is_valid, _ = is_valid_target_handle('any_name', ModelAgentFlowTypesModel.VOID)
         assert is_valid is True
 
 
@@ -105,25 +100,11 @@ class TestIsValidTargetHandle:
         assert is_valid is True
         assert 'Void' in reason
 
-    def test_unknown_handle_warn_mode(self):
-        """Unknown handle should pass with warning in warn mode."""
-        is_valid, reason = is_valid_target_handle(
-            'unknown_handle_xyz',
-            ModelAgentFlowTypesModel.LLM,
-            mode="warn"
-        )
-        assert is_valid is True
-        assert 'Opaque' in reason or 'legacy' in reason
-
-    def test_unknown_handle_strict_mode_deferred(self):
-        """Unknown handle rejected in strict mode (deferred behavior)."""
-        is_valid, reason = is_valid_target_handle(
-            'unknown_handle_xyz',
-            ModelAgentFlowTypesModel.LLM,
-            mode="strict"
-        )
-        # In strict mode, unknown handles should be rejected
-        assert is_valid is False
+    @pytest.mark.parametrize('handle', ['unknown_handle_xyz', 'legacy-input'])
+    def test_unknown_handle_is_rejected(self, handle):
+        valid, reason = is_valid_target_handle(handle, ModelAgentFlowTypesModel.LLM)
+        assert not valid
+        assert handle in reason
 
 
 class TestValidateEdgeTargetHandles:
@@ -146,14 +127,14 @@ class TestValidateEdgeTargetHandles:
             )
         ]
         
-        errors = validate_edge_target_handles(nodes, edges, mode="warn")
+        errors = validate_edge_target_handles(nodes, edges)
         
         # No errors for valid targetHandle
         target_errors = [e for e in errors if e.get('type') == 'InvalidTargetHandle']
         assert len(target_errors) == 0
 
-    def test_unknown_target_handle_produces_warning(self):
-        """Unknown targetHandle should produce warning in warn mode."""
+    def test_unknown_target_handle_produces_error(self):
+        """An unknown input produces an error."""
         nodes = {
             'input': type('MockNode', (), {'node_type': ModelAgentFlowTypesModel.USER_INPUT})(),
             'llm': type('MockNode', (), {'node_type': ModelAgentFlowTypesModel.LLM})(),
@@ -168,11 +149,9 @@ class TestValidateEdgeTargetHandles:
             )
         ]
         
-        errors = validate_edge_target_handles(nodes, edges, mode="warn")
+        errors = validate_edge_target_handles(nodes, edges)
         
-        # Should produce opaque/legacy warning
-        opaque_errors = [e for e in errors if e.get('type') == 'OpaqueTargetHandle']
-        assert len(opaque_errors) >= 1
+        assert [(d['type'], d['severity']) for d in errors] == [('InvalidTargetHandle', 'error')]
 
     def test_error_includes_edge_id(self):
         """Target validation error must include edge_id."""
@@ -190,7 +169,7 @@ class TestValidateEdgeTargetHandles:
             )
         ]
         
-        errors = validate_edge_target_handles(nodes, edges, mode="warn")
+        errors = validate_edge_target_handles(nodes, edges)
 
         assert len(errors) == 1
         assert errors[0]['edge_id'] == 'my_edge_id'
@@ -211,14 +190,10 @@ class TestValidateEdgeTargetHandles:
             )
         ]
         
-        errors = validate_edge_target_handles(nodes, edges, mode="warn")
+        errors = validate_edge_target_handles(nodes, edges)
 
         assert len(errors) == 1
-        assert errors[0]['code'] in (
-            'PORT_TARGET_HANDLE_UNKNOWN',
-            'PORT_TARGET_HANDLE_LEGACY',
-            'PORT_TARGET_HANDLE_OPAQUE',
-        )
+        assert errors[0]['code'] == 'PORT_TARGET_HANDLE_UNKNOWN'
 
 
 class TestRunAllValidationsIncludesTarget:
@@ -228,6 +203,7 @@ class TestRunAllValidationsIncludesTarget:
         """run_all_validations should call validate_edge_target_handles."""
         # Build a simple graph - note: handle-client-provider is the actual input handle for LLM
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test', 'api_info': {'api_key': 'test-only'}}},
@@ -235,18 +211,18 @@ class TestRunAllValidationsIncludesTarget:
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},  # Correct handle
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},  # Correct handle
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
         }
         
         graph = build(graph_json, message="test")
         
         # Run all validations
-        errors = run_all_validations(graph, mode="warn")
+        errors = run_all_validations(graph)
         
-        # No errors for valid graph (check for InvalidTargetHandle, not OpaqueTargetHandle)
+        # No errors for valid graph
         target_errors = [e for e in errors if e.get('type') == 'InvalidTargetHandle']
         assert len(target_errors) == 0
 
@@ -257,14 +233,15 @@ class TestBuildIntegration:
     def test_build_accepts_valid_target_handles(self):
         """build() should accept graphs with valid targetHandles."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'text', 'type': 'text', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'text', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_flow_input'},
-                {'source': 'text', 'target': 'end', 'sourceHandle': 'handle_text_output', 'targetHandle': 'handle_flow_input'},
+                {'source': 'input', 'target': 'text', 'sourceHandle': 'message', 'targetHandle': 'input'},
+                {'source': 'text', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
         
@@ -277,27 +254,23 @@ class TestBuildIntegration:
         ]
         assert len(handle_errors) == 0
 
-    def test_build_with_unknown_target_handle_shadow_mode(self):
-        """build() in shadow/warn mode should accept unknown targetHandles."""
+    def test_build_rejects_unknown_target_handle(self):
+        """Unknown inputs block the build before any nodes run."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'custom_unknown_handle'},
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'custom_unknown_handle'},
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-
-        # Accepted in warn mode, but surfaced as exactly one contract warning;
-        # the version 1 notice lists it among the graph's version 2 errors.
-        assert [(d["code"], d["severity"]) for d in graph.contract_report.diagnostics] == [
-            ("PORT_TARGET_HANDLE_UNKNOWN", "warning"), ("GRAPH_FORMAT_V1_DEPRECATED", "warning"),
-        ]
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*custom_unknown_handle"):
+            build(graph_json, message="test")
 
 
 class TestDynamicTargetHandles:
@@ -324,6 +297,7 @@ class TestDynamicTargetHandles:
     def test_build_with_tool_handles(self):
         """build() should accept dynamic tool handles."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test', 'api_info': {'api_key': 'test-only'}}},
@@ -331,14 +305,13 @@ class TestDynamicTargetHandles:
                 {'id': 'llm', 'type': 'llm', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
-                {'source': 'python', 'target': 'llm', 'sourceHandle': 'handle-tool-definition', 'targetHandle': 'handle-tool-definition-0'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+                {'source': 'python', 'target': 'llm', 'sourceHandle': 'tool', 'targetHandle': 'tools'},
             ]
         }
         
         graph = build(graph_json, message="test")
         
-        # Dynamic tool slots are canonical: no contract diagnostic but the
-        # one saying the graph was version 1.
-        assert [d["code"] for d in graph.contract_report.diagnostics] == ["GRAPH_FORMAT_V1_DEPRECATED"]
+        assert graph.contract_report.diagnostics == []
+        assert next(e for e in graph.edges if e.source == 'python').targetHandle == 'handle-tool-definition-0'

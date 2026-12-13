@@ -128,25 +128,25 @@ async def test_exact_output_limit_errors_allow_smaller_retry_without_truncation(
         create_skills_loader(private,20)
 
 
-def graph(aliases=False, fanout=False):
-    output, input_ = ('private-skills-out','private-skills-in') if aliases else ('handle-skills','handle-skills')
-    nodes=[{'id':'skills','type':'skills','data':{'schema_version':1,'skills':[entry()], 'handles':{'output':output}}},
+def graph(fanout=False):
+    nodes=[{'id':'skills','type':'skills','data':{'schema_version':1,'skills':[entry()]}},
         {'id':'client','type':'client','data':{'engine':'openai','model':'fake','api_info':{'private_key':'dummy'}}},
         {'id':'input','type':'user_input','data':{}},
-        {'id':'writer','type':'llm','data':{'handles':{'skills':input_}}}]
-    edges=[{'id':'s','source':'skills','target':'writer','sourceHandle':output,'targetHandle':input_},
-        {'id':'c','source':'client','target':'writer','sourceHandle':'handle-client-provider','targetHandle':'handle-client-provider'},
-        {'id':'u','source':'input','target':'writer','sourceHandle':'handle_user_message','targetHandle':'handle_user_message'}]
+        {'id':'writer','type':'llm','data':{}}]
+    edges=[{'id':'s','source':'skills','target':'writer','sourceHandle':'skills','targetHandle':'skills'},
+        {'id':'c','source':'client','target':'writer','sourceHandle':'client','targetHandle':'client'},
+        {'id':'u','source':'input','target':'writer','sourceHandle':'message','targetHandle':'message'}]
     if fanout:
+        edges.append({'id':'c2','source':'client','target':'other','sourceHandle':'client','targetHandle':'client'})
+        edges.append({'id':'u2','source':'input','target':'other','sourceHandle':'message','targetHandle':'message'})
         nodes.append({'id':'other','type':'llm','data':{}})
-        edges.append({'id':'s2','source':'skills','target':'other','sourceHandle':output,'targetHandle':'handle-skills'})
-    return {'nodes':nodes,'edges':edges}
+        edges.append({'id':'s2','source':'skills','target':'other','sourceHandle':'skills','targetHandle':'skills'})
+    return {'schema_version': 2, 'nodes':nodes,'edges':edges}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('aliases',[False,True])
-async def test_factory_alias_fanout_and_opaque_route(aliases):
-    built=build(graph(aliases,True),message='write')
+async def test_factory_fanout_and_opaque_route():
+    built=build(graph(fanout=True),message='write')
     source=built.nodes['skills']
     assert isinstance(source,NodeSkills)
     output=next(item for item in [item async for item in source.process(LOG)] if item['type']==source.OUTPUT_HANDLE)
@@ -167,11 +167,12 @@ def test_topology_rules_always_block(change):
     if change=='wrong_target': raw['edges'][0]['target']='input'
     if change=='wrong_source': raw['edges'][0]['source']='input'
     if change=='wrong_handle': raw['edges'][0]['sourceHandle']='handle-other'
-    if change=='incoming': raw['edges'].append({'id':'bad','source':'input','target':'skills','sourceHandle':'handle_user_message','targetHandle':'handle-skills'})
+    if change=='incoming': raw['edges'].append({'id':'bad','source':'input','target':'skills','sourceHandle':'message','targetHandle':'skills'})
     if change=='duplicate': raw['edges'].append({**raw['edges'][0], 'id':'duplicate'})
     if change=='alias_collision': raw['nodes'][-1]['data']={'handles':{'skills':'handle_user_message'}}; raw['edges'][0]['targetHandle']='handle_user_message'
-    with pytest.raises(ValueError,match='SKILLS_CONNECTION_INVALID'):
-        build(raw,message='write')
+    expected = {'duplicate': 'SKILLS_CONNECTION_INVALID', 'alias_collision': 'UNKNOWN_DATA_FIELD'}
+    with pytest.raises(ValueError, match=expected.get(change, 'UNKNOWN_PORT')):
+        build(raw, message='write')
 
 
 def response(calls=None):

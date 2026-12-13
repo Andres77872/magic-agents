@@ -35,14 +35,14 @@ def edge(identifier, source, target, source_handle, target_handle):
 
 def parser_subflow(prefix, template, *, extra_nodes=(), extra_edges=(), timeout=None):
     """user_input -> parser(template) -> end."""
-    flow = {"type": "graph", "nodes": [
+    flow = {"schema_version": 2, "type": "graph", "nodes": [
         {"id": f"{prefix}-in", "type": "user_input"},
         {"id": f"{prefix}-parser", "type": "parser", "data": {"text": template}},
         {"id": f"{prefix}-end", "type": "end"},
         *extra_nodes,
     ], "edges": [
-        edge(f"{prefix}-e1", f"{prefix}-in", f"{prefix}-parser", "handle_user_message", "value"),
-        edge(f"{prefix}-e2", f"{prefix}-parser", f"{prefix}-end", "handle_parser_output", "handle_flow_input"),
+        edge(f"{prefix}-e1", f"{prefix}-in", f"{prefix}-parser", "message", "value"),
+        edge(f"{prefix}-e2", f"{prefix}-parser", f"{prefix}-end", "text", "input"),
         *extra_edges,
     ]}
     if timeout is not None:
@@ -52,16 +52,16 @@ def parser_subflow(prefix, template, *, extra_nodes=(), extra_edges=(), timeout=
 
 def top_graph(subflow, *, hooks=(), message="bad"):
     """input -> inner -> fmt(parser) -> end."""
-    return build({"type": "graph", "timeout": 3, "nodes": [
+    return build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"},
-        {"id": "inner", "type": "inner", "data": {"magic_flow": subflow}},
+        {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": subflow}},
         {"id": "fmt", "type": "parser", "data": {"text": "GOT[{{ r }}]"}},
         {"id": "end", "type": "end"},
         *hooks,
     ], "edges": [
-        edge("input-inner", "input", "inner", "handle_user_message", "handle_user_message"),
-        edge("inner-fmt", "inner", "fmt", "handle_execution_content", "r"),
-        edge("fmt-end", "fmt", "end", "handle_parser_output", "handle_flow_input"),
+        edge("input-inner", "input", "inner", "message", "input"),
+        edge("inner-fmt", "inner", "fmt", "content", "r"),
+        edge("fmt-end", "fmt", "end", "text", "input"),
     ]}, message=message)
 
 
@@ -122,14 +122,14 @@ async def test_result_sink_reports_node_state_for_static_loop_and_blocked_runs()
     assert result["has_errors"] is True and result["failed_nodes"] == ["s-parser"]
     assert result["node_errors"]["s-parser"]["error_type"] == "UndefinedError"
 
-    loop = build({"type": "graph", "timeout": 3, "nodes": [
+    loop = build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"}, {"id": "loop", "type": "loop"},
         {"id": "body", "type": "parser", "data": {"text": FAIL_ON_BAD}}, {"id": "end", "type": "end"},
     ], "edges": [
-        edge("e1", "input", "loop", "handle_user_message", "handle_list"),
-        edge("e2", "loop", "body", "handle_item", "value"),
-        edge("e3", "body", "loop", "handle_parser_output", "handle_loop"),
-        edge("e4", "loop", "end", "handle_end", "handle_flow_input"),
+        edge("e1", "input", "loop", "message", "list"),
+        edge("e2", "loop", "body", "item", "value"),
+        edge("e3", "body", "loop", "text", "loop"),
+        edge("e4", "loop", "end", "end", "input"),
     ]}, message='["ok", "bad"]')
     result = {}
     [_ async for _ in execute_graph_reactive(loop, result=result)]
@@ -143,15 +143,15 @@ async def test_result_sink_reports_node_state_for_static_loop_and_blocked_runs()
 
 
 async def test_conditional_routing_error_is_a_node_error_and_fails_a_subflow():
-    routing = {"type": "graph", "nodes": [
+    routing = {"schema_version": 2, "type": "graph", "nodes": [
         {"id": "r-in", "type": "user_input"},
         {"id": "r-cond", "type": "conditional", "data": {"condition": "{{ 'handle_missing' }}"}},
         {"id": "r-parser", "type": "parser", "data": {"text": "yes:{{ value }}"}},
         {"id": "r-end", "type": "end"},
     ], "edges": [
-        edge("r1", "r-in", "r-cond", "handle_user_message", "handle_input"),
+        edge("r1", "r-in", "r-cond", "message", "input"),
         edge("r2", "r-cond", "r-parser", "handle_yes", "value"),
-        edge("r3", "r-parser", "r-end", "handle_parser_output", "handle_flow_input"),
+        edge("r3", "r-parser", "r-end", "text", "input"),
     ]}
     graph = build(routing, message="x")
     recorder, result = Recorder(), {}
@@ -176,7 +176,7 @@ async def test_failed_subflow_raises_typed_failure_and_never_delivers_a_partial_
     # Text -> End succeeds, Parser -> End fails: the partial text must not leak.
     sub = parser_subflow("p", FAIL_ON_BAD,
                          extra_nodes=[{"id": "p-text", "type": "text", "data": {"text": "PARTIAL"}}],
-                         extra_edges=[edge("p-e3", "p-text", "p-end", "handle_text_output", "handle_flow_input")])
+                         extra_edges=[edge("p-e3", "p-text", "p-end", "text", "input")])
     graph = top_graph(sub)
     recorder = Recorder()
     registry = HookRegistry()
@@ -240,7 +240,7 @@ def reporting_producer(monkeypatch, *, severity=None):
     monkeypatch.setattr(NodeParser, "process", silent)
     return parser_subflow("t", "R-{{ value }}", timeout=1,
                           extra_nodes=[{"id": "t-next", "type": "parser", "data": {"text": "{{ v }}"}}],
-                          extra_edges=[edge("t-e3", "t-parser", "t-next", "handle_parser_output", "v")])
+                          extra_edges=[edge("t-e3", "t-parser", "t-next", "text", "v")])
 
 
 async def test_message_names_the_root_cause_not_downstream_timeouts(monkeypatch):
@@ -264,17 +264,17 @@ async def test_a_warning_is_not_a_failure_and_its_silent_outputs_skip_their_cons
 
 def recovered_then_failed_subflow(prefix):
     """``{prefix}-ok`` reports a diagnostic and completes; ``{prefix}-bad`` then raises."""
-    return {"type": "graph", "nodes": [
+    return {"schema_version": 2, "type": "graph", "nodes": [
         {"id": f"{prefix}-in", "type": "user_input"},
         {"id": f"{prefix}-ok", "type": "parser", "data": {"text": "OK-{{ value }}"}},
         {"id": f"{prefix}-bad", "type": "parser", "data": {"text": "BAD-{{ value }}"}},
         {"id": f"{prefix}-end", "type": "end"},
         {"id": f"{prefix}-end2", "type": "end"},
     ], "edges": [
-        edge(f"{prefix}-e1", f"{prefix}-in", f"{prefix}-ok", "handle_user_message", "value"),
-        edge(f"{prefix}-e2", f"{prefix}-in", f"{prefix}-bad", "handle_user_message", "value"),
-        edge(f"{prefix}-e3", f"{prefix}-ok", f"{prefix}-end", "handle_parser_output", "handle_flow_input"),
-        edge(f"{prefix}-e4", f"{prefix}-bad", f"{prefix}-end2", "handle_parser_output", "handle_flow_input"),
+        edge(f"{prefix}-e1", f"{prefix}-in", f"{prefix}-ok", "message", "value"),
+        edge(f"{prefix}-e2", f"{prefix}-in", f"{prefix}-bad", "message", "value"),
+        edge(f"{prefix}-e3", f"{prefix}-ok", f"{prefix}-end", "text", "input"),
+        edge(f"{prefix}-e4", f"{prefix}-bad", f"{prefix}-end2", "text", "input"),
     ]}
 
 
@@ -313,13 +313,13 @@ async def test_message_names_the_failed_step_not_an_earlier_recovered_diagnostic
 
 
 async def test_nested_message_skips_a_recovered_grandchild(recovered_then_failed):
-    middle = {"type": "graph", "nodes": [
+    middle = {"schema_version": 2, "type": "graph", "nodes": [
         {"id": "m-in", "type": "user_input"},
-        {"id": "m-inner", "type": "inner", "data": {"magic_flow": recovered_then_failed_subflow("x")}},
+        {"id": "m-inner", "type": "inner", "data": {"forward_streams": True, "flow": recovered_then_failed_subflow("x")}},
         {"id": "m-end", "type": "end"},
     ], "edges": [
-        edge("m1", "m-in", "m-inner", "handle_user_message", "handle_user_message"),
-        edge("m2", "m-inner", "m-end", "handle_execution_content", "handle_flow_input"),
+        edge("m1", "m-in", "m-inner", "message", "input"),
+        edge("m2", "m-inner", "m-end", "content", "input"),
     ]}
     graph = top_graph(middle, message="ok")
     recorder = Recorder()
@@ -344,13 +344,13 @@ async def test_retryable_is_inherited_from_a_typed_child_outcome_through_nesting
 
     monkeypatch.setattr(NodeParser, "process", transient)
     inner = parser_subflow("x", "R-{{ value }}")
-    middle = {"type": "graph", "nodes": [
+    middle = {"schema_version": 2, "type": "graph", "nodes": [
         {"id": "m-in", "type": "user_input"},
-        {"id": "m-inner", "type": "inner", "data": {"magic_flow": inner}},
+        {"id": "m-inner", "type": "inner", "data": {"forward_streams": True, "flow": inner}},
         {"id": "m-end", "type": "end"},
     ], "edges": [
-        edge("m1", "m-in", "m-inner", "handle_user_message", "handle_user_message"),
-        edge("m2", "m-inner", "m-end", "handle_execution_content", "handle_flow_input"),
+        edge("m1", "m-in", "m-inner", "message", "input"),
+        edge("m2", "m-inner", "m-end", "content", "input"),
     ]}
     graph = top_graph(middle, message="ok")
     recorder = Recorder()
@@ -369,7 +369,7 @@ async def test_retryable_is_inherited_from_a_typed_child_outcome_through_nesting
 # ─── Lifecycle Hooks on an Inner Flow ─────────────────────────────────────────
 
 async def test_on_error_hook_on_an_inner_recovers_it_and_keeps_the_child_trace():
-    hook = {"id": "recover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_id": "inner",
+    hook = {"id": "recover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_ids": ["inner"],
                                                        "function_template": RECOVER}}
     graph = top_graph(parser_subflow("h", FAIL_ON_BAD), hooks=[hook])
     events = await wait_for(collect(graph), 5)
@@ -388,7 +388,7 @@ async def test_on_error_hook_on_an_inner_recovers_it_and_keeps_the_child_trace()
 
 
 async def test_on_finish_sees_the_error_and_an_unrecovered_inner_keeps_its_trace():
-    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_id": "inner",
+    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_ids": ["inner"],
                                                        "function_template": OBSERVE}}
     graph = top_graph(parser_subflow("h", FAIL_ON_BAD), hooks=[hook])
     events = await wait_for(collect(graph), 5)
@@ -407,22 +407,31 @@ async def test_on_finish_sees_the_error_and_an_unrecovered_inner_keeps_its_trace
 
 async def test_bypass_all_under_hook_control_is_a_typed_error_not_a_success_handle():
     """An Inner configuration error (BYPASS_ALL) seen by a Hook is NODE_ERROR."""
-    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_id": "inner",
+    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_ids": ["inner"],
                                                        "function_template": OBSERVE}}
-    graph = build({"type": "graph", "timeout": 3, "nodes": [
+    graph = build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"},
-        {"id": "inner", "type": "inner", "data": {}},
+        {"id": "inner", "type": "inner", "data": {"flow": parser_subflow("c", "{{ value }}")}},
         {"id": "fmt", "type": "parser", "data": {"text": "GOT[{{ r }}]"}},
         {"id": "end", "type": "end"}, hook,
     ], "edges": [
-        edge("input-inner", "input", "inner", "handle_user_message", "handle_user_message"),
-        edge("inner-fmt", "inner", "fmt", "handle_execution_content", "r"),
-        edge("fmt-end", "fmt", "end", "handle_parser_output", "handle_flow_input"),
+        edge("input-inner", "input", "inner", "message", "input"),
+        edge("inner-fmt", "inner", "fmt", "content", "r"),
+        edge("fmt-end", "fmt", "end", "text", "input"),
     ]}, message="x")
+    # Simulate a runtime configuration failure after successful graph validation.
+    make_inner = graph.nodes["inner"]._invocation_factory
+
+    def broken_inner():
+        node = make_inner()
+        node.inner_graph = None
+        return node
+
+    graph.nodes["inner"]._invocation_factory = broken_inner
     events = await wait_for(collect(graph), 5)
     seen = side_events(graph, "inner")
     assert seen[0]["outcome"]["status"] == "error" and seen[0]["outcome"]["error"]["code"] == "NODE_ERROR"
-    assert "magic_flow" in seen[0]["outcome"]["error"]["message"]
+    assert "flow" in seen[0]["outcome"]["error"]["message"]
     assert "ConfigurationError" in [c["error_type"] for _, c in error_frames(events)]
     assert not graph.nodes["fmt"].outputs
 
@@ -433,17 +442,17 @@ async def test_failover_to_a_failing_backup_inner_surfaces_a_typed_error():
                 '    if context.outcome["status"] != "error":\n'
                 '        return None\n'
                 '    return {"action": "redirect", "connection": "failover-backup", "content": "again"}\n')
-    graph = build({"type": "graph", "timeout": 3, "nodes": [
+    graph = build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"},
         {"id": "primary", "type": "parser", "data": {"text": "{{ missing.invalid() }}"}},
-        {"id": "backup", "type": "inner", "data": {"magic_flow": parser_subflow("b", "{{ missing.invalid() }}")}},
-        {"id": "failover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_id": "primary",
+        {"id": "backup", "type": "inner", "data": {"forward_streams": True, "flow": parser_subflow("b", "{{ missing.invalid() }}")}},
+        {"id": "failover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_ids": ["primary"],
                                                     "failure_policy": "preserve", "function_template": redirect}},
         {"id": "end", "type": "end"},
     ], "edges": [
-        edge("input-primary", "input", "primary", "handle_user_message", "value"),
-        edge("failover-backup", "failover", "backup", "handle-child-call", "handle_user_message"),
-        edge("primary-end", "primary", "end", "handle_parser_output", "handle_flow_input"),
+        edge("input-primary", "input", "primary", "message", "value"),
+        edge("failover-backup", "failover", "backup", "child_call", "input"),
+        edge("primary-end", "primary", "end", "text", "input"),
     ]}, message="hi")
     recorder = Recorder()
     registry = HookRegistry()
@@ -469,16 +478,16 @@ async def test_budget_timeout_of_a_hook_controlled_inner_closes_its_subgraph(mon
             yield item
 
     monkeypatch.setattr(NodeParser, "process", slow)
-    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_id": "inner",
+    hook = {"id": "observe", "type": "hook", "data": {"lifecycle_event": "onFinish", "target_node_ids": ["inner"],
                                                        "function_template": OBSERVE}}
-    spec = {"type": "graph", "timeout": 1, "nodes": [
+    spec = {"schema_version": 2, "type": "graph", "timeout": 1, "nodes": [
         {"id": "input", "type": "user_input"},
-        {"id": "inner", "type": "inner", "data": {"magic_flow": parser_subflow("s", "R-{{ value }}")}},
+        {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": parser_subflow("s", "R-{{ value }}")}},
         {"id": "end", "type": "end"},
         hook,
     ], "edges": [
-        edge("input-inner", "input", "inner", "handle_user_message", "handle_user_message"),
-        edge("inner-end", "inner", "end", "handle_execution_content", "handle_flow_input"),
+        edge("input-inner", "input", "inner", "message", "input"),
+        edge("inner-end", "inner", "end", "content", "input"),
     ]}
     events = await wait_for(collect(build(spec, message="ok")), 5)
     subgraph = [event["content"] for event in frames(events)
@@ -503,7 +512,7 @@ ADOPT_PARTIAL = ('def adopt(context, chat_log):\n'
 
 def degrading_subflow():
     """Three writers fan into one Parser; ``d-b`` fails, the Parser renders the others."""
-    return {"type": "graph", "nodes": [
+    return {"schema_version": 2, "type": "graph", "nodes": [
         {"id": "d-in", "type": "user_input"},
         {"id": "d-a", "type": "parser", "data": {"text": "A"}},
         {"id": "d-b", "type": "parser", "data": {"text": "{{ missing.invalid() }}"}},
@@ -511,30 +520,30 @@ def degrading_subflow():
         {"id": "d-asm", "type": "parser", "data": {"text": "{{ a }}|{{ b }}|{{ c }}"}},
         {"id": "d-end", "type": "end"},
     ], "edges": [
-        edge("d1", "d-in", "d-a", "handle_user_message", "x"),
-        edge("d2", "d-in", "d-b", "handle_user_message", "x"),
-        edge("d3", "d-in", "d-c", "handle_user_message", "x"),
-        edge("d4", "d-a", "d-asm", "handle_parser_output", "a"),
-        edge("d5", "d-b", "d-asm", "handle_parser_output", "b"),
-        edge("d6", "d-c", "d-asm", "handle_parser_output", "c"),
-        edge("d7", "d-asm", "d-end", "handle_parser_output", "handle_flow_input"),
+        edge("d1", "d-in", "d-a", "message", "x"),
+        edge("d2", "d-in", "d-b", "message", "x"),
+        edge("d3", "d-in", "d-c", "message", "x"),
+        edge("d4", "d-a", "d-asm", "text", "a"),
+        edge("d5", "d-b", "d-asm", "text", "b"),
+        edge("d6", "d-c", "d-asm", "text", "c"),
+        edge("d7", "d-asm", "d-end", "text", "input"),
     ]}
 
 
 def looping_subflow():
     """A Loop inside the sub-flow whose 2nd item fails: End gets ``["R-a", null, "R-c"]``."""
-    return {"type": "graph", "nodes": [
+    return {"schema_version": 2, "type": "graph", "nodes": [
         {"id": "l-in", "type": "user_input"},
         {"id": "l-loop", "type": "loop"},
         {"id": "l-body", "type": "parser", "data": {"text": FAIL_ON_BAD}},
         {"id": "l-fmt", "type": "parser", "data": {"text": "{{ r | tojson }}"}},
         {"id": "l-end", "type": "end"},
     ], "edges": [
-        edge("l1", "l-in", "l-loop", "handle_user_message", "handle_list"),
-        edge("l2", "l-loop", "l-body", "handle_item", "value"),
-        edge("l3", "l-body", "l-loop", "handle_parser_output", "handle_loop"),
-        edge("l4", "l-loop", "l-fmt", "handle_end", "r"),
-        edge("l5", "l-fmt", "l-end", "handle_parser_output", "handle_flow_input"),
+        edge("l1", "l-in", "l-loop", "message", "list"),
+        edge("l2", "l-loop", "l-body", "item", "value"),
+        edge("l3", "l-body", "l-loop", "text", "loop"),
+        edge("l4", "l-loop", "l-fmt", "end", "r"),
+        edge("l5", "l-fmt", "l-end", "text", "input"),
     ]}
 
 
@@ -560,7 +569,7 @@ async def test_a_failure_the_subflow_tolerates_still_fails_the_inner(subflow, me
     (looping_subflow, '["a", "bad", "c"]', 'GOT[["R-a", null, "R-c"]]'),
 ], ids=["fan-in", "loop"])
 async def test_on_error_hook_can_adopt_the_partial_result(subflow, message, rendered):
-    hook = {"id": "adopt", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_id": "inner",
+    hook = {"id": "adopt", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_ids": ["inner"],
                                                      "function_template": ADOPT_PARTIAL}}
     graph = top_graph(subflow(), hooks=[hook], message=message)
     await wait_for(collect(graph), 5)
@@ -571,17 +580,17 @@ async def test_on_error_hook_can_adopt_the_partial_result(subflow, message, rend
 # ─── Inner Flow as a Loop body ────────────────────────────────────────────────
 
 def loop_graph(subflow, *, hooks=(), items='["a", "bad", "c"]'):
-    return build({"type": "graph", "timeout": 3, "nodes": [
+    return build({"schema_version": 2, "type": "graph", "timeout": 3, "nodes": [
         {"id": "input", "type": "user_input"},
         {"id": "loop", "type": "loop"},
-        {"id": "inner", "type": "inner", "data": {"magic_flow": subflow}},
+        {"id": "inner", "type": "inner", "data": {"forward_streams": True, "flow": subflow}},
         {"id": "end", "type": "end"},
         *hooks,
     ], "edges": [
-        edge("e1", "input", "loop", "handle_user_message", "handle_list"),
-        edge("e2", "loop", "inner", "handle_item", "handle_user_message"),
-        edge("e3", "inner", "loop", "handle_execution_content", "handle_loop"),
-        edge("e4", "loop", "end", "handle_end", "handle_flow_input"),
+        edge("e1", "input", "loop", "message", "list"),
+        edge("e2", "loop", "inner", "item", "input"),
+        edge("e3", "inner", "loop", "content", "loop"),
+        edge("e4", "loop", "end", "end", "input"),
     ]}, message=items)
 
 
@@ -596,7 +605,7 @@ async def test_inner_loop_body_failure_leaves_an_empty_slot():
 
 
 async def test_inner_loop_body_on_error_recovery_fills_the_slot():
-    hook = {"id": "recover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_id": "inner",
+    hook = {"id": "recover", "type": "hook", "data": {"lifecycle_event": "onError", "target_node_ids": ["inner"],
                                                        "function_template": RECOVER}}
     graph = loop_graph(parser_subflow("l", FAIL_ON_BAD), hooks=[hook])
     await wait_for(collect(graph), 5)

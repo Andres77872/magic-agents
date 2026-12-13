@@ -12,7 +12,7 @@ mismatch), and all errors are reported together. Rules and codes:
 | ``UNKNOWN_NODE_FIELD`` / ``UNKNOWN_EDGE_FIELD`` | A key other than ``id``, ``type``, ``data``, ``ui`` (nodes) or ``id``, ``source``, ``target``, ``sourceHandle``, ``targetHandle``, ``hooks``, ``ui`` (edges). |
 | ``DUPLICATE_NODE_ID`` / ``DUPLICATE_EDGE_ID`` | Two nodes (edges) share an id. |
 | ``UNKNOWN_NODE_TYPE`` | The type is not in the node registry. |
-| ``UNKNOWN_DATA_FIELD`` | ``data`` has a field the type's version 2 config does not have (version 1 aliases, editor state and ``handles`` included). |
+| ``UNKNOWN_DATA_FIELD`` | ``data`` has a field the type's version 2 config does not have (editor state and ``handles`` included). |
 | ``INVALID_DATA`` | ``data`` fails the type's config model. |
 | ``EDGE_UNKNOWN_NODE`` | An edge starts or ends at a node that does not exist. |
 | ``SELF_LOOP`` | An edge starts and ends at the same node. |
@@ -40,15 +40,17 @@ from typing import Any, Mapping, Optional, Union
 
 from pydantic import ValidationError
 
+from magic_agents.models.factory.EdgeNodeModel import EdgeHookConfig
 from magic_agents.registry import Port, PortFamily, get_definition, node_types, port_compatibility
-from magic_agents.registry.definition import ERROR_PORT, V1_ONLY_FIELDS, routes_errors
+from magic_agents.registry.definition import ERROR_PORT, routes_errors
 from magic_agents.spec.bindings import parse_binding, validation_summary
 from magic_agents.spec.errors import GraphValidationError
 from magic_agents.spec.format import (
     EDGE_KEYS,
     NODE_KEYS,
     NON_INPUT_PORT_TYPES,
-    SCHEMA_VERSION,
+    is_v2,
+    version_message,
     TOP_LEVEL_KEYS,
     inner_flow,
 )
@@ -59,7 +61,7 @@ from magic_agents.util.branches import Wire, edge_guards, non_exclusive_pairs
 
 UNSET: Any = object()
 
-# Editor keys version 1 kept in data; their hint points to ``ui``.
+# Editor keys mistakenly placed in data; their hint points to ``ui``.
 _EDITOR_FIELDS = frozenset({
     'customName', 'isCollapsed', 'debugInfo', 'metadata', 'dragging', 'selected', 'positionAbsolute',
     'measured', 'resizing', 'width', 'height', 'inputs', 'toolInputs', 'collapsed', 'parametersDraft',
@@ -144,12 +146,12 @@ def _required(data: Mapping) -> bool:
 
 
 def _field_hint(definition, key: str) -> str:
-    if key in definition.field_aliases:
-        return f"; it is a version 1 alias, use '{definition.field_aliases[key]}'"
     if key == 'handles':
         return '; version 2 ports have one name each, so edges use them directly'
     if key in _EDITOR_FIELDS:
         return "; editor state belongs in the node's 'ui'"
+    if key == 'target_node_id' and definition.type == 'hook':
+        return "; use 'target_node_ids' with a list of node IDs"
     if key == 'client_binding':
         return "; use 'ref'"
     allowed = sorted(definition.v2_fields())
@@ -162,10 +164,8 @@ def _graph(spec: Any, path: tuple, ctx: _Context) -> None:
     if not isinstance(spec, Mapping):
         ctx.add('GRAPH_INVALID', 'The graph must be a JSON object.', path)
         return
-    version = spec.get('schema_version')
-    if version != SCHEMA_VERSION or isinstance(version, bool):
-        what = 'The inner flow' if path else 'The graph'
-        ctx.add('SCHEMA_VERSION', f"{what} must declare schema_version {SCHEMA_VERSION}, got {version!r}.", path)
+    if not is_v2(spec):
+        ctx.add('SCHEMA_VERSION', version_message(spec, path), path)
         return
     for key in spec:
         if key not in TOP_LEVEL_KEYS:
@@ -173,7 +173,10 @@ def _graph(spec: Any, path: tuple, ctx: _Context) -> None:
                     else "put nodes and edges at the top level" if key == 'content'
                     else "editor state goes in 'ui', the owner's notes in 'metadata'")
             ctx.add('UNKNOWN_GRAPH_FIELD', f"Unknown graph field '{key}'; {hint}.", path, field=key)
-    if isinstance(spec.get('hooks'), dict):
+    if isinstance(spec.get('debug_config'), Mapping) and 'use_legacy_format' in spec['debug_config']:
+        ctx.add('GRAPH_INVALID', 'Remove debug_config.use_legacy_format. The run supplies its event format.',
+                path, field='debug_config.use_legacy_format')
+    if isinstance(spec.get('hooks'), (Mapping, list, str, int, float)):
         ctx.add('GRAPH_INVALID', "Graph-level 'hooks' is a FlowHooks object passed from Python; "
                                  "in JSON use hook nodes.", path, field='hooks')
     for key in ('ui', 'metadata'):
@@ -472,6 +475,12 @@ def _edges(edges: list, by_id: dict, path: tuple, ctx: _Context) -> tuple[dict, 
                         path, edge_id=label, field=key)
         if 'ui' in edge and not isinstance(edge['ui'], dict):
             ctx.add('EDGE_INVALID', f"Edge '{label}' field 'ui' must be an object.", path, edge_id=label)
+        if edge.get('hooks') is not None:
+            try:
+                EdgeHookConfig.model_validate(edge['hooks'])
+            except ValidationError as exc:
+                ctx.add('EDGE_INVALID', f"Edge '{label}' has invalid hooks: {validation_summary(exc)}.",
+                        path, edge_id=label, field='hooks')
         ends = {}
         for direction, node_key, handle_key in (('output', 'source', 'sourceHandle'),
                                                 ('input', 'target', 'targetHandle')):
@@ -672,4 +681,4 @@ def _check_roles(ctx: _Context) -> None:
                     path, node_id=chat_id)
 
 
-__all__ = ['UNSET', 'V1_ONLY_FIELDS', 'require_valid_spec', 'validate_spec', 'validate_with_refs']
+__all__ = ['UNSET', 'require_valid_spec', 'validate_spec', 'validate_with_refs']

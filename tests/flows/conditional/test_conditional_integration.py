@@ -59,6 +59,7 @@ class TestConditionalEmptyCondition:
     async def test_conditional_empty_condition_routes_to_fallback(self):
         """Empty condition result routes to the fallback/default path."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -68,21 +69,21 @@ class TestConditionalEmptyCondition:
                     "default_handle": "fallback",
                     "output_handles": ["primary", "fallback"],
                 }},
-                {"id": "send_primary", "type": "send_message", "data": {"message": "", "json_extras": "PRIMARY"}},
-                {"id": "send_fallback", "type": "send_message", "data": {"message": "", "json_extras": "FALLBACK"}},
+                {"id": "send_primary", "type": "send_message", "data": {"message": "PRIMARY"}},
+                {"id": "send_fallback", "type": "send_message", "data": {"message": "FALLBACK"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_primary",
-                 "sourceHandle": "primary", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "primary", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_fallback",
-                 "sourceHandle": "fallback", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "fallback", "targetHandle": "extra"},
                 {"id": "e4", "source": "send_primary", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e5", "source": "send_fallback", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -110,6 +111,7 @@ class TestConditionalFanOut:
     async def test_conditional_fan_out_three_targets(self):
         """All 3 targets of the selected handle execute."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -118,31 +120,31 @@ class TestConditionalFanOut:
                     "condition": "{{ 'multi' }}",
                     "output_handles": ["multi", "single"],
                 }},
-                {"id": "send_1", "type": "send_message", "data": {"message": "", "json_extras": "T1"}},
-                {"id": "send_2", "type": "send_message", "data": {"message": "", "json_extras": "T2"}},
-                {"id": "send_3", "type": "send_message", "data": {"message": "", "json_extras": "T3"}},
-                {"id": "send_single", "type": "send_message", "data": {"message": "", "json_extras": "SINGLE"}},
+                {"id": "send_1", "type": "send_message", "data": {"message": "T1"}},
+                {"id": "send_2", "type": "send_message", "data": {"message": "T2"}},
+                {"id": "send_3", "type": "send_message", "data": {"message": "T3"}},
+                {"id": "send_single", "type": "send_message", "data": {"message": "SINGLE"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_1",
-                 "sourceHandle": "multi", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "multi", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_2",
-                 "sourceHandle": "multi", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "multi", "targetHandle": "extra"},
                 {"id": "e4", "source": "cond", "target": "send_3",
-                 "sourceHandle": "multi", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "multi", "targetHandle": "extra"},
                 {"id": "e5", "source": "cond", "target": "send_single",
-                 "sourceHandle": "single", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "single", "targetHandle": "extra"},
                 {"id": "e6", "source": "send_1", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e7", "source": "send_2", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e8", "source": "send_3", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e9", "source": "send_single", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -176,6 +178,7 @@ class TestConditionalMultiInput:
     async def test_conditional_multi_input_flat_merge(self):
         """Both inputs merged flat, non-colliding keys accessible in condition."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -187,27 +190,27 @@ class TestConditionalMultiInput:
                     "merge_strategy": "flat",
                     "output_handles": ["pass", "fail"],
                 }},
-                {"id": "send_pass", "type": "send_message", "data": {"message": "", "json_extras": "PASSED"}},
-                {"id": "send_fail", "type": "send_message", "data": {"message": "", "json_extras": "FAILED"}},
+                {"id": "send_pass", "type": "send_message", "data": {"message": "PASSED"}},
+                {"id": "send_fail", "type": "send_message", "data": {"message": "FAILED"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser1",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser2",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "parser1", "target": "cond",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_input_0"},
+                 "sourceHandle": "text", "targetHandle": "handle_input_0"},
                 {"id": "e4", "source": "parser2", "target": "cond",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_input_1"},
+                 "sourceHandle": "text", "targetHandle": "handle_input_1"},
                 {"id": "e5", "source": "cond", "target": "send_pass",
-                 "sourceHandle": "pass", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "pass", "targetHandle": "extra"},
                 {"id": "e6", "source": "cond", "target": "send_fail",
-                 "sourceHandle": "fail", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "fail", "targetHandle": "extra"},
                 {"id": "e7", "source": "send_pass", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e8", "source": "send_fail", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -232,6 +235,7 @@ class TestConditionalMultiInput:
     async def test_conditional_multi_input_namespaced_merge(self):
         """Namespaced merge keeps inputs separate under handle names."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -243,27 +247,27 @@ class TestConditionalMultiInput:
                     "merge_strategy": "namespaced",
                     "output_handles": ["branch_a", "branch_b"],
                 }},
-                {"id": "send_a", "type": "send_message", "data": {"message": "", "json_extras": "BRANCH_A"}},
-                {"id": "send_b", "type": "send_message", "data": {"message": "", "json_extras": "BRANCH_B"}},
+                {"id": "send_a", "type": "send_message", "data": {"message": "BRANCH_A"}},
+                {"id": "send_b", "type": "send_message", "data": {"message": "BRANCH_B"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "parser1",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e2", "source": "input", "target": "parser2",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "message", "targetHandle": "handle_parser_input"},
                 {"id": "e3", "source": "parser1", "target": "cond",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_input_0"},
+                 "sourceHandle": "text", "targetHandle": "handle_input_0"},
                 {"id": "e4", "source": "parser2", "target": "cond",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_input_1"},
+                 "sourceHandle": "text", "targetHandle": "handle_input_1"},
                 {"id": "e5", "source": "cond", "target": "send_a",
-                 "sourceHandle": "branch_a", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "branch_a", "targetHandle": "extra"},
                 {"id": "e6", "source": "cond", "target": "send_b",
-                 "sourceHandle": "branch_b", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "branch_b", "targetHandle": "extra"},
                 {"id": "e7", "source": "send_a", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e8", "source": "send_b", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -292,6 +296,7 @@ class TestConditionalErrorPaths:
     async def test_conditional_undefined_variable_bypasses_all(self):
         """Undefined variable in condition triggers BYPASS_ALL signal."""
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -301,21 +306,21 @@ class TestConditionalErrorPaths:
                     "condition": "{{ undefined_var.required_attribute }}",
                     "output_handles": ["yes", "no"],
                 }},
-                {"id": "send_yes", "type": "send_message", "data": {"message": "", "json_extras": "YES"}},
-                {"id": "send_no", "type": "send_message", "data": {"message": "", "json_extras": "NO"}},
+                {"id": "send_yes", "type": "send_message", "data": {"message": "YES"}},
+                {"id": "send_no", "type": "send_message", "data": {"message": "NO"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_yes",
-                 "sourceHandle": "yes", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "yes", "targetHandle": "extra"},
                 {"id": "e3", "source": "cond", "target": "send_no",
-                 "sourceHandle": "no", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "no", "targetHandle": "extra"},
                 {"id": "e4", "source": "send_yes", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e5", "source": "send_no", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 
@@ -350,6 +355,7 @@ class TestConditionalErrorPaths:
         potential race conditions in multi-input bypass cascades.
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -358,16 +364,16 @@ class TestConditionalErrorPaths:
                     "condition": "{{ '' }}",
                     "output_handles": ["yes"],
                 }},
-                {"id": "send_yes", "type": "send_message", "data": {"message": "", "json_extras": "YES"}},
+                {"id": "send_yes", "type": "send_message", "data": {"message": "YES"}},
                 {"id": "end", "type": "end"},
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "send_yes",
-                 "sourceHandle": "yes", "targetHandle": "handle_send_extra"},
+                 "sourceHandle": "yes", "targetHandle": "extra"},
                 {"id": "e3", "source": "send_yes", "target": "end",
-                 "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
             ],
         }
 

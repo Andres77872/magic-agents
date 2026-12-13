@@ -60,13 +60,15 @@ class TestCreateNodeAllTypes:
             node_def["data"] = {"condition": "{{ value }}"}
         elif node_type == ModelAgentFlowTypesModel.INNER:
             node_def["data"] = {
-                "magic_flow": {
+                "forward_streams": True,
+                "flow": {
+                    "schema_version": 2,
                     "type": "graph",
                     "nodes": [
                         {"id": "ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                         {"id": "end", "type": ModelAgentFlowTypesModel.END},
                     ],
-                    "edges": [{"id": "e1", "source": "ui", "target": "end"}],
+                    "edges": [{"id": "e1", "source": "ui", "target": "end", "sourceHandle": "message", "targetHandle": "input"}],
                 }
             }
         elif node_type == ModelAgentFlowTypesModel.CODEX:
@@ -74,8 +76,7 @@ class TestCreateNodeAllTypes:
         elif node_type == ModelAgentFlowTypesModel.MEMORY:
             node_def["data"] = {"memory_entries": []}
         elif node_type == ModelAgentFlowTypesModel.CHAT:
-            # Chat needs message in data and load_chat
-            node_def["data"] = {"message": "hello"}
+            node_def["data"] = {}
             node = create_node(node_def, load_chat=lambda **kw: None)
             assert isinstance(node, expected_class)
             return
@@ -232,25 +233,26 @@ class TestCreateNodeInnerRecursive:
     """Test create_node() with inner node type."""
 
     def test_create_node_inner_builds_inner_graph(self):
-        """Inner node stores magic_flow for later build()."""
+        """Inner node stores flow for later build()."""
         inner_flow = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "inner-ui", "type": ModelAgentFlowTypesModel.USER_INPUT},
                 {"id": "inner-end", "type": ModelAgentFlowTypesModel.END},
             ],
-            "edges": [{"id": "e1", "source": "inner-ui", "target": "inner-end"}],
+            "edges": [{"id": "e1", "source": "inner-ui", "target": "inner-end", "sourceHandle": "message", "targetHandle": "input"}],
         }
         node_def = {
             "id": "inner-1",
             "type": ModelAgentFlowTypesModel.INNER,
-            "data": {"magic_flow": inner_flow},
+            "data": {"forward_streams": True, "flow": inner_flow},
         }
         node = create_node(node_def, load_chat=None)
         assert isinstance(node, NodeInner)
-        # The magic_flow should be stored (build() will process it later)
-        assert node.magic_flow is not None
-        assert node.magic_flow["nodes"] == inner_flow["nodes"]
+        # The flow should be stored (build() will process it later)
+        assert node.flow is not None
+        assert node.flow["nodes"] == inner_flow["nodes"]
 
 
 class TestCreateNodeDebugFlag:

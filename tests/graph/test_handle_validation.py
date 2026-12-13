@@ -6,6 +6,9 @@ Tests that:
 3. Error output aligns with existing invalid-graph validation behavior
 """
 
+import pytest
+
+from magic_agents.spec import GraphValidationError
 from magic_agents.agt_flow import build
 from magic_agents.util.handle_registry import (
     is_legacy_rejected_handle,
@@ -208,6 +211,7 @@ class TestBuildRejectsLegacyHandles:
     def test_build_rejects_llm_to_end_with_legacy_handle(self):
         """Graph with legacy handle_generated_end from LLM should fail validation."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test', 'api_info': {'api_key': 'test-only'}}},
@@ -215,89 +219,59 @@ class TestBuildRejectsLegacyHandles:
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
                 # Legacy handle - should be rejected
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        
-        # Graph should have validation errors
-        assert hasattr(graph, '_validation_errors')
-        assert graph._validation_errors is not None
-        assert len(graph._validation_errors) > 0
-        
-        # Find the legacy handle error
-        legacy_errors = [
-            e for e in graph._validation_errors
-            if e.get('type') == 'LegacyHandleRejected'
-        ]
-        assert len(legacy_errors) > 0
-        
-        # Check error content
-        legacy_error = legacy_errors[0]
-        assert 'handle_generated_end' in legacy_error.get('sourceHandle', '')
-        # Check for legacy handle mention (case-insensitive)
-        error_msg = legacy_error.get('error_message', '')
-        assert 'legacy handle' in error_msg.lower()
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end") as exc:
+            build(graph_json, message="test")
+        issue = next(e for e in exc.value.errors if e["code"] == "UNKNOWN_PORT")
+        assert "handle_generated_end" in issue["message"]
 
     def test_build_rejects_parser_to_end_with_legacy_handle(self):
         """Graph with legacy handle_generated_end from parser should fail validation."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'parser', 'type': 'parser', 'data': {'text': 'test'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'parser', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_parser_input_0'},
+                {'source': 'input', 'target': 'parser', 'sourceHandle': 'message', 'targetHandle': 'handle_parser_input_0'},
                 # Legacy handle - should be rejected
-                {'source': 'parser', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'source': 'parser', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        
-        # Graph should have validation errors
-        assert hasattr(graph, '_validation_errors')
-        assert graph._validation_errors is not None
-        
-        # Find the legacy handle error
-        legacy_errors = [
-            e for e in graph._validation_errors
-            if e.get('type') == 'LegacyHandleRejected'
-        ]
-        assert len(legacy_errors) > 0
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end") as exc:
+            build(graph_json, message="test")
+        issue = next(e for e in exc.value.errors if e["code"] == "UNKNOWN_PORT")
+        assert "handle_generated_end" in issue["message"]
 
     def test_build_rejects_send_message_with_legacy_handle(self):
         """Graph with legacy handle_generated_end from send_message should fail."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'send', 'type': 'send_message', 'data': {'message': 'test'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'send', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_send_extra'},
+                {'source': 'input', 'target': 'send', 'sourceHandle': 'message', 'targetHandle': 'extra'},
                 # Legacy handle - should be rejected
-                {'source': 'send', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'source': 'send', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        
-        # Graph should have validation errors
-        assert hasattr(graph, '_validation_errors')
-        assert graph._validation_errors is not None
-        
-        # Find the legacy handle error
-        legacy_errors = [
-            e for e in graph._validation_errors
-            if e.get('type') == 'LegacyHandleRejected'
-        ]
-        assert len(legacy_errors) > 0
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end") as exc:
+            build(graph_json, message="test")
+        issue = next(e for e in exc.value.errors if e["code"] == "UNKNOWN_PORT")
+        assert "handle_generated_end" in issue["message"]
 
 
 class TestBuildAcceptsCanonicalHandles:
@@ -306,6 +280,7 @@ class TestBuildAcceptsCanonicalHandles:
     def test_build_accepts_llm_to_end_with_canonical_handle(self):
         """Graph with canonical handle_generated_content from LLM should pass."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test', 'api_info': {'api_key': 'test-only'}}},
@@ -313,10 +288,10 @@ class TestBuildAcceptsCanonicalHandles:
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
                 # Canonical handle - should be accepted
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
             ]
         }
         
@@ -332,15 +307,16 @@ class TestBuildAcceptsCanonicalHandles:
     def test_build_accepts_parser_with_canonical_handle(self):
         """Graph with canonical handle_parser_output should pass."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'parser', 'type': 'parser', 'data': {'text': 'test'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'parser', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_parser_input_0'},
+                {'source': 'input', 'target': 'parser', 'sourceHandle': 'message', 'targetHandle': 'handle_parser_input_0'},
                 # Canonical handle - should be accepted
-                {'source': 'parser', 'target': 'end', 'sourceHandle': 'handle_parser_output', 'targetHandle': 'handle_flow_input'},
+                {'source': 'parser', 'target': 'end', 'sourceHandle': 'text', 'targetHandle': 'input'},
             ]
         }
         
@@ -356,15 +332,16 @@ class TestBuildAcceptsCanonicalHandles:
     def test_build_accepts_send_message_with_canonical_handle(self):
         """Graph with canonical handle_message_output should pass."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'send', 'type': 'send_message', 'data': {'message': 'test'}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'send', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_send_extra'},
+                {'source': 'input', 'target': 'send', 'sourceHandle': 'message', 'targetHandle': 'extra'},
                 # Canonical handle - should be accepted
-                {'source': 'send', 'target': 'end', 'sourceHandle': 'handle_message_output', 'targetHandle': 'handle_flow_input'},
+                {'source': 'send', 'target': 'end', 'sourceHandle': 'message', 'targetHandle': 'input'},
             ]
         }
         
@@ -380,6 +357,7 @@ class TestBuildAcceptsCanonicalHandles:
     def test_build_accepts_dynamic_tool_handles(self):
         """Graph with dynamic tool handles should pass."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'client', 'type': 'client', 'data': {'engine': 'openai', 'model': 'test', 'api_info': {'api_key': 'test-only'}}},
@@ -387,10 +365,10 @@ class TestBuildAcceptsCanonicalHandles:
                 {'id': 'llm', 'type': 'llm', 'data': {}},
             ],
             'edges': [
-                {'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-                {'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
+                {'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+                {'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
                 # Dynamic tool handle - should be accepted
-                {'source': 'python', 'target': 'llm', 'sourceHandle': 'handle-tool-definition', 'targetHandle': 'handle-tool-definition-0'},
+                {'source': 'python', 'target': 'llm', 'sourceHandle': 'tool', 'targetHandle': 'tools'},
             ]
         }
         
@@ -407,47 +385,42 @@ class TestBuildAcceptsCanonicalHandles:
 class TestErrorMessagesAlignWithContract:
     """Test error messages align with JSON_CONTRACT.md documentation."""
 
-    def test_legacy_error_suggests_documentation(self):
+    def test_unknown_port_suggests_available_outputs(self):
         """Legacy handle error should suggest JSON_CONTRACT.md."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        legacy_errors = [
-            e for e in (getattr(graph, '_validation_errors', None) or [])
-            if e.get('type') == 'LegacyHandleRejected'
-        ]
-        
-        assert len(legacy_errors) == 1
-        suggestion = legacy_errors[0].get('suggestion', '')
-        assert 'JSON_CONTRACT.md' in suggestion or 'canonical handles' in suggestion.lower()
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end") as exc:
+            build(graph_json, message="test")
+        issue = next(e for e in exc.value.errors if e["code"] == "UNKNOWN_PORT")
+        assert "handle_generated_end" in issue["message"]
+        assert "content" in issue["message"] and "tool_calls" in issue["message"]
 
     def test_error_includes_node_type(self):
         """Error should include node type for debugging."""
         graph_json = {
+            'schema_version': 2,
             'nodes': [
                 {'id': 'input', 'type': 'user_input', 'data': {}},
                 {'id': 'llm', 'type': 'llm', 'data': {}},
                 {'id': 'end', 'type': 'end', 'data': {}},
             ],
             'edges': [
-                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'handle_flow_input'},
+                {'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_end', 'targetHandle': 'input'},
             ]
         }
         
-        graph = build(graph_json, message="test")
-        legacy_errors = [
-            e for e in (getattr(graph, '_validation_errors', None) or [])
-            if e.get('type') == 'LegacyHandleRejected'
-        ]
-        
-        assert len(legacy_errors) == 1
-        assert legacy_errors[0]['node_type'] == ModelAgentFlowTypesModel.LLM
+        with pytest.raises(GraphValidationError, match="UNKNOWN_PORT.*handle_generated_end") as exc:
+            build(graph_json, message="test")
+        issue = next(e for e in exc.value.errors if e["code"] == "UNKNOWN_PORT")
+        assert "handle_generated_end" in issue["message"]
+        assert "llm node" in issue["message"]

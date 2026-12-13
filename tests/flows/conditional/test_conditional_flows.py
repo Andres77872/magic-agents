@@ -14,19 +14,20 @@ from magic_agents.hooks import RuntimeConfig
 from tests.support import RecordingHook, debug_errors
 
 FLOW = {
+    "schema_version": 2,
     "type": "chat",
     "edges": [
-        {"id": "e1", "source": "user-input", "target": "cond", "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
-        {"id": "e2", "source": "cond", "target": "send-msg", "sourceHandle": "empty", "targetHandle": "handle_send_extra"},
-        {"id": "e3", "source": "cond", "target": "llm-node", "sourceHandle": "not_empty", "targetHandle": "handle_user_message"},
-        {"id": "e4", "source": "client-node", "target": "llm-node", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-        {"id": "e5", "source": "send-msg", "target": "end-node", "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
-        {"id": "e6", "source": "llm-node", "target": "end-node", "sourceHandle": "handle_generated_content", "targetHandle": "handle_flow_input"},
+        {"id": "e1", "source": "user-input", "target": "cond", "sourceHandle": "message", "targetHandle": "input"},
+        {"id": "e2", "source": "cond", "target": "send-msg", "sourceHandle": "empty", "targetHandle": "extra"},
+        {"id": "e3", "source": "cond", "target": "llm-node", "sourceHandle": "not_empty", "targetHandle": "message"},
+        {"id": "e4", "source": "client-node", "target": "llm-node", "sourceHandle": "client", "targetHandle": "client"},
+        {"id": "e5", "source": "send-msg", "target": "end-node", "sourceHandle": "message", "targetHandle": "input"},
+        {"id": "e6", "source": "llm-node", "target": "end-node", "sourceHandle": "content", "targetHandle": "input"},
     ],
     "nodes": [
         {"id": "user-input", "type": "user_input"},
         {"id": "cond", "type": "conditional", "data": {"condition": "{{ 'not_empty' if value|default('')|trim else 'empty' }}"}},
-        {"id": "send-msg", "type": "send_message", "data": {"message": "", "json_extras": "Input is empty"}},
+        {"id": "send-msg", "type": "send_message", "data": {"message": "Input is empty"}},
         {"id": "client-node", "type": "client", "data": {"engine": "openai", "model": "gpt-4o-mini"}},
         {"id": "llm-node", "type": "llm", "data": {"stream": False, "max_tokens": 5}},
         {"id": "end-node", "type": "end"},

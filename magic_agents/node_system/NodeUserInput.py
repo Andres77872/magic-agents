@@ -11,15 +11,13 @@ logger = logging.getLogger(__name__)
 
 class NodeUserInput(Node):
     """
-    UserInput node - output handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
-    
+    UserInput node.
+
     Session management aligned with backend thread persistence contract:
     - Uses external session_id from configuration (no ephemeral UUID generation)
     - Reuses chat_log.id_chat from backend response if available
-    - Backend auto-creates thread when session_required=True and no session exists
     """
-    # Default output handle names - can be overridden by JSON data.handles
+    # Default output handle names
     DEFAULT_OUTPUT_USER_MESSAGE = 'handle_user_message'
     DEFAULT_OUTPUT_USER_FILES = 'handle_user_files'
     DEFAULT_OUTPUT_USER_IMAGES = 'handle_user_images'
@@ -49,9 +47,8 @@ class NodeUserInput(Node):
         
         # Session configuration from validated model
         self._session_id = data.session_id
-        self._session_required = data.session_required
         
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.HANDLER_USER_MESSAGE = handles.get('user_message', handles.get('message', self.DEFAULT_OUTPUT_USER_MESSAGE))
         self.HANDLER_USER_FILES = handles.get('user_files', handles.get('files', self.DEFAULT_OUTPUT_USER_FILES))
@@ -66,9 +63,8 @@ class NodeUserInput(Node):
         Session handling:
         - If session_id configured: use it (thread reuse)
         - If chat_log.id_chat exists: use it (backend-provided)
-        - If session_required and no session: backend auto-creates (no frontend generation)
-        - If no session required: proceed without session (backward compatible)
-        
+        - Otherwise the request determines session creation.
+
         Args:
             chat_log: ModelAgentRunLog with id_chat for session context
         """
@@ -83,16 +79,7 @@ class NodeUserInput(Node):
         elif chat_log.id_chat:
             # Reuse existing session from backend response
             logger.debug("NodeUserInput:%s reusing backend session_id=%s", self.node_id, chat_log.id_chat)
-        elif self._session_required:
-            # Backend will auto-create thread when session_required=True
-            # No frontend UUID generation - backend is authoritative
-            logger.debug("NodeUserInput:%s session_required=True, backend will auto-create thread", self.node_id)
-            # Note: chat_log.id_chat may remain None here; backend creates thread on first turn
-        else:
-            # No session requirement - backward compatible path
-            # chat_log.id_chat remains as-is (may be None or externally provided)
-            logger.debug("NodeUserInput:%s no session required, proceeding without persistence", self.node_id)
-        
+
         # Thread ID handling (same logic as session_id)
         if self._session_id and not chat_log.id_thread:
             chat_log.id_thread = self._session_id  # Use same ID for thread context
@@ -125,7 +112,6 @@ class NodeUserInput(Node):
         
         # Capture session configuration
         state['session_id'] = self._session_id
-        state['session_required'] = self._session_required
         
         return state
 
@@ -160,7 +146,6 @@ register_node(NodeDefinition(
                           name='value', type_field='port'),
                  )),
     ),
-    field_aliases={'content': 'text', 'message': 'text'},
-    # build() sets images, value and history_messages from the request; template was never read.
-    v1_only_fields=('images', 'template', 'value', 'history_messages'),
+    # build() sets images, value and history_messages from the request.
+    internal_fields=('images', 'value', 'history_messages'),
 ))

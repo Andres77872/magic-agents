@@ -55,6 +55,7 @@ def extract_streamed_content(item):
 def _simple_inner_graph() -> dict:
     """Trivial inner graph: user_input → text → end."""
     return {
+        "schema_version": 2,
         "type": "graph",
         "debug": False,
         "nodes": [
@@ -64,9 +65,9 @@ def _simple_inner_graph() -> dict:
         ],
         "edges": [
             {"id": "ie1", "source": "inner_input", "target": "inner_text",
-             "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+             "sourceHandle": "message", "targetHandle": "input"},
             {"id": "ie2", "source": "inner_text", "target": "inner_end",
-             "sourceHandle": "handle_text_output", "targetHandle": "handle_flow_input"},
+             "sourceHandle": "text", "targetHandle": "input"},
         ],
     }
 
@@ -74,22 +75,23 @@ def _simple_inner_graph() -> dict:
 def _outer_graph_with_inner(inner_graph: dict, inner_id: str = "inner") -> dict:
     """Outer graph: user_input → NodeInner → send → end."""
     return {
+        "schema_version": 2,
         "type": "graph",
         "debug": True,
         "nodes": [
             {"id": "input", "type": "user_input"},
-            {"id": inner_id, "type": "inner", "data": {"magic_flow": inner_graph}},
+            {"id": inner_id, "type": "inner", "data": {"forward_streams": True, "flow": inner_graph}},
             {"id": "send", "type": "send_message",
-             "data": {"message": "", "json_extras": "OUTER_OK"}},
+             "data": {"message": "OUTER_OK"}},
             {"id": "end", "type": "end"},
         ],
         "edges": [
             {"id": "e1", "source": "input", "target": inner_id,
-             "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
+             "sourceHandle": "message", "targetHandle": "input"},
             {"id": "e2", "source": inner_id, "target": "send",
-             "sourceHandle": "handle_execution_content", "targetHandle": "handle_send_extra"},
+             "sourceHandle": "content", "targetHandle": "extra"},
             {"id": "e3", "source": "send", "target": "end",
-             "sourceHandle": "handle_message_output", "targetHandle": "handle_flow_input"},
+             "sourceHandle": "message", "targetHandle": "input"},
         ],
     }
 

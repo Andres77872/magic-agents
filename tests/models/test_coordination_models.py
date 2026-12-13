@@ -5,26 +5,30 @@ from pydantic import ValidationError
 
 from magic_agents.models.coordination import CoordinationLimits, CoordinationPolicy, MessagingConfig
 from magic_agents.util.coordination_validation import (
-    CoordinationValidationError, normalize_definition, require_valid_coordination,
+    CoordinationValidationError, require_valid_coordination,
     validate_coordination_definition,
 )
 
 
 def graph():
     return {
+        "schema_version": 2,
         "type": "graph",
         "coordination": {"enabled": True, "allowedParticipants": ["research", "images"]},
         "nodes": [
             {"id": "input", "type": "text", "data": {"text": "prompt"}},
             {"id": "a", "type": "llm", "data": {"messaging": {"enabled": True, "role": "research", "peers": ["images"]}}},
             {"id": "b", "type": "llm", "data": {"messaging": {"enabled": True, "role": "images", "peers": ["research"]}}},
-            {"id": "join", "type": "parser", "data": {"template": "done"}},
+            {"id": "model", "type": "client", "data": {"model": "fake", "engine": "openai"}},
+            {"id": "join", "type": "parser", "data": {"text": "done"}},
         ],
         "edges": [
-            {"id": "ia", "source": "input", "target": "a", "sourceHandle": "handle-text", "targetHandle": "handle_user_message"},
-            {"id": "ib", "source": "input", "target": "b", "sourceHandle": "handle-text", "targetHandle": "handle_user_message"},
-            {"id": "aj", "source": "a", "target": "join", "sourceHandle": "handle_generated_content", "targetHandle": "research"},
-            {"id": "bj", "source": "b", "target": "join", "sourceHandle": "handle_generated_content", "targetHandle": "images"},
+            {"id": "ca", "source": "model", "sourceHandle": "client", "target": "a", "targetHandle": "client"},
+            {"id": "cb", "source": "model", "sourceHandle": "client", "target": "b", "targetHandle": "client"},
+            {"id": "ia", "source": "input", "target": "a", "sourceHandle": "text", "targetHandle": "message"},
+            {"id": "ib", "source": "input", "target": "b", "sourceHandle": "text", "targetHandle": "message"},
+            {"id": "aj", "source": "a", "target": "join", "sourceHandle": "content", "targetHandle": "research"},
+            {"id": "bj", "source": "b", "target": "join", "sourceHandle": "content", "targetHandle": "images"},
         ],
     }
 
@@ -121,9 +125,9 @@ def test_editor_draft_references_are_not_silently_stripped(marker):
 
 
 def test_nested_scopes_with_reused_roles_are_independent():
-    assert validate_coordination_definition({"nodes": [
-        {"id": "left", "type": "inner", "data": {"magic_flow": graph()}},
-        {"id": "right", "type": "inner", "data": {"magic_flow": graph()}},
+    assert validate_coordination_definition({"schema_version": 2, "nodes": [
+        {"id": "left", "type": "inner", "data": {"forward_streams": True, "flow": graph()}},
+        {"id": "right", "type": "inner", "data": {"forward_streams": True, "flow": graph()}},
     ], "edges": []}) == []
 
 
@@ -137,11 +141,9 @@ def test_unproven_participant_compositions_fail_before_advertising_peer(kind):
     assert exc.value.code == "unsupported_coordination_topology"
 
 
-def test_wrapper_preserves_policy_and_rejects_conflicting_authority():
-    definition = graph()
-    assert normalize_definition({"content": definition}) == definition
+def test_wrapped_policies_are_refused():
     with pytest.raises(CoordinationValidationError):
-        normalize_definition({"content": definition, "coordination": {"enabled": False}})
+        require_valid_coordination({"content": graph()})
 
 
 def test_authored_node_map_is_rejected_before_runtime_build():
@@ -165,7 +167,7 @@ def test_invalid_admission_is_not_a_successful_empty_bus(mutation):
 def test_build_retains_coordination_and_runtime_refuses_unavailable_service():
     from magic_agents.agt_flow import build
     from magic_agents.util.coordination_capabilities import require_runtime_coordination
-    built = build({"content": graph()}, "test")
+    built = build(graph(), "test")
     assert built.coordination.allowed_participants == ["research", "images"]
     assert built.nodes["a"].messaging.role == "research"
     with pytest.raises(CoordinationValidationError, match="unsupported_coordination_capability"):

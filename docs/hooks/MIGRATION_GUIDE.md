@@ -44,27 +44,14 @@ The factory:
 
 ---
 
-## 2. `hook_type` → `hook_node_id` in EdgeHookConfig
+## 2. Edge hook bindings
 
-**Status**: ⚠️ Deprecated.
-
-**Evidence**: `EdgeNodeModel.py` — `hook_type` field marked `deprecated=True`. Warning emitted at `EdgeNodeModel.py`.
-
-### Before (deprecated)
-
-```python
-EdgeHookConfig(hook_type="my_custom_type", enabled=True)
-```
-
-### After
+Supply the hook node ID in `edges[].hooks.hook_node_id`. An edge binding
+containing `hook_type` is invalid.
 
 ```python
 EdgeHookConfig(hook_node_id="my-hook-node", enabled=True)
 ```
-
-Edge hook dispatch is determined **solely by `hook_node_id`**. The `hook_type` field is ignored at dispatch time.
-
----
 
 ## 3. Node-specific `HookContext` subclasses (removed)
 

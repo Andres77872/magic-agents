@@ -8,13 +8,7 @@ import re
 from jinja2 import Environment, TemplateSyntaxError
 
 
-_FIELDS = {
-    "url": "endpoint",
-    "headers": None,
-    "params": "query",
-    "data": "body",
-    "json_data": "json_body",
-}
+_FIELDS = ('url', 'headers', 'params', 'data', 'json_data')
 _SAFE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
 
 
@@ -50,12 +44,8 @@ def validate_fetch_templates(nodes):
             continue
         data = node.get("data")
         data = data if isinstance(data, dict) else node
-        for field, alias in _FIELDS.items():
-            selected = field
-            value = data.get(field)
-            if value is None and alias is not None:
-                selected, value = alias, data.get(alias)
-            check(value, selected, node.get("id"))
+        for field in _FIELDS:
+            check(data.get(field), field, node.get("id"))
         parameters = data.get("tool_parameters")
         if isinstance(parameters, dict):
             for key, value in parameters.items():

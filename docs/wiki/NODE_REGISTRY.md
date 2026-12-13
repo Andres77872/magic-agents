@@ -10,7 +10,7 @@ in `magic_agents/node_system/__init__.py`) and registers when
 Each port has two names. `name` is its name in graph JSON version 2 (short,
 lower snake_case, unique per node, direction and mode): edges, the catalog and
 error messages use it. `handle` is the name the node class uses internally
-(and version 1 graphs used on edges); `build()` translates `name` to `handle`
+and `build()` translates `name` to `handle`
 at the boundary. See [GRAPH_FORMAT_V2.md](GRAPH_FORMAT_V2.md) for the table of
 port names.
 
@@ -20,13 +20,12 @@ port names.
 | --- | --- |
 | `spec.validate_spec()` (run by `build()`) | Known types, the version 2 fields of `data` (`v2_fields()`, then the config model), the ports of each edge end in the node's current mode (`v2_port()`, including the ports `derive_ports` derives from the node's config), port type compatibility, `required` and `cardinality`. Every failure is a blocking `GraphValidationError` entry. |
 | `spec.lower_spec()` (run by `build()`) | Each version 2 port name becomes the port's `handle` (`Port.resolve()`); the llm `tools` input becomes numbered slots of its internal tool family. |
-| `spec.migrate_v1_to_v2()` | Version 1 handles (read through `data.handles` and `rename`) become port names; `field_aliases` collapse; `v1_only_fields` with no effect are dropped. |
 | `agt_flow.create_node()` | The definition of the node's type builds the node: `data` is validated with the config model and the internal `data.handles` goes to the constructor. |
 | `ModelAgentFlowTypesModel` | Its constants (`LLM`, `TOOL`, ...) are read from the registry: `constant_name` is the type in upper case unless the definition sets `constant` (`node_tool` uses `TOOL`). |
-| `spec.tools` / `agt_flow._assign_tool_handles()` | Tool providers are the types with a `TOOL` output; the source handle is that output; generated slot names come from the llm's internal tool port family. |
+| `spec.lower` | Resolves named ports and numbers each tool connection to the LLM in edge order. |
 | `util/handle_registry.py` | `CANONICAL_OUTPUT_HANDLES`, `CANONICAL_INPUT_HANDLES`, `PORT_CARDINALITY` and `DYNAMIC_HANDLE_PATTERNS` are read-only views computed from the declared ports (all modes); family prefixes, the derived `inner` ones included (`handle-inner-input-`, `handle-inner-output-`), are dynamic patterns. `get_port_cardinality()` also reads a built node's `collected_inputs` (an `inner` node's `TOOL` inputs: `many`, `collect`). |
 | `util/lifecycle_hook_validation.py` | Which types a lifecycle Hook may target (`hook_target`), how a child call may target them (`child_call`), input renames (`Port.rename`), execution settings (`Port.setting`) and resources (`MODEL` inputs). |
-| `build()` contract report | For a version 1 graph built through the bridge, a `PORT_TYPE_MISMATCH` warning for each edge whose source port type the target port does not accept (a version 2 graph with a mismatch does not build). |
+| `build()` contract report | Diagnostics for the lowered graph. A port type mismatch in the authored graph blocks the build. |
 | `catalog()` / `python -m magic_agents.registry` | The JSON catalog for editors and graph-designing agents. |
 
 ## A definition
@@ -65,28 +64,25 @@ register_node(NodeDefinition(
 | `modes` | `NodeMode(name, when, ...)`: a shape the node takes when its config matches a JSON condition (`field_equals`, `field_in`, `field_truthy`, `field_nonblank`, `all_of`, `any_of`, `not_`). The first matching mode replaces the port groups it declares. |
 | `constant` | Name on `ModelAgentFlowTypesModel` when it is not `type.upper()`. |
 | `hook_target`, `child_call` | Lifecycle Hooks: whether a Hook may target the node, and whether a child call may run it through its data inputs (`data`), never (`resource`), or only inside an Inner Flow (`orchestration`). |
-| `field_aliases` | Version 1 field aliases, `{alias: version 2 field}` (`client`: `provider` → `engine`). The migrator collapses them; a version 2 graph may not use them. |
-| `v1_only_fields` | Config-model fields a version 2 graph may not set: `build()` fills them, or they have no effect (user_input `value`, chat `message`, hook `hook_type`...). |
+| `internal_fields` | Config-model fields supplied by the runtime and excluded from authored JSON. |
 | `extra_data` | Whether `data.extra_data` (provider options) applies; only `client` and `llm` set it. |
 
 Version 2 helpers on a definition: `ports_for(data)` (the `PortView` of the
 node's current mode, after `derive_ports`), `v2_ports(data)` (the ports in the node's
-current mode, without version 1 aliases and internal families),
+current mode, excluding internal families),
 `v2_port(name, direction, data)` (the port or family an edge end lands on),
 `v2_fields()` and `v2_config_schema()` (the `data` fields a version 2 graph may set).
 
 `Port` fields: `name` (version 2 name; derived from `rename` or `handle`
 when omitted), `handle` (internal name), `port` (type), `type_field` (a config
 field whose value is the port's type: a named input's `port`, a parser's
-`port` for its `text` output), `v2` (`False`
-for a declaration that only version 1 graphs use, such as an alias output), `required`,
+`port` for its `text` output), `required`,
 `cardinality` (`'one'`: one value per run, several edges only from exclusive
 routes; `'many'`: every edge; every built-in input declares one; `None` is
 read as `'one'`), `merge_policy` (for `'many'`), `stream` (chunks go to the run's stream, not over
 edges: an llm's `stream` as `content` events, its `reasoning_stream` as
-`reasoning` events), `rename` (the `data.handles` keys the node reads, in order), `setting`
-(the config field an input overrides at run time) and `alias_of` (another name
-for an output; build reroutes it).
+`reasoning` events), `rename` (constructor keys used for internal handles)
+and `setting` (the config field an input overrides at runtime).
 
 ## Port types
 
@@ -166,8 +162,7 @@ content and `catalog_hash`, not the version),
 `catalog_hash` (SHA-256 of the content), the port types, the coercions, the
 categories and one entry per node type in category order, then by type, with
 its ports, families, modes and config JSON Schema, all in version 2 terms:
-internal handles, internal families, version 1 alias outputs and version 1
-fields are not listed. A derived family is listed with `derived_from` (the
+It omits internal handles, families and settings. A derived family is listed with `derived_from` (the
 config field its ports come from) and `open: false`: an editor reads the
 ports of such a node from the graph it holds (for `inner`, the subgraph's
 `graph_interface`), not from the catalog.
@@ -177,9 +172,7 @@ ports of such a node from the graph it holds (for `inner`, the subgraph's
 - `handle_registry.is_valid_source_handle()` / `is_valid_target_handle()` keep
   their `conditional` and `void` special cases. Deriving them from open port
   families would also change the answers for `parser` and `python_exec`.
-- `_assign_tool_handles()` keeps its own `python_exec` rule (skip when
-  `tool_mode` is `false`, or when `code` is set and `tool_mode` is not `true`),
-  which is stricter than the node's runtime mode rule.
+- `spec.lower` maps tool connections to internal slots after the registry resolves the active node mode.
 - `build()` still names `user_input`, `chat`, `llm`, `end`, `memory` and `void`
   where it injects the message, history, END edges, dependencies and the sink.
 - Lifecycle validation keeps the rule that a Hook may not control a

@@ -17,64 +17,63 @@ from magic_agents.execution.event_dispatcher import GraphEventDispatcher
 MINIMAL_TEXT_TO_CHAT_GRAPH = {
     "type": "graph",
     "debug": True,
-    "content": {
-        "nodes": [
-            {
-                "id": "user_input_node",
-                "type": "user_input",
-                "position": {"x": 0, "y": 0},
-                "data": {}
-            },
-            {
-                "id": "text_node",
-                "type": "text",
-                "position": {"x": 100, "y": 0},
-                "data": {"text": "Always respond in French"}
-            },
-            {
-                "id": "chat_node",
-                "type": "chat",
-                "position": {"x": 200, "y": 0},
-                "data": {"memory": {}}
-            },
-            {
-                "id": "end_node",
-                "type": "end",
-                "position": {"x": 300, "y": 0},
-                "data": {}
-            }
-        ],
-        "edges": [
-            {
-                "id": "edge1",
-                "source": "user_input_node",
-                "target": "chat_node",
-                "sourceHandle": "handle_user_message",
-                "targetHandle": "handle_user_message"
-            },
-            {
-                "id": "edge2",
-                "source": "user_input_node",
-                "target": "chat_node",
-                "sourceHandle": "handle_user_images",
-                "targetHandle": "handle_user_images"
-            },
-            {
-                "id": "edge3",
-                "source": "text_node",
-                "target": "chat_node",
-                "sourceHandle": "handle_text_output",
-                "targetHandle": "handle-system-context"
-            },
-            {
-                "id": "edge4",
-                "source": "chat_node",
-                "target": "end_node",
-                "sourceHandle": "handle_chat_output",
-                "targetHandle": "handle_generated_end"
-            }
-        ]
-    }
+    "schema_version": 2,
+    "nodes": [
+        {
+            "id": "user_input_node",
+            "type": "user_input",
+            "ui": {"position": {"x": 0, "y": 0}},
+            "data": {}
+        },
+        {
+            "id": "text_node",
+            "type": "text",
+            "ui": {"position": {"x": 100, "y": 0}},
+            "data": {"text": "Always respond in French"}
+        },
+        {
+            "id": "chat_node",
+            "type": "chat",
+            "ui": {"position": {"x": 200, "y": 0}},
+            "data": {}
+        },
+        {
+            "id": "end_node",
+            "type": "end",
+            "ui": {"position": {"x": 300, "y": 0}},
+            "data": {}
+        }
+    ],
+    "edges": [
+        {
+            "id": "edge1",
+            "source": "user_input_node",
+            "target": "chat_node",
+            "sourceHandle": "message",
+            "targetHandle": "message"
+        },
+        {
+            "id": "edge2",
+            "source": "user_input_node",
+            "target": "chat_node",
+            "sourceHandle": "images",
+            "targetHandle": "images"
+        },
+        {
+            "id": "edge3",
+            "source": "text_node",
+            "target": "chat_node",
+            "sourceHandle": "text",
+            "targetHandle": "system"
+        },
+        {
+            "id": "edge4",
+            "source": "chat_node",
+            "target": "end_node",
+            "sourceHandle": "chat",
+            "targetHandle": "input"
+        }
+    ]
 }
 
 

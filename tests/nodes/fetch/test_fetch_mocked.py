@@ -37,7 +37,7 @@ class TestFetchMockedHTTP:
         return mock_session
 
     @pytest.mark.asyncio
-    async def test_fetch_body_alias_supports_env_placeholders(self, monkeypatch):
+    async def test_fetch_data_supports_env_placeholders(self, monkeypatch):
         """Fetch body alias maps to data and resolves env placeholders."""
         monkeypatch.setenv("API_TOKEN", "body-secret")
         mock_response_data = {"ok": True}
@@ -47,12 +47,12 @@ class TestFetchMockedHTTP:
             data=FetchNodeModel(
                 url="https://api.example.com/items",
                 method="POST",
-                body={
+                data={
                     "token": "{{env.API_TOKEN}}",
                     "query": "{{ handle_fetch_input }}",
                 },
             ),
-            node_id="fetch_body_alias",
+            node_id="fetch_data",
             debug=False,
         )
         fetch_node.inputs["handle_fetch_input"] = "widget"
@@ -67,4 +67,3 @@ class TestFetchMockedHTTP:
             "token": "body-secret",
             "query": "widget",
         }
-

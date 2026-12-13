@@ -66,7 +66,7 @@ class Nested(Value):
 
 
 def config(store):
-    raw = {'nodes': [{'id': 'a'}, {'id': 'b'}], 'edges': []}
+    raw = {'schema_version': 2, 'nodes': [{'id': 'a'}, {'id': 'b'}], 'edges': []}
     snapshot = ExecutionSnapshot(identity=ExecutionIdentity(run_id='existing-run',
         root_execution_id='existing-root', conversation_id=None), graph_definition=raw,
         graph_digest=hashlib.sha256(canonical_bytes(raw)).hexdigest(),

@@ -43,8 +43,7 @@ def systems_first(messages: list[Any]) -> list[Any]:
 
 class NodeChat(Node):
     """
-    Chat node - handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    Chat node.
 
     The request it assembles, in order (``systems_first``):
     1. System messages: the system input, then those of the history and the runtime
@@ -53,7 +52,7 @@ class NodeChat(Node):
        messages input: APPEND or REPLACE based on mode), then the other custom_messages
     3. The current turn: its files, then the user message (with its images)
     """
-    # Default handle names - can be overridden by JSON data.handles
+    # Default handle names
     DEFAULT_INPUT_SYSTEM_CONTEXT = 'handle-system-context'
     DEFAULT_INPUT_USER_MESSAGE = 'handle_user_message'
     DEFAULT_INPUT_MESSAGES = 'handle_messages'
@@ -83,7 +82,6 @@ class NodeChat(Node):
         
         # Session configuration from validated model
         self._session_id = data.session_id
-        self._session_required = data.session_required
         self._messages_append_mode = data.messages_append_mode
         self._custom_messages = data.custom_messages or []
         
@@ -91,32 +89,9 @@ class NodeChat(Node):
         # Backend prepares persisted + runtime history and passes via build()
         self._history_messages = data.history_messages or []
         
-        # Legacy fields (backward compatibility)
-        self._memory = data.memory or {}
-        if 'stm' in self._memory:
-            logger.warning(
-                "NodeChat:%s: 'memory.stm' is deprecated and ignored. "
-                "Use 'max_messages' instead.", self.node_id
-            )
-
-        # STM windowing fields
         self._max_messages = data.max_messages
         self._truncation_strategy = data.truncation_strategy
-
-        # Resolve max_input_tokens with precedence (C2):
-        # 1. New first-class field
-        # 2. Legacy memory dict fallback + deprecation warning
-        # 3. None
-        if data.max_input_tokens is not None:
-            self._max_input_tokens = data.max_input_tokens
-        elif data.memory and 'max_input_tokens' in data.memory:
-            self._max_input_tokens = data.memory['max_input_tokens']
-            logger.warning(
-                "NodeChat:%s: 'memory.max_input_tokens' is deprecated. "
-                "Use 'max_input_tokens' directly.", self.node_id
-            )
-        else:
-            self._max_input_tokens = None
+        self._max_input_tokens = data.max_input_tokens
 
         # Handle name overrides from validated model
         handles = handles if handles is not None else (data.handles or {})
@@ -158,13 +133,11 @@ class NodeChat(Node):
         return [value]
 
     @staticmethod
-    def _normalize_image_reference(value: Any) -> str | bytes | list[str | bytes]:
+    def _normalize_image_reference(value: Any) -> str | bytes:
         """Return a provider-compatible image reference from common envelopes."""
         if isinstance(value, (str, bytes)):
             return value
-        if isinstance(value, list) and all(isinstance(item, (str, bytes)) for item in value):
-            return value
-        if isinstance(value, dict):
+        if isinstance(value, dict) and not any(key in value for key in ('text', 'content', 'message')):
             image_url = value.get("image_url")
             if isinstance(image_url, dict):
                 image_url = image_url.get("url")
@@ -172,41 +145,9 @@ class NodeChat(Node):
             if isinstance(reference, (str, bytes)):
                 return reference
         raise ValueError(
-            "Image entries must be strings, bytes, lists of image references, "
+            "Image entries must be strings, bytes, "
             "or mappings containing url/image/image_url."
         )
-
-    @classmethod
-    def _normalize_file_descriptors(
-        cls,
-        values: list[Any],
-    ) -> list[tuple[str, str | bytes | list[str | bytes] | None]]:
-        """Normalize file inputs already converted to prompt text and optional images.
-
-        Keep established ``[text, image]`` pairs and equivalent mappings
-        (``text``/``content`` with optional image/url) working alongside real
-        raw-file descriptors processed by ``ChatAttachmentProcessor``.
-        """
-        descriptors: list[tuple[str, str | bytes | list[str | bytes] | None]] = []
-        for index, value in enumerate(values):
-            text: Any
-            image: Any = None
-            if isinstance(value, (list, tuple)) and len(value) == 2:
-                text, image = value
-            elif isinstance(value, dict):
-                text = value.get("content", value.get("text", value.get("message")))
-                image = value.get("image", value.get("url", value.get("image_url")))
-            else:
-                raise ValueError(
-                    f"File entry {index} must be a [text, image] pair or a mapping "
-                    "with text/content and an optional image/url."
-                )
-
-            if not isinstance(text, str) or not text:
-                raise ValueError(f"File entry {index} requires non-empty text/content.")
-            normalized_image = None if image is None else cls._normalize_image_reference(image)
-            descriptors.append((text, normalized_image))
-        return descriptors
 
     async def prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Inject file inputs into provider messages; keep caller history unmodified.
@@ -229,51 +170,26 @@ class NodeChat(Node):
                 if message.get('role') != 'user':
                     raise ValueError('File and image attachments must belong to a user message.')
                 for value in files:
-                    if isinstance(value, dict) and (any(key in value for key in ('data', 'mime_type'))
-                            or ('name' in value and not any(key in value for key in ('text', 'content', 'message')))):
-                        file_text = await self._attachment_processor.parse_file(value)
-                        prepared.append({'role': 'user', 'content': file_text})
-                    else:
-                        # Preserve previously extracted [text, image] inputs.
-                        file_text, file_image = self._normalize_file_descriptors([value])[0]
-                        temporary = ModelChat()
-                        temporary.add_user_message(file_text, file_image)
-                        prepared.extend(temporary.messages)
+                    file_text = await self._attachment_processor.parse_file(value)
+                    prepared.append({'role': 'user', 'content': file_text})
                 content = message.get('content', '')
                 if images:
-                    pair_like = [
-                        isinstance(item, (list, tuple, dict))
-                        and not (isinstance(item, dict)
-                                 and any(key in item for key in ('url', 'image', 'image_url'))
-                                 and not any(key in item for key in ('text', 'content', 'message')))
-                        for item in images
-                    ]
-                    if any(pair_like) and not all(pair_like):
-                        raise ValueError('Image entries must not mix image references with legacy file descriptors.')
-                    if all(pair_like):
-                        for file_text, file_image in self._normalize_file_descriptors(images):
-                            temporary = ModelChat()
-                            temporary.add_user_message(file_text, file_image)
-                            prepared.extend(temporary.messages)
-                        if content:
-                            prepared.append(message)
+                    normalized_images = [self._normalize_image_reference(image) for image in images]
+                    if isinstance(content, list):
+                        # Preserve already normalized image/text content from history.
+                        prepared.append({**message, 'content': [*content, *[
+                            {'type': 'image_url', 'image_url': {'url': image}}
+                            for image in normalized_images
+                        ]]})
+                    elif isinstance(content, str) or content is None:
+                        temporary = ModelChat()
+                        temporary.add_user_message(content or ' ', normalized_images)
+                        multimodal = temporary.messages[0]['content']
+                        if not content:
+                            multimodal = [part for part in multimodal if part.get('type') != 'text']
+                        prepared.append({**message, 'content': multimodal})
                     else:
-                        normalized_images = [self._normalize_image_reference(image) for image in images]
-                        if isinstance(content, list):
-                            # Preserve already normalized image/text content from history.
-                            prepared.append({**message, 'content': [*content, *[
-                                {'type': 'image_url', 'image_url': {'url': image}}
-                                for image in normalized_images
-                            ]]})
-                        elif isinstance(content, str) or content is None:
-                            temporary = ModelChat()
-                            temporary.add_user_message(content or ' ', normalized_images)
-                            multimodal = temporary.messages[0]['content']
-                            if not content:
-                                multimodal = [part for part in multimodal if part.get('type') != 'text']
-                            prepared.append({**message, 'content': multimodal})
-                        else:
-                            raise ValueError('User message content must be text or multimodal content.')
+                        raise ValueError('User message content must be text or multimodal content.')
                 elif content:
                     prepared.append(message)
             return prepared
@@ -388,14 +304,12 @@ class NodeChat(Node):
         
         # Capture session configuration
         state['session_id'] = self._session_id
-        state['session_required'] = self._session_required
         state['messages_append_mode'] = self._messages_append_mode
         state['custom_messages_count'] = len(self._custom_messages)
         state['file_cache_configured'] = bool(self._attachment_processor.redis_config or self._attachment_processor.cache is not None)
         state['file_cache_warnings'] = list(self._attachment_processor.warnings)
         
         # Capture memory configuration
-        state['memory'] = self._memory
         
         # STM windowing diagnostics (N3)
         state['max_messages'] = self._max_messages
@@ -431,7 +345,4 @@ register_node(NodeDefinition(
         Port(NodeChat.DEFAULT_OUTPUT_HANDLE, T.MESSAGES, 'The assembled chat.', rename=('output', 'chat'),
              name='chat'),
     ),
-    # build() sets ``message`` from the request; ``memory`` is version 1's
-    # spelling of max_input_tokens (the migrator moves it).
-    v1_only_fields=('message', 'memory'),
 ))

@@ -7,7 +7,7 @@ from magic_agents.agt_flow import build
 
 
 def graph(json_output):
-    return {
+    return {'schema_version': 2,
         # A JSON failure leaves the node silent (an onFinish Hook may repair it),
         # so End waits for its input until the graph timeout.
         'timeout': 1,
@@ -19,9 +19,9 @@ def graph(json_output):
             {'id': 'end', 'type': 'end'},
         ],
         'edges': [
-            {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'handle_user_message', 'targetHandle': 'handle_user_message'},
-            {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'handle-client-provider', 'targetHandle': 'handle-client-provider'},
-            {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'handle_generated_content', 'targetHandle': 'handle_flow_input'},
+            {'id': 'e1', 'source': 'input', 'target': 'llm', 'sourceHandle': 'message', 'targetHandle': 'message'},
+            {'id': 'e2', 'source': 'client', 'target': 'llm', 'sourceHandle': 'client', 'targetHandle': 'client'},
+            {'id': 'e3', 'source': 'llm', 'target': 'end', 'sourceHandle': 'content', 'targetHandle': 'input'},
         ],
     }
 

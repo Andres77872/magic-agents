@@ -180,6 +180,7 @@ class TestConditionalBuildRejectsUnknownFilter:
 
     def test_build_rejects_condition_with_unknown_filter(self):
         graph = {
+            "schema_version": 2,
             "type": "graph",
             "nodes": [
                 {"id": "in", "type": "user_input"},
@@ -189,9 +190,9 @@ class TestConditionalBuildRejectsUnknownFilter:
             ],
             "edges": [
                 {"id": "e1", "source": "in", "target": "cond",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "cond", "target": "end",
-                 "sourceHandle": "yes", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "yes", "targetHandle": "input"},
             ],
         }
         with pytest.raises(jinja2.TemplateAssertionError, match="no_such_filter"):

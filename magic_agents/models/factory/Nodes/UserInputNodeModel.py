@@ -6,23 +6,15 @@ from magic_agents.models.factory.Nodes.BaseNodeModel import BaseNodeModel
 
 
 class UserInputNodeModel(BaseNodeModel):
-    """
-    UserInput node model - accepts various field names from JSON.
-    The JSON definition is the source of truth.
-    
-    Session management aligned with backend thread persistence contract.
-    """
-    template: Optional[str] = None
+    """Chat input or a typed named graph input."""
     text: Optional[str] = None
-    content: Optional[str] = None
-    message: Optional[str] = None
     files: Optional[list[Any]] = None
     images: Optional[list[Any]] = None
     extras: Optional[dict[str, Any]] = None  # Client-provided contextual data
     
     # Session configuration for thread persistence
     session_id: Optional[str] = None  # External thread/conversation ID (reuse from backend)
-    session_required: bool = False  # If True, enforce session presence (auto-create fallback)
+    session_required: bool = False  # Stored v2 metadata. Thread policy belongs to the request.
 
     # A named graph input (graph JSON version 2): the node emits the value the
     # caller passes as ``build(..., inputs={input: value})`` on its ``value``
@@ -41,13 +33,16 @@ class UserInputNodeModel(BaseNodeModel):
     # inner node's ``history`` input for a subgraph. Set by build(); not authored.
     history_messages: Optional[list[Any]] = None
 
-    @field_validator('files', 'images', mode='before')
+    @field_validator('files')
     @classmethod
-    def normalize_media_lists(cls, value):
-        """Accept legacy scalar media values as one-item lists."""
-        if value is None or isinstance(value, list):
-            return value
-        return [value]
+    def validate_files(cls, files):
+        if files:
+            from magic_agents.node_system.chat_attachments import ChatAttachmentProcessor, MAX_CHAT_FILES
+            if len(files) > MAX_CHAT_FILES:
+                raise ValueError(f'Chat supports at most {MAX_CHAT_FILES} file attachments per message.')
+            for file in files:
+                ChatAttachmentProcessor.decode_file(file)
+        return files
 
     @model_validator(mode='after')
     def validate_named_input(self):
@@ -69,13 +64,3 @@ class UserInputNodeModel(BaseNodeModel):
     @property
     def is_named_input(self) -> bool:
         return self.input is not None
-
-    @model_validator(mode='after')
-    def resolve_text_content(self):
-        """Resolve text from 'text', 'content', or 'message' field (JSON-first approach)."""
-        if self.text is None:
-            if self.content is not None:
-                self.text = self.content
-            elif self.message is not None:
-                self.text = self.message
-        return self

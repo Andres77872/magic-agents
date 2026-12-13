@@ -113,10 +113,7 @@ argument goes to `validate_spec(spec, graphs=...)` and
 - No resolver: `REF_UNRESOLVED`. The resolver raises `LookupError` or returns
   None: `REF_NOT_FOUND`; raises anything else or returns an awaitable:
   `REF_RESOLVE_FAILED`; returns something that is not a graph object: `REF_INVALID`.
-- A saved graph may be version 1: it is migrated and built through the same
-  bridge as a version 1 top-level graph, and the build's contract report gets
-  one `GRAPH_FORMAT_V1_DEPRECATED` diagnostic (`severity: "info"`) with its
-  `node_path`.
+- Every referenced graph must declare `"schema_version": 2`. Unsupported versions fail with `SCHEMA_VERSION`.
 - Errors inside a loaded graph name it: `In inner flow 'check' (saved graph 'judge'): ...`.
 
 Resolvers in `magic_agents.spec`:

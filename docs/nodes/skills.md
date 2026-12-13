@@ -28,7 +28,7 @@
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GR
 }
 ```
 
-Skills has no inputs. Its output is `handle-skills`; `data.handles.output` can rename it. The LLM input is `handle-skills`; `data.handles.skills` can rename it. Both ends must use the resolved dedicated handles. A Skills source can feed several LLMs, and one LLM can consume several distinct Skills sources through this dedicated input. Each source may connect only once to a particular LLM. Other source types, wrong targets/handles, duplicate source edges and aliases colliding with ordinary/tool inputs fail even when general graph validation is disabled.
+Skills has no inputs. Connect its `skills` output to the LLM’s `skills` input. Each connected source supplies one bundle.
 
 For example, connect `skills-x` to both `llm-a` and `llm-b`, and connect `skills-y` only to `llm-b`. A discovers and can load only X; B discovers and can load X plus Y. The shared X bundle is immutable. Each consumer receives its own merged catalog, loader closure, request guard and observer state. Sources merge in original graph-edge declaration order, followed by each source's authored entry order; arrival order does not change the catalog.
 

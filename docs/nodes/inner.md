@@ -25,8 +25,7 @@ version 2 rule applies to it), given in exactly one of two ways:
 | `approval` | Tool mode only: `{"rejection": ..., "message"?: ...}`; each call waits for a person's approval ([RESUMABLE_RUNS.md](../wiki/RESUMABLE_RUNS.md)). |
 
 Both or neither of `flow` and `ref` is an error (`INVALID_DATA` /
-`INNER_FLOW_MISSING`). Version 1 field aliases, rejected in version 2:
-`magic_flow` → `flow`, `graph` → `flow`, `subgraph` → `flow`.
+`INNER_FLOW_MISSING`).
 
 ### Ports
 
@@ -82,9 +81,6 @@ What the run's caller sees of a subgraph (version 2 graphs):
 An edge from `stream` (or `reasoning_stream`) delivers the whole streamed text
 to its target once the subgraph finishes; the chunks also go to the run.
 
-A version 1 graph keeps the old behavior: the migrator sets
-`forward_streams: true` on every inner node not in tool mode.
-
 ### Tool mode
 
 With `tool_mode: true` the node does not run its subgraph when the graph
@@ -128,7 +124,7 @@ model is rejected at build.
 
 ## Internal handles
 
-The names version 1 graphs used on edges (`build()` translates the version 2 ports to them):
+The runtime uses these handles after lowering.
 
 | Port | Handle |
 | --- | --- |
@@ -146,9 +142,6 @@ The names version 1 graphs used on edges (`build()` translates the version 2 por
 The subgraph's chat input carries the extras the `inner` node's `extras`
 input received, as they are; nothing is added. Values reach a subgraph only
 through its ports (named inputs, `input`, `extras`, `history`).
-`parent_state_mapping` is not a field: version 1 mapped the parent run's
-`flow_state` into the child's extras, a state `run_agent` never passed, and
-the migrator drops it.
 
 ## Failures
 
@@ -191,7 +184,7 @@ A sub-flow can fail with its own error instead: when the step that failed first 
 
 ## Gotchas
 
-- malformed `magic_flow` does not crash build; execution emits a `ConfigurationError` diagnostic and `__bypass_all__` (an `InputError` when `handle_user_message` is missing), so the node fails and downstream is bypassed. Under a lifecycle Hook this is the typed outcome `NODE_ERROR`
+- A malformed `data.flow` blocks the build. A missing required port is a `REQUIRED_INPUT` error.
 - the child run's `flow_state` (the run-local dict Hook code may use) starts empty: it is the child's own, never the parent's
 - the child graph uses its own `timeout` (default 60 s), not the parent's
 - when a Hook-controlled Inner node is cancelled by its invocation budget (or interrupted by an unexpected exception), the kept trace still closes every open sub-flow with a `SUBGRAPH_END` (`status: "error"`, `reason: "cancelled"` or `"interrupted"`)

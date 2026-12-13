@@ -159,6 +159,7 @@ class TestAggregationResults:
         """
         input_items = ["first", "second", "third", "fourth"]
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -175,17 +176,17 @@ class TestAggregationResults:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e5", "source": "loop", "target": "format",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "end", "targetHandle": "handle_parser_input"},
                 {"id": "e6", "source": "format", "target": "end",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "text", "targetHandle": "input"},
             ],
         }
 
@@ -217,6 +218,7 @@ class TestNodeReset:
         Specifically test that each iteration starts fresh (explore.md §4.2 risk).
         """
         agt = {
+            "schema_version": 2,
             "type": "graph",
             "debug": True,
             "nodes": [
@@ -233,17 +235,17 @@ class TestNodeReset:
             ],
             "edges": [
                 {"id": "e1", "source": "input", "target": "list_text",
-                 "sourceHandle": "handle_user_message", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "message", "targetHandle": "input"},
                 {"id": "e2", "source": "list_text", "target": "loop",
-                 "sourceHandle": "handle_text_output", "targetHandle": "handle_list"},
+                 "sourceHandle": "text", "targetHandle": "list"},
                 {"id": "e3", "source": "loop", "target": "transform",
-                 "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "item", "targetHandle": "handle_parser_input"},
                 {"id": "e4", "source": "transform", "target": "enrich",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_parser_input"},
+                 "sourceHandle": "text", "targetHandle": "handle_parser_input"},
                 {"id": "e5", "source": "enrich", "target": "loop",
-                 "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
+                 "sourceHandle": "text", "targetHandle": "loop"},
                 {"id": "e6", "source": "loop", "target": "end",
-                 "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"},
+                 "sourceHandle": "end", "targetHandle": "input"},
             ],
         }
 

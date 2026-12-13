@@ -47,7 +47,7 @@ class NodeCodex(Node):
             for t in entry.triggers
         )
 
-        # Allow JSON handles override
+
         handles = handles or {}
         self.INPUT_HANDLE = handles.get('input', self.DEFAULT_INPUT_HANDLE)
         self.OUTPUT_HANDLE = handles.get('output', self.DEFAULT_OUTPUT_HANDLE)

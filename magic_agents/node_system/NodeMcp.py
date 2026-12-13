@@ -36,7 +36,7 @@ class NodeMcp(Node):
     - Per-run scope (fresh session each execution)
     - Cleanup in finally block guaranteed
     
-    In v1:
+    Each invocation:
     - One MCP server per node (servers list length = 1)
     - server.instructions collected and injected into tool manifest
     - tools/list_changed ignored during run (refresh on next execution)
@@ -60,7 +60,7 @@ class NodeMcp(Node):
         self._session: Optional[MCPSessionManager] = None
         self._bundle: Optional[MCPToolBundle] = None
         
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.OUTPUT_HANDLE = handles.get('output', self.DEFAULT_OUTPUT_HANDLE)
     
@@ -68,7 +68,7 @@ class NodeMcp(Node):
         """Initialize MCP session, discover tools, yield bundle.
         
         Steps:
-        1. Validate single server (v1 constraint)
+        1. Validate single server
         2. Initialize MCP session (connect + init handshake)
         3. Discover tools via paginated tools/list
         4. Apply prefix and filter tools
@@ -81,23 +81,22 @@ class NodeMcp(Node):
           then raise so the executor marks failure and bypasses dependents.
         - Cleanup runs before errors leave the node.
         """
-        # One server per node. validate_spec refuses another count in version 2
-        # (MCP_SERVER_COUNT); a version 1 graph builds and fails here.
+        # Guard direct node construction as well as graph validation.
         if len(self._config.servers) != 1:
             logger.error(
-                "NodeMcp:%s v1 requires exactly 1 server (got %d)",
+                "NodeMcp:%s requires exactly 1 server (got %d)",
                 self.node_id,
                 len(self._config.servers)
             )
             yield self.yield_debug_error(
                 error_type="ConfigurationError",
-                error_message="MCP node requires exactly 1 server in v1",
+                error_message="MCP node requires exactly 1 server",
                 context={
                     "servers_count": len(self._config.servers),
                     "node_id": self.node_id
                 }
             )
-            raise ValueError("MCP node requires exactly 1 server in v1")
+            raise ValueError("MCP node requires exactly 1 server")
 
         server_config = self._config.servers[0]
         scope = getattr(chat_log, 'coordination', None)

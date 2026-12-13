@@ -7,11 +7,11 @@ Run a body once per item of a list (list mode), or again and again until a condi
 ## Runtime class
 
 - `NodeLoop`
-- model: `LoopNodeModel` validates `data` (unknown fields fail); `NodeLoop` receives `max_iterations`, `until` and `delay`, and `data.handles` renames its handles
+- model: `LoopNodeModel` validates `data` (unknown fields fail); `NodeLoop` receives `max_iterations`, `until` and `delay`.
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -99,6 +99,7 @@ receives the aggregated results:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input"},
     {"id": "loop", "type": "loop"},
@@ -106,10 +107,10 @@ receives the aggregated results:
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "loop", "sourceHandle": "handle_user_message", "targetHandle": "handle_list"},
-    {"source": "loop", "target": "target", "sourceHandle": "handle_item", "targetHandle": "handle_parser_input"},
-    {"source": "target", "target": "loop", "sourceHandle": "handle_parser_output", "targetHandle": "handle_loop"},
-    {"source": "loop", "target": "end", "sourceHandle": "handle_end", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "loop", "sourceHandle": "message", "targetHandle": "list"},
+    {"source": "loop", "target": "target", "sourceHandle": "item", "targetHandle": "handle_parser_input"},
+    {"source": "target", "target": "loop", "sourceHandle": "text", "targetHandle": "loop"},
+    {"source": "loop", "target": "end", "sourceHandle": "end", "targetHandle": "input"}
   ]
 }
 ```

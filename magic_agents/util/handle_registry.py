@@ -10,8 +10,7 @@ The registry defines:
 - CANONICAL_INPUT_HANDLES: Input handles per node type (Phase 1)
 - PORT_CARDINALITY: Fan-in cardinality metadata per input port (Phase 2)
 
-Individual node instances may override handles via data.handles in JSON, which
-is validated separately after node instantiation.
+These are internal names. Graph documents use the public port names in the node catalog.
 """
 from typing import Dict, FrozenSet, List, Literal, Mapping, Sequence, Set
 from dataclasses import dataclass
@@ -75,7 +74,7 @@ def _port_cardinality() -> Dict[str, Dict[str, CardinalityInfo]]:
 # They are read-only and recompute when a node type is registered.
 
 # Canonical output handles per node type (defaults, not including overrides)
-# These are the handles nodes emit by default. Custom handles via data.handles
+# These are the handles nodes emit by default. Constructor overrides
 # are validated against the actual node instance after creation.
 CANONICAL_OUTPUT_HANDLES: Mapping[str, FrozenSet[str]] = DerivedMapping(_output_handles)
 
@@ -291,28 +290,8 @@ def is_valid_target_handle(
     target_handle: str,
     target_node_type: str,
     target_node_instance_handles: Set[str] = None,
-    mode: str = "warn"
 ) -> tuple[bool, str]:
-    """Validate if a target handle is valid for a node type.
-    
-    NEW function (Phase 1) - parallel to is_valid_source_handle() for input side.
-    
-    Validation rules:
-    1. Dynamic pattern handles pass (handle-tool-definition-*, handle_parser_input_*)
-    2. If node instance handles provided, check against instance handles
-    3. Check against canonical input handles for the node type
-    4. VOID nodes: no target validation (sink node)
-    5. Legacy synthesis: unknown handles pass with warning in shadow/warn mode
-    
-    Args:
-        target_handle: The targetHandle from an edge
-        target_node_type: The canonical type key of the target node
-        target_node_instance_handles: Actual input handles from node instance (optional)
-        mode: Validation mode ("shadow", "warn", "strict") - affects legacy synthesis
-        
-    Returns:
-        Tuple of (is_valid, reason)
-    """
+    """Accept declared inputs and members of dynamic input families."""
     # Rule 1: Dynamic pattern handles pass
     if is_dynamic_handle(target_handle):
         return True, "Dynamic pattern handle"
@@ -347,38 +326,10 @@ def is_valid_target_handle(
                                       for family in definition.all_input_families()):
         return True, "Port family member"
     
-    # Rule 5: Legacy synthesis - unknown handles pass with warning in shadow/warn mode
-    # In strict mode, this would be False (deferred to follow-up)
-    if mode in ("shadow", "warn"):
-        return True, f"Opaque/legacy handle (not in registry for {target_node_type})"
-    
-    # Strict mode (deferred): reject unknown handles
     return False, (
         f"Handle '{target_handle}' is not valid input for node type '{target_node_type}'. "
         f"Valid input handles: {list(canonical_handles)}"
     )
-
-
-def resolve_handle_to_port(handle: str, node_type: str, direction: str) -> str:
-    """
-    Resolve a handle string to internal port identity.
-    
-    NEW function (Phase 1) - placeholder for alias resolution.
-    
-    For shadow/warn mode: handle resolves to itself (identity passthrough).
-    Future: map handle aliases to canonical port identifiers (P2 deferred).
-    
-    Args:
-        handle: Handle name to resolve
-        node_type: Node type for context
-        direction: "input" or "output"
-        
-    Returns:
-        Resolved port identifier (currently returns handle itself)
-    """
-    # Phase 1: Identity passthrough - handle resolves to itself
-    # Phase 2 (deferred): Map handle aliases to canonical port IDs
-    return handle
 
 
 def get_node_output_handles_from_instance(node_instance) -> Set[str]:

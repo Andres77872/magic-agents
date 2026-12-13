@@ -13,7 +13,7 @@ Build or reuse a `ModelChat` transcript for downstream LLM generation. NodeChat 
 
 ## Version 2
 
-Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)). The `handle…` names elsewhere on this page are the internal names that version 1 graphs used; `build()` translates.
+Use the [public port names](../wiki/GRAPH_FORMAT_V2.md#ports) below in graph JSON. Names beginning with `handle` elsewhere on this page describe internal events.
 
 | Direction | Port | Type | Notes |
 | --- | --- | --- | --- |
@@ -33,36 +33,9 @@ Graph JSON version 2 edges use these port names ([GRAPH_FORMAT_V2.md](../wiki/GR
 | Input | `handle-system-context` | System context message — the first message of the chat (Slot 4). |
 | Input | `handle_user_message` | Current-turn user message — appended last (Slot 5). |
 | Input | `handle_messages` | Runtime messages list — appended or replaces history (Slot 2). |
-| Input | `handle_user_files` | Extracted file content, optionally paired with a page/image reference. |
+| Input | `handle_user_files` | Up to four attachments with a name, MIME type and base64 data URL. |
 | Input | `handle_user_images` | User image content for multimodal message attachment. |
 | Output | `handle_chat_output` | Assembled `ModelChat` with windowed messages. Canonical output. |
-
-### Handle aliases
-
-Handle names are configurable via the `handles` dict on `ChatNodeModel`. The following aliases are supported:
-
-| Handle Key | Aliases (in precedence order) | Default |
-|------------|------------------------------|---------|
-| `system_context` | `system` | `handle-system-context` |
-| `user_message` | `message` | `handle_user_message` |
-| `messages` | — | `handle_messages` |
-| `user_files` | `files` | `handle_user_files` |
-| `user_images` | `images` | `handle_user_images` |
-| `output` | `chat` | `handle_chat_output` |
-
-Example override:
-```json
-{
-  "id": "chat",
-  "type": "chat",
-  "data": {
-    "handles": {
-      "user_message": "custom-user-msg",
-      "system_context": "custom-system"
-    }
-  }
-}
-```
 
 ## Model fields
 
@@ -71,23 +44,16 @@ Example override:
 | Field | Type | Required | Default | Constraints | Description |
 |-------|------|----------|---------|-------------|-------------|
 | `session_id` | `string` or `null` | No | `null` | — | Thread/conversation ID for persistence. Backend-authoritative — injected by backend, not from JSON config. |
-| `session_required` | `boolean` | No | `false` | — | If `true`, enforce session presence (auto-create fallback). |
-| `history_messages` | `array` or `null` | No | `null` | — | Backend-injected persisted + runtime messages (Slot 1). Populated by backend via `build()` call, NOT from JSON config. In the top graph `build(..., history_messages=...)` sets it (a version 1 graph could also write it); in a subgraph, the inner node's `history` input does (empty when not wired). An llm without a chat node takes the conversation from the chat input's `history` output wired to its `chat` input. |
+| `session_required` | `boolean` | No | `false` | — | Stored metadata. The request controls conversation persistence. |
+| `history_messages` | `array` or `null` | No | `null` | — | Initial context. The run supplies history to root Chat nodes. In a child flow it comes from the parent’s `history` input. |
 | `custom_messages` | `array` or `null` | No | `null` | — | Pre-user context injection (Slot 3). Array of message dicts with `role`/`content`. Its `system` messages go before the history, the others after it, each in their order (see [Message order](#message-order)). |
 | `messages_append_mode` | `boolean` | No | `false` | — | When `false` (legacy REPLACE mode), runtime messages in Slot 2 overwrite history. When `true` (APPEND mode), runtime messages extend history. |
-| `message` | `string` or `null` | No | `null` | — | Legacy field kept for backward compatibility. Not the primary input — use `handle_user_message` instead. |
-| `memory` | `object` or `null` | No | `null` | — | Legacy memory dict. **DEPRECATED** for `max_input_tokens`. Supports fallback: if `memory.max_input_tokens` is set and the new first-class `max_input_tokens` is not, the legacy value is used (with a deprecation warning). **The legacy `memory.stm` key is deprecated and ignored. Use `max_messages` instead.** Other keys (`ltm`, etc.) are out of scope and not part of this cleanup. |
-| `handles` | `object` or `null` | No | `null` | — | Handle name overrides (see [Handle aliases](#handle-aliases)). |
 | `max_messages` | `int` or `null` | No | `null` | `>= 1` | Most messages other than system messages a request carries, the current user message included. Carried by the chat and applied when the request is sent (see [STM Windowing](#stm-windowing)). |
 | `max_input_tokens` | `int` or `null` | No | `null` | `>= 1` | Token budget of the conversation. The chat carries it on its `ModelChat`, which applies it once when the request is sent (see [Token budget](#token-budget)). When `null` and legacy `memory.max_input_tokens` is set, falls back to the legacy value with a deprecation warning. |
 | `truncation_strategy` | `string` | No | `"tail"` | `"tail"` or `"token_budget"` | `"tail"` = the `max_messages` window, then the token budget when the request is sent. `"token_budget"` = the token budget alone (`max_messages` is not applied). |
 | `model` | `string` or `null` | No | `null` | — | Usage/logging only. Does **not** affect windowing. Optional — purely informational. |
 | `file_cache_redis` | `object` or `null` | No | `null` | — | Redis connection for caching parsed PDF attachments (`url_env`, `url`, or `host`/`port`/`db`); see [../chat-file-attachments.md](../chat-file-attachments.md). Requires the `redis` extra. |
 | `file_cache_ttl_seconds` | `int` | No | `86400` | `>= 1` | TTL of cached parsed PDFs. |
-
-### Backward compatibility
-
-The STM fields are **additive with defaults**. Graphs that do not set `max_messages` or `max_input_tokens` send the whole conversation.
 
 ## 5-Slot Merge Order
 
@@ -117,7 +83,7 @@ yield self.yield_static(self.chat, ...)        ← ModelChat carrying max_messag
 | **2** | `handle_messages` input | `extend()` (APPEND) or replace (REPLACE) | Runtime messages from upstream node. Mode controlled by `messages_append_mode` field. |
 | **3** | `data.custom_messages` | `extend()` (always APPEND) | Config-level messages appended after history + runtime. |
 | **4** | `handle-system-context` input | `set_system()` (INSERT at index 0) | System context message inserted at the beginning of the message list. |
-| **5** | `handle_user_message` input | `add_user_message()` (APPEND) | Current-turn user input — always the final slot. Supports multimodal content via `handle_user_images` and extracted attachments via `handle_user_files`. |
+| **5** | `handle_user_message` input | `add_user_message()` (APPEND) | Current-turn user input — always the final slot. Supports multimodal content via `handle_user_images` and file attachments via `handle_user_files`. |
 
 ### Message order
 
@@ -152,24 +118,17 @@ magic-llm (it moved every system message first whenever `max_messages` or
 
 ### Image and file inputs
 
-`handle_user_images` accepts image references (URL/data URL/bytes), including a
-JSON-encoded list. All image references are attached to the current-turn user
-message.
+Wire the `images` port to image references such as URLs, data URLs or bytes.
+Chat attaches these to the current user message.
 
-`handle_user_files` accepts raw file descriptors (`name`, `mime_type`,
-`data` as a data URL), which are decoded and parsed by the attachment
-processor (UTF-8 `.md`/`.txt` and `.pdf`, at most 4 per turn; see
-[../chat-file-attachments.md](../chat-file-attachments.md)), and
-provider-neutral extracted descriptors: a `[text, image]` pair or a mapping
-with `text`/`content` and an optional `image`/`url`/`image_url`. Extracted file
-messages are inserted immediately before the current-turn user message. For
-backward compatibility, legacy `[text, image]` descriptors routed through
-`handle_user_images` remain valid.
+Wire `files` to a list of [file attachments](../chat-file-attachments.md).
+Each attachment carries its `name`, `mime_type` and a base64 data URL in
+`data`. Chat inserts the parsed documents immediately before the user message,
+in their original order. It accepts up to four UTF-8 Markdown, plain text or PDF
+files in a turn. You can send files alone or together with images and a prompt.
 
-Images and files can be combined in one turn; both attach to the current user
-message. Within `handle_user_images`, mixing image references with legacy file
-descriptors is rejected. Invalid attachment shapes produce a `ValidationError`
-debug event and no chat output.
+An inline text object or a text and image pair fails validation. Use `message`
+for prompt text and `images` for image references.
 
 ## STM Windowing
 
@@ -295,20 +254,21 @@ The following fields are exposed via `NodeChat._capture_internal_state()`:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "codex", "type": "codex", "data": {"codex_entries": []}},
     {"id": "client", "type": "client", "data": {"engine": "openai"}},
     {"id": "chat", "type": "chat", "data": {}},
-    {"id": "answer", "type": "llm", "data": {}},
+    {"id": "answer", "type": "llm", "data": {"tool_manifest": true, "agent_config": {"builtin_todo_tools": true}}},
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "codex", "sourceHandle": "handle_user_message", "targetHandle": "handle_codex_input"},
-    {"source": "codex", "target": "chat", "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-    {"source": "client", "target": "answer", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "chat", "target": "answer", "sourceHandle": "handle_chat_output", "targetHandle": "handle-chat"},
-    {"source": "answer", "target": "end", "sourceHandle": "handle_generated_content", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "codex", "sourceHandle": "message", "targetHandle": "input"},
+    {"source": "codex", "target": "chat", "sourceHandle": "output", "targetHandle": "message"},
+    {"source": "client", "target": "answer", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "chat", "target": "answer", "sourceHandle": "chat", "targetHandle": "chat"},
+    {"source": "answer", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
   ]
 }
 ```
@@ -317,18 +277,19 @@ The following fields are exposed via `NodeChat._capture_internal_state()`:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "client", "type": "client", "data": {"engine": "openai"}},
     {"id": "chat", "type": "chat", "data": {}},
-    {"id": "answer", "type": "llm", "data": {}},
+    {"id": "answer", "type": "llm", "data": {"tool_manifest": true, "agent_config": {"builtin_todo_tools": true}}},
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "chat", "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-    {"source": "client", "target": "answer", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "chat", "target": "answer", "sourceHandle": "handle_chat_output", "targetHandle": "handle-chat"},
-    {"source": "answer", "target": "end", "sourceHandle": "handle_generated_content", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "chat", "sourceHandle": "message", "targetHandle": "message"},
+    {"source": "client", "target": "answer", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "chat", "target": "answer", "sourceHandle": "chat", "targetHandle": "chat"},
+    {"source": "answer", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
   ]
 }
 ```
@@ -337,21 +298,22 @@ The following fields are exposed via `NodeChat._capture_internal_state()`:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "memory-1", "type": "memory", "data": {"memory_entries": []}},
     {"id": "client", "type": "client", "data": {"engine": "openai"}},
     {"id": "chat", "type": "chat", "data": {}},
-    {"id": "answer", "type": "llm", "data": {}},
+    {"id": "answer", "type": "llm", "data": {"tool_manifest": true, "agent_config": {"builtin_todo_tools": true}}},
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "memory-1", "sourceHandle": "handle_user_message", "targetHandle": "handle_memory_input"},
-    {"source": "memory-1", "target": "chat", "sourceHandle": "handle_memory_output", "targetHandle": "handle_user_message"},
-    {"source": "client", "target": "answer", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "client", "target": "memory-1", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "chat", "target": "answer", "sourceHandle": "handle_chat_output", "targetHandle": "handle-chat"},
-    {"source": "answer", "target": "end", "sourceHandle": "handle_generated_content", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "memory-1", "sourceHandle": "message", "targetHandle": "input"},
+    {"source": "memory-1", "target": "chat", "sourceHandle": "output", "targetHandle": "message"},
+    {"source": "client", "target": "answer", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "client", "target": "memory-1", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "chat", "target": "answer", "sourceHandle": "chat", "targetHandle": "chat"},
+    {"source": "answer", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
   ]
 }
 ```
@@ -360,22 +322,19 @@ The following fields are exposed via `NodeChat._capture_internal_state()`:
 
 ```json
 {
+  "schema_version": 2,
   "nodes": [
     {"id": "input", "type": "user_input", "data": {}},
     {"id": "client", "type": "client", "data": {"engine": "openai"}},
-    {"id": "chat", "type": "chat", "data": {
-      "max_messages": 10,
-      "max_input_tokens": 32000,
-      "truncation_strategy": "tail"
-    }},
-    {"id": "answer", "type": "llm", "data": {}},
+    {"id": "chat", "type": "chat", "data": {"max_messages": 10, "max_input_tokens": 32000, "truncation_strategy": "tail"}},
+    {"id": "answer", "type": "llm", "data": {"tool_manifest": true, "agent_config": {"builtin_todo_tools": true}}},
     {"id": "end", "type": "end"}
   ],
   "edges": [
-    {"source": "input", "target": "chat", "sourceHandle": "handle_user_message", "targetHandle": "handle_user_message"},
-    {"source": "client", "target": "answer", "sourceHandle": "handle-client-provider", "targetHandle": "handle-client-provider"},
-    {"source": "chat", "target": "answer", "sourceHandle": "handle_chat_output", "targetHandle": "handle-chat"},
-    {"source": "answer", "target": "end", "sourceHandle": "handle_generated_content", "targetHandle": "handle_flow_input"}
+    {"source": "input", "target": "chat", "sourceHandle": "message", "targetHandle": "message"},
+    {"source": "client", "target": "answer", "sourceHandle": "client", "targetHandle": "client"},
+    {"source": "chat", "target": "answer", "sourceHandle": "chat", "targetHandle": "chat"},
+    {"source": "answer", "target": "end", "sourceHandle": "content", "targetHandle": "input"}
   ]
 }
 ```
@@ -384,7 +343,6 @@ The following fields are exposed via `NodeChat._capture_internal_state()`:
 
 The following are explicitly **not** part of this STM windowing change:
 
-- `session_required` enforcement — unrelated to STM windowing; P2 priority.
 - `middle` truncation strategy — adds complexity with limited use cases; deferred.
 - Role preservation flags — system messages and the current turn are always sent; not configurable.
 - NodeMemory interaction protocol — NodeMemory handles insights/memory, not conversation messages.

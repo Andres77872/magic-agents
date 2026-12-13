@@ -17,8 +17,8 @@ from magic_agents.node_system.Node import Node
 from magic_agents.node_system.NodeChat import systems_first
 from magic_agents.util.primitive_coercion import coerce_primitive_by_type, input_has_value
 from magic_agents.mcp.errors import ToolNameCollisionError
-from magic_agents.registry import (NodeDefinition, NodeMode, Port, PortFamily, PortType as T, all_of,
-                                   any_of, field_equals, register_node)
+from magic_agents.registry import (NodeDefinition, NodeMode, Port, PortFamily, PortType as T,
+                                   field_equals, register_node)
 
 if TYPE_CHECKING:
     from magic_llm.agent import TaskManifest, SubagentBundle
@@ -42,12 +42,12 @@ STRUCTURED_OUTPUT_JSON_INSTRUCTION = ('Reply with only a JSON value, and no othe
 
 class NodeLLM(Node):
     """
-    LLM node - handle names are configurable via JSON data.handles.
-    JSON is the source of truth for all handle names.
+    LLM node.
+
     """
     # Connected tools whose calls wait for approval, by name (set by _collect_tools).
     _tool_approvals: dict = {}
-    # Default handle names - can be overridden by JSON data.handles
+    # Default handle names
     DEFAULT_INPUT_CLIENT_PROVIDER = 'handle-client-provider'
     DEFAULT_INPUT_CHAT = 'handle-chat'
     DEFAULT_INPUT_SKILLS = 'handle-skills'
@@ -84,7 +84,7 @@ class NodeLLM(Node):
             debug=debug,
             node_id=node_id,
             **kwargs)
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLER_CLIENT_PROVIDER = handles.get('client_provider', handles.get('client', self.DEFAULT_INPUT_CLIENT_PROVIDER))
         self.INPUT_HANDLER_CHAT = handles.get('chat', self.DEFAULT_INPUT_CHAT)
@@ -97,7 +97,7 @@ class NodeLLM(Node):
         self.INPUT_HANDLER_REASONING_EFFORT = handles.get('reasoning_effort', self.DEFAULT_INPUT_REASONING_EFFORT)
         self.INPUT_HANDLER_STREAM = handles.get('stream', self.DEFAULT_INPUT_STREAM)
         self.INPUT_HANDLER_ITERATE = handles.get('iterate', self.DEFAULT_INPUT_ITERATE)
-        self.INPUT_HANDLER_JSON_OUTPUT = handles.get('json_output', handles.get('json_mode', self.DEFAULT_INPUT_JSON_OUTPUT))
+        self.INPUT_HANDLER_JSON_OUTPUT = handles.get('json_output', self.DEFAULT_INPUT_JSON_OUTPUT)
         self.INPUT_HANDLER_SCHEMA = handles.get('schema', self.DEFAULT_INPUT_SCHEMA)
         # Output handles
         self.OUTPUT_HANDLE_CONTENT = handles.get('output_content', handles.get('streaming', self.DEFAULT_OUTPUT_CONTENT))
@@ -109,7 +109,7 @@ class NodeLLM(Node):
         # content handle is to its 'content' events.
         self.OUTPUT_HANDLE_REASONING_STREAM = handles.get('output_reasoning_stream',
                                                           self.DEFAULT_OUTPUT_REASONING_STREAM)
-        # Tool input handle prefix (configurable via JSON data.handles.tool_prefix)
+        # Prefix for internal tool slots
         self.INPUT_TOOL_PREFIX = handles.get('tool_prefix', self.DEFAULT_INPUT_TOOL_PREFIX)
         self._default_iterate = getattr(data, 'iterate', False)
         self._default_stream = data.stream
@@ -189,25 +189,13 @@ class NodeLLM(Node):
         elif 'max_tokens' not in extra_data and runtime_max_tokens is not None:
             extra_data['max_tokens'] = runtime_max_tokens
 
-        # A connected input overrides the explicit node field, which overrides
-        # legacy extra_data. Rebuild each invocation so loops cannot leak values.
-        # The explicit settings become magic-llm's ``reasoning_config``, which
-        # each engine maps to its own request knob (or refuses before any
-        # request). A legacy raw ``reasoning_effort`` stays a provider kwarg.
+        # The input wins over the setting. Recompute it on each iteration.
         explicit_effort = (input_has_value(self.inputs, self.INPUT_HANDLER_REASONING_EFFORT)
                            or self._default_reasoning_effort is not None)
         if input_has_value(self.inputs, self.INPUT_HANDLER_REASONING_EFFORT):
             effort = normalize_reasoning_effort(self.inputs[self.INPUT_HANDLER_REASONING_EFFORT])
         else:
             effort = self._default_reasoning_effort
-        if explicit_effort:
-            extra_data.pop('reasoning_effort', None)
-        elif 'reasoning_effort' in extra_data:
-            legacy = normalize_reasoning_effort(extra_data['reasoning_effort'])
-            if legacy is None:
-                extra_data.pop('reasoning_effort')
-            else:
-                extra_data['reasoning_effort'] = legacy
         config = {key: value for key, value in (('effort', effort), ('budget_tokens', self._default_reasoning_budget))
                   if value is not None}
         if config:
@@ -215,7 +203,7 @@ class NodeLLM(Node):
             extra_data['reasoning_config'] = {**(dict(base) if isinstance(base, dict) else {}), **config}
 
         if explicit_effort:
-            # The explicit graph setting also overrides a legacy nested effort.
+            # The explicit graph setting also overrides a provider-specific nested effort.
             # Keep summary and other provider options, without mutating the graph.
             if isinstance(extra_data.get('reasoning'), dict):
                 reasoning = dict(extra_data['reasoning'])
@@ -232,7 +220,6 @@ class NodeLLM(Node):
 
         The schema input wins over ``structured_output.schema``; connecting it
         alone turns structured output on with the default name and strictness.
-        Without either, a ``structured_output`` in extra_data is used as given.
         """
         from magic_llm import StructuredOutput
         from magic_llm.exception.ChatException import RequestOptionsError
@@ -247,8 +234,7 @@ class NodeLLM(Node):
             raise RequestOptionsError(f'The schema input must be a JSON Schema object, got {type(schema).__name__}')
         config = self._structured_output
         if config is None and schema is None:
-            legacy = self.extra_data.get('structured_output')
-            return StructuredOutput.coerce(legacy).to_dict() if legacy is not None else None
+            return None
         request = (config or StructuredOutputConfig()).request(schema)
         if request['schema'] is None:
             raise RequestOptionsError('structured_output needs a schema: set structured_output.schema '
@@ -288,11 +274,6 @@ class NodeLLM(Node):
                     'enable_dedup': config.deduplicate,
                 },
             )
-            # These legacy extra_data keys must not override the explicit
-            # configuration or accidentally become provider request parameters.
-            for key in ('max_iterations', 'wall_clock_timeout', 'per_tool_timeout',
-                        'max_parallel_tools', 'max_output_chars'):
-                options.pop(key, None)
         if self._skills_request_guard is not None:
             from magic_agents.skills import safe_loader_result
             options['request_guard'] = self._skills_request_guard
@@ -300,7 +281,7 @@ class NodeLLM(Node):
         return options
 
     def _receive_skills_delivery(self, packet):
-        """Legacy/loop routing retains each distinct source instead of overwriting."""
+        """Loop routing retains each distinct source instead of overwriting."""
         from magic_agents.skills import SkillPromptBundle
         previous = self.inputs.get(self.INPUT_HANDLER_SKILLS)
         values = list(previous) if isinstance(previous, (list, tuple)) else ([] if previous is None else [previous])
@@ -2079,8 +2060,7 @@ register_node(NodeDefinition(
                      'Reasoning effort for this run.'),
         _llm_setting(NodeLLM.DEFAULT_INPUT_STREAM, T.JSON, 'stream', 'Whether to stream this run.'),
         _llm_setting(NodeLLM.DEFAULT_INPUT_ITERATE, T.JSON, 'iterate', 'Whether to re-run on each loop iteration.'),
-        _llm_setting(NodeLLM.DEFAULT_INPUT_JSON_OUTPUT, T.JSON, 'json_output', 'Whether to parse the reply as JSON.',
-                     rename=('json_output', 'json_mode')),
+        _llm_setting(NodeLLM.DEFAULT_INPUT_JSON_OUTPUT, T.JSON, 'json_output', 'Whether to parse the reply as JSON.'),
         Port(NodeLLM.DEFAULT_INPUT_SCHEMA, T.SCHEMA,
              'JSON Schema of the reply for this run: turns structured output on and replaces '
              'structured_output.schema.', cardinality='one', rename=('schema',), setting='structured_output',
@@ -2096,11 +2076,9 @@ register_node(NodeDefinition(
     outputs=_llm_outputs(T.TEXT, "The complete reply (an agent loop: its final turn's text)."),
     modes=(
         NodeMode('json_output',
-                 any_of(field_equals('json_output', True),
-                        all_of(field_equals('json_output', False, default=False), field_equals('json_mode', True))),
-                 'json_output (or json_mode): the complete reply is parsed as JSON.',
+                 field_equals('json_output', True),
+                 'json_output: the complete reply is parsed as JSON.',
                  outputs=_llm_outputs(T.JSON, "The reply, parsed as JSON (an agent loop: its final turn's).")),
     ),
-    field_aliases={'json_mode': 'json_output', 'max_output_tokens': 'max_tokens'},
     extra_data=True,
 ))

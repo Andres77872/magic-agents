@@ -17,6 +17,33 @@ from magic_agents.execution.storage import ExecutionState
 from tests.execution.storage.test_recorder import Store, config
 
 
+def test_recorded_tools_retain_the_original_event_buffer_and_dedup_policy():
+    class BufferedTool:
+        _disable_dedup = True
+
+        def __init__(self):
+            self.events = []
+
+        async def __call__(self):
+            raise AssertionError('Collecting side events must not execute a tool')
+
+        def drain_events(self):
+            events, self.events = self.events, []
+            return events
+
+    tool = BufferedTool()
+    wrapped = _tool(None, None, 'lookup', tool)
+    assert wrapped._disable_dedup is True
+    for event in ({'type': 'hook_result'}, {'type': 'tool_failure'}):
+        tool.events.append(event)
+        assert wrapped.drain_events() == [event]
+        assert wrapped.drain_events() == []
+
+    ordinary = _tool(None, None, 'plain', lambda: None)
+    assert not getattr(ordinary, '_disable_dedup', False)
+    assert not hasattr(ordinary, 'drain_events')
+
+
 class Cut(BaseException):
     pass
 
@@ -161,7 +188,7 @@ async def test_real_loop_restores_cursor_without_repeating_committed_parsers(cut
                 self.pending_cut = True
             return receipt
 
-    raw = {'type': 'graph', 'nodes': [
+    raw = {'schema_version': 2, 'type': 'graph', 'nodes': [
         {'id': 'input', 'type': 'user_input'},
         {'id': 'items', 'type': 'text', 'data': {'text': '["a", "b", "c"]'}},
         {'id': 'loop', 'type': 'loop', 'data': {}},
@@ -169,12 +196,12 @@ async def test_real_loop_restores_cursor_without_repeating_committed_parsers(cut
         {'id': 'tail', 'type': 'parser', 'data': {'text': '{{ handle_parser_input }}?'}},
         {'id': 'final', 'type': 'parser', 'data': {'text': "{{ handle_parser_input | join(',') }}"}},
     ], 'edges': [
-        {'id': 'enter', 'source': 'input', 'sourceHandle': 'handle_user_message', 'target': 'items', 'targetHandle': 'handle_flow_input'},
-        {'id': 'list', 'source': 'items', 'sourceHandle': 'handle_text_output', 'target': 'loop', 'targetHandle': 'handle_list'},
-        {'id': 'item', 'source': 'loop', 'sourceHandle': 'handle_item', 'target': 'transform', 'targetHandle': 'handle_parser_input'},
-        {'id': 'next', 'source': 'transform', 'sourceHandle': 'handle_parser_output', 'target': 'tail', 'targetHandle': 'handle_parser_input'},
-        {'id': 'feedback', 'source': 'tail', 'sourceHandle': 'handle_parser_output', 'target': 'loop', 'targetHandle': 'handle_loop'},
-        {'id': 'finish', 'source': 'loop', 'sourceHandle': 'handle_end', 'target': 'final', 'targetHandle': 'handle_parser_input'},
+        {'id': 'enter', 'source': 'input', 'sourceHandle': 'message', 'target': 'items', 'targetHandle': 'input'},
+        {'id': 'list', 'source': 'items', 'sourceHandle': 'text', 'target': 'loop', 'targetHandle': 'list'},
+        {'id': 'item', 'source': 'loop', 'sourceHandle': 'item', 'target': 'transform', 'targetHandle': 'handle_parser_input'},
+        {'id': 'next', 'source': 'transform', 'sourceHandle': 'text', 'target': 'tail', 'targetHandle': 'handle_parser_input'},
+        {'id': 'feedback', 'source': 'tail', 'sourceHandle': 'text', 'target': 'loop', 'targetHandle': 'loop'},
+        {'id': 'finish', 'source': 'loop', 'sourceHandle': 'end', 'target': 'final', 'targetHandle': 'handle_parser_input'},
     ]}
     store = Interrupted()
     runtime = config(store)

@@ -31,18 +31,18 @@ def graph_data(url, header, *, executor="normal"):
              {"id": "tavily", "type": "fetch", "data": {"url": url, "method": "GET", "tool_mode": True,
                  "tool_name": "browse", "headers": {"Authorization": header}}},
              {"id": "end", "type": "end"}]
-    edges = [edge("client", "client", "llm", "handle-client-provider", "handle-client-provider"),
-             edge("tool", "tavily", "llm", "handle_fetch_output", "handle-tool-definition-0")]
+    edges = [edge("client", "client", "llm", "client", "client"),
+             edge("tool", "tavily", "llm", "tool", "tools")]
     if executor == "loop":
         nodes.append({"id": "loop", "type": "loop"})
-        edges.extend([edge("input", "input", "loop", "handle_user_message", "handle_list"),
-                      edge("item", "loop", "llm", "handle_item", "handle_user_message"),
-                      edge("feedback", "llm", "loop", "handle_generated_content", "handle_loop"),
-                      edge("result", "loop", "end", "handle_end", "handle_flow_input")])
+        edges.extend([edge("input", "input", "loop", "message", "list"),
+                      edge("item", "loop", "llm", "item", "message"),
+                      edge("feedback", "llm", "loop", "content", "loop"),
+                      edge("result", "loop", "end", "end", "input")])
     else:
-        edges.extend([edge("input", "input", "llm", "handle_user_message", "handle_user_message"),
-                      edge("result", "llm", "end", "handle_generated_content", "handle_flow_input")])
-    return {"type": "graph", "debug": True, "timeout": 3, "nodes": nodes, "edges": edges}
+        edges.extend([edge("input", "input", "llm", "message", "message"),
+                      edge("result", "llm", "end", "content", "input")])
+    return {"schema_version": 2, "type": "graph", "debug": True, "timeout": 3, "nodes": nodes, "edges": edges}
 
 
 class LocalEngine:

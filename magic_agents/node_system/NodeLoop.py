@@ -25,17 +25,17 @@ class NodeLoop(Node):
     meets ``until``; ``max_iterations`` bounds it. ``delay`` seconds are
     waited before every iteration after the first.
 
-    Inputs (configurable via data.handles, version 1 graphs only):
+    Inputs:
       - 'handle_list' (default): JSON string or Python list of items to iterate.
       - 'handle_start': the first item of an until loop.
       - 'handle_loop' (default): Optional per-iteration result to aggregate.
       - 'handle_max_iterations', 'handle_delay': the settings for this run.
 
-    Outputs (configurable via data.handles):
+    Internal outputs:
       - 'handle_item' (default): Each item during iteration
       - 'handle_end' (default): Aggregated results after iteration
     """
-    # Default handle names - can be overridden by JSON data.handles
+    # Default handle names
     DEFAULT_INPUT_HANDLE_LIST = 'handle_list'
     DEFAULT_INPUT_HANDLE_START = 'handle_start'
     DEFAULT_INPUT_HANDLE_LOOP = 'handle_loop'
@@ -72,7 +72,7 @@ class NodeLoop(Node):
         if until is not None:
             from magic_agents.util.template_parser import compile_expression
             self._until = compile_expression(until)
-        # Allow JSON to override handle names
+
         handles = handles or {}
         self.INPUT_HANDLE_LIST = handles.get('input_list', handles.get('list', self.DEFAULT_INPUT_HANDLE_LIST))
         self.INPUT_HANDLE_START = handles.get('start', self.DEFAULT_INPUT_HANDLE_START)

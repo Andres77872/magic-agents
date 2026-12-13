@@ -71,25 +71,25 @@ async def test_nested_hook_finishes_before_both_original_inputs_are_delivered(lo
         parser("side"),
         {"id": "end", "type": "end"},
     ]
-    edges = [edge("hook-a", "side", "handle-user-output", "handle_parser_input", "hook-b")]
+    edges = [edge("hook-a", "side", "user", "handle_parser_input", "hook-b")]
     if loop:
         nodes.append({"id": "loop", "type": "loop"})
         edges.extend([
-            edge("input", "loop", "handle_user_message", "handle_list"),
-            edge("loop", "target", "handle_item", "handle_parser_input", "hook-a"),
-            edge("target", "loop", "handle_parser_output", "handle_loop"),
-            edge("loop", "end", "handle_end", "handle_flow_input"),
+            edge("input", "loop", "message", "list"),
+            edge("loop", "target", "item", "handle_parser_input", "hook-a"),
+            edge("target", "loop", "text", "loop"),
+            edge("loop", "end", "end", "input"),
         ])
         message = '["alpha", "beta"]'
         expected = ["alpha", "beta"]
     else:
         edges.extend([
-            edge("input", "target", "handle_user_message", "handle_parser_input", "hook-a"),
-            edge("target", "end", "handle_parser_output", "handle_flow_input"),
+            edge("input", "target", "message", "handle_parser_input", "hook-a"),
+            edge("target", "end", "text", "input"),
         ])
         message = "payload"
         expected = ["payload"]
-    graph = build({"nodes": nodes, "edges": edges, "debug": False}, message=message)
+    graph = build({"schema_version": 2, "nodes": nodes, "edges": edges, "debug": False}, message=message)
     timeline = []
     record_deliveries(graph.nodes["target"], timeline, "target-deliver")
     record_deliveries(graph.nodes["side"], timeline, "side-deliver")
@@ -130,17 +130,17 @@ async def test_skipped_hook_side_route_preserves_only_active_convergent_input(ac
         {"id": "end", "type": "end"},
     ]
     edges = [
-        edge("input", "loop", "handle_user_message", "handle_list"),
-        edge("loop", "route", "handle_item", "handle_input"),
+        edge("input", "loop", "message", "list"),
+        edge("loop", "route", "item", "input"),
         edge("route", "target", "yes", "handle_parser_input"),
         edge("route", "dead", "no", "handle_parser_input", "hook-a"),
-        edge("hook-a", "side", "handle-user-output", "handle_parser_input"),
-        edge("target", "loop", "handle_parser_output", "handle_loop"),
-        edge("loop", "end", "handle_end", "handle_flow_input"),
+        edge("hook-a", "side", "user", "hook_value"),
+        edge("target", "loop", "text", "loop"),
+        edge("loop", "end", "end", "input"),
     ]
     if active_alternative:
         edges.append(edge("route", "side", "yes", "handle_parser_input"))
-    graph = build({"nodes": nodes, "edges": edges, "debug": False}, message='["alpha", "beta"]')
+    graph = build({"schema_version": 2, "nodes": nodes, "edges": edges, "debug": False}, message='["alpha", "beta"]')
     seen = []
     side = graph.nodes["side"]
     original = side.process

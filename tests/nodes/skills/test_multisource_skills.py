@@ -49,15 +49,15 @@ def xy_graph(*, y_enabled=True, y_id='release-notes'):
     def wire(id,source,target,output,input):
         edges.append({'id':id,'source':source,'target':target,'sourceHandle':output,'targetHandle':input})
     # Expected source order is this declared edge order, independent of arrival.
-    wire('x-a','skills-x','llm-a','handle-skills','handle-skills')
-    wire('x-b','skills-x','llm-b','handle-skills','handle-skills')
-    wire('y-b','skills-y','llm-b','handle-skills','handle-skills')
+    wire('x-a','skills-x','llm-a','skills','skills')
+    wire('x-b','skills-x','llm-b','skills','skills')
+    wire('y-b','skills-y','llm-b','skills','skills')
     for name in ('a','b'):
-        wire(f'client-{name}','client',f'llm-{name}','handle-client-provider','handle-client-provider')
-        wire(f'input-{name}','input',f'llm-{name}','handle_user_message','handle_user_message')
-        wire(f'system-{name}',f'system-{name}',f'llm-{name}','handle_text_output','handle-system-context')
-        wire(f'output-{name}',f'llm-{name}',f'end-{name}','handle_generated_content','handle_flow_input')
-    return {'nodes':nodes,'edges':edges,'contract_config':{'mode':'strict'},'timeout':3.0}
+        wire(f'client-{name}','client',f'llm-{name}','client','client')
+        wire(f'input-{name}','input',f'llm-{name}','message','message')
+        wire(f'system-{name}',f'system-{name}',f'llm-{name}','text','system')
+        wire(f'output-{name}',f'llm-{name}',f'end-{name}','content','input')
+    return {'schema_version': 2, 'nodes':nodes,'edges':edges,'timeout':3.0}
 
 
 def response(worker,calls=None):

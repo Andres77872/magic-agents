@@ -2,7 +2,7 @@
 
 One page per current built-in node type. This section is the detailed reference layer; the shorter wiki-level index is [../wiki/NODE_REFERENCE.md](../wiki/NODE_REFERENCE.md).
 
-Each page's **Version 2** section lists the port names graph JSON version 2 edges use ([../wiki/GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)); the `handle…` names elsewhere are the internal names version 1 graphs used.
+Each page's **Version 2** section lists the port names graph JSON version 2 edges use ([../wiki/GRAPH_FORMAT_V2.md](../wiki/GRAPH_FORMAT_V2.md)); the `handle…` names in runtime traces describe internal routing.
 
 ## Built-in nodes
 
