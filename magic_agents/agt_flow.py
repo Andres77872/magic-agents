@@ -817,6 +817,9 @@ def _build_internal(agt_data: dict, message: str, images: list[str] = None, load
                 scope = '/' + '/'.join(part.replace('~', '~0').replace('/', '~1') for part in path)
                 node_deps.setdefault('scope_node_id', scope)
             local_deps[node['id']] = node_deps
+        elif node['type'] == ModelAgentFlowTypesModel.LLM:
+            # A dependency for a root LLM must not authorize an inner node with the same id.
+            local_deps[node['id']] = dict(local_deps.get((*_node_path, node['id']), {}))
         elif node['type'] == ModelAgentFlowTypesModel.STORE:
             if store is None:
                 raise GraphValidationError([{

@@ -24,6 +24,27 @@ class LoopTopologyError(ValueError):
             f"other's body: a node runs once per item of a loop only when its loops nest.")
 
 
+def loop_wires(nodes: Mapping[str, Mapping], edges: Iterable[Mapping]) -> Iterable[tuple[str, str, str, str]]:
+    """Definition wires, including the scheduler's implicit source-to-observer links.
+
+    Preserve the caller's port dialect. Only the synthetic target handle is
+    immaterial to reachability, since it always belongs to a Hook.
+    """
+    for edge in edges:
+        if not isinstance(edge, Mapping):
+            continue
+        source, output = edge.get('source'), edge.get('sourceHandle')
+        target, port = edge.get('target'), edge.get('targetHandle')
+        if not all(isinstance(value, str) for value in (source, output, target, port)):
+            continue
+        yield source, output, target, port
+        hooks = edge.get('hooks')
+        if isinstance(hooks, Mapping) and hooks.get('enabled', True):
+            observer = hooks.get('hook_node_id')
+            if isinstance(observer, str) and nodes.get(observer, {}).get('type') == 'hook':
+                yield source, output, observer, 'context'
+
+
 def loop_bodies(loops: Mapping[str, tuple[str, str]],
                 edges: Iterable[tuple[str, str, str, str]]) -> dict[str, frozenset[str]]:
     """The body of each loop.

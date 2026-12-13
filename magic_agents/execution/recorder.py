@@ -242,6 +242,13 @@ class CoreRecorder:
                         node.update(retained)
                     if kind in {'node_start', 'node_output', 'node_end', 'node_error', 'llm_checkpoint', 'llm_response'}:
                         node[kind] = private_state if private_state is not None else data
+                    if kind == 'effect_prepared' and effect is not None and effect.kind == 'provider':
+                        # An admitted provider retry conclusively supersedes
+                        # its failed parent. There is no parent reply to recover.
+                        for prior in effect_records:
+                            if (prior.kind == 'provider' and prior.status == 'failed'
+                                    and node.get('provider_attempts', {}).get(prior.attempt_id) == 'failed'):
+                                node.setdefault('confirmed_attempts', {})[prior.attempt_id] = True
                     if kind in {'llm_start', 'llm_end'}:
                         node.setdefault('provider_attempts', {})[data['execution_id']] = data.get('status', 'running')
                     if kind == 'llm_response' and private_state.get('physical_attempt_id'):

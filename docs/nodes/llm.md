@@ -58,7 +58,7 @@ One `tools` input (cardinality many) takes every tool provider: `node_tool`, `fe
 | `iterate` | `false` | Re-run inside loop iterations when true. |
 | `history_messages` | `null` | Version 1 only: history written on the node; a list on the `chat` input follows it. `build(..., history_messages=...)` never reaches an llm by itself: wire the chat input's `history` (or a chat node) to `chat`. |
 | `max_messages` | `null` | Most messages other than system messages a request carries when no chat is wired, the current message included; magic-llm's `ModelChat` applies it when the request is sent (whole older turns left out; `COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT` when the current turn alone exceeds it). No default: unset, the conversation is sent whole. See [chat.md](chat.md#stm-windowing). |
-| `max_input_tokens` | `null` | Token budget of the request when no chat is wired; magic-llm's `ModelChat` applies it once when the request is sent (whole older turns left out; `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT` when system messages and the current turn alone exceed it). See [chat.md](chat.md#token-budget). |
+| `max_input_tokens` | `null` | Token budget of the request when no chat is wired; magic-llm's `ModelChat` applies it once when the request is sent (whole older turns left out; `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT` when system messages and the current turn alone exceed it). See [chat.md](chat.md#max_input_tokens-precedence). |
 | `truncation_strategy` | `"tail"` | `"tail"` (both budgets) or `"token_budget"` (the token budget alone). |
 | `model` | `null` | Usage/logging only. |
 | `reasoning_effort` | `null` | Provider-defined reasoning effort (OpenAI suggests `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); empty/null inherits provider defaults. Sent as magic-llm's `reasoning_config`, which each engine maps to its own setting (an engine with no mapping fails the call before any request, `PROVIDER_FEATURE_UNSUPPORTED`). A `reasoning_effort` only in `extra_data` stays a raw provider option. |
@@ -245,6 +245,33 @@ agent-loop argument (`stream`, `messages`, `chat`, `user_input`,
 data fails the node with magic-llm's `TypeError`. `max_iterations` in
 `extra_data` is taken as the loop's iteration budget when `agent_config` is
 not set.
+
+### Host-connected tools
+
+A host can bind a subset of connected function schemas to a private service.
+For example, a node with `search`, `quantity` and `answer` on its `tools` port
+can use this `data.agent_config` fragment.
+
+```json
+{"remote_tools":{"connection":"tools","execute":["search","quantity"]}}
+```
+
+The host supplies a run-local [ToolService](../../magic_agents/remote_tools.py)
+with the same alias in `deps={("agent",): {"tool_service": service}}` for a
+root LLM whose ID is `agent`. A nested node has its own full path. The host
+owns authentication and routing. Credentials and network destinations stay
+outside the graph and its checkpoint.
+
+Before each model round the service selects a subset of the connected
+catalog. Only selected executable names may be batched, subject to the
+service's `batchable` and `max_calls`. Each invocation gets its stable call ID,
+round and position. Independent calls may finish out of order. A terminal
+schema such as `answer` returns the pending call and ends this run. Its
+output excludes the internal retrieval transcript. The host handles the
+decision. A missing service or a selection outside the catalog fails the run.
+
+Use a schema-only catalog for this option. Local executable tools, the tool
+manifest, skills and built-in todo tools are incompatible with the connection.
 
 ### What the loop delivers, and in what order
 

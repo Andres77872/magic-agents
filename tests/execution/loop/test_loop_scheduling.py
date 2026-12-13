@@ -251,6 +251,64 @@ async def test_a_participant_inside_a_loop_body_is_refused_at_build():
     assert 'loop' in str(refused.value)
 
 
+@pytest.mark.parametrize('inside', [True, False])
+async def test_coordination_checks_before_and_after_lowering_agree(inside):
+    from magic_agents.spec import migrate_v1_to_v2
+    from magic_agents.util.coordination_validation import validate_coordination_definition
+
+    internal = coordinated(participant_in_body=inside)
+    authored = migrate_v1_to_v2(copy.deepcopy(internal))
+    for scope in (internal, authored):
+        diagnostics = validate_coordination_definition(scope, invocation=True)
+        if inside:
+            issue, = diagnostics
+            assert (issue.code, issue.node_path, issue.loop_id) == (
+                'unsupported_coordination_topology', ('review',), 'loop')
+        else:
+            assert not diagnostics
+
+
+async def test_nested_coordination_honors_hook_dependencies_and_custom_handles():
+    from magic_agents.util.coordination_validation import validate_coordination_definition
+
+    child = coordinated(participant_in_body=False)
+    loop = next(n for n in child['nodes'] if n['id'] == 'loop')
+    loop['data'] = {'handles': {'output_item': 'custom'}}
+    child['nodes'].append(node('observe', 'hook'))
+    item = next(e for e in child['edges'] if e['id'] == 'item')
+    item.update(sourceHandle='custom', hooks={'hook_node_id': 'observe'})
+    next(e for e in child['edges'] if e['id'] == 'ask-review').update(source='observe')
+    parent = {'nodes': [node('child', 'inner', {'magic_flow': child})], 'edges': []}
+    issue, = validate_coordination_definition(parent, invocation=True)
+    assert (issue.node_path, issue.loop_id) == (('child', 'review'), 'loop')
+    item['hooks']['enabled'] = False
+    assert not validate_coordination_definition(parent, invocation=True)
+
+
+async def test_overlap_through_an_edge_observer_matches_the_scheduler():
+    from magic_agents.spec import validate_spec
+
+    spec = v2([
+        node('in', 'user_input'), node('a', 'loop'), node('b', 'loop'),
+        node('x', 'parser', {'text': '{{ v }}'}), node('observer', 'hook'),
+        node('y', 'parser', {'text': '{{ v }}{{ observed }}'}), node('out', 'end'),
+    ], [
+        edge('a0', 'in', 'message', 'a', 'list'), edge('b0', 'in', 'message', 'b', 'list'),
+        edge('a1', 'a', 'item', 'x', 'v'), edge('b1', 'b', 'item', 'y', 'v'),
+        edge('a2', 'x', 'text', 'a', 'loop'), edge('b2', 'y', 'text', 'b', 'loop'),
+        edge('watch', 'observer', 'user', 'y', 'observed'), edge('result', 'b', 'end', 'out', 'input'),
+    ])
+    attachment = spec['edges'][2]['hooks'] = {'hook_node_id': 'observer'}
+    # With feedback from y, the observer path reaches b itself (nesting).
+    assert not validate_spec(spec)
+    # Without it, the two independent loops share only y.
+    spec['edges'] = [wire for wire in spec['edges'] if wire['id'] != 'b2']
+    errors = validate_spec(spec)
+    assert [e['node_ids'] for e in errors if e['code'] == 'LOOP_BODY_OVERLAP'] == [['a', 'b']]
+    attachment['enabled'] = False
+    assert not validate_spec(spec)
+
+
 async def test_loop_bodies_that_overlap_without_nesting_fail_at_build():
     """``b`` iterates inside ``a``'s body but feeds ``a``'s feedback from its own body."""
     spec = v2([

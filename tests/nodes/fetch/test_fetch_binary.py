@@ -270,7 +270,6 @@ async def test_form_fields_from_an_input_may_be_json_object_text_as_a_parser_ren
 @pytest.mark.parametrize(('fields', 'message'), [
     ({'binary': 'aGVsbG8='}, 'binary value'),                                # bare base64: not a binary value
     ({'binary': {'content_type': 'image/png', 'base64': 'not base64!'}}, 'base64'),
-    ({'binary': f'data:image/png;base64,{B64}', 'json_data': {'a': 1}}, 'one body'),
     ({'files': {'f': f'data:image/png;base64,{B64}'}, 'data': 'raw text'}, 'form fields'),
 ])
 async def test_a_malformed_binary_body_fails_before_sending(fields, message):
@@ -287,4 +286,19 @@ async def test_files_from_an_input_must_be_an_object_of_parts():
         built, events = await run(spec, inputs={'url': f'{base}/upload', 'files': ['data:,x']})
     (failure,) = failures(events)
     assert failure['error_type'] == 'TemplateError' and 'object' in failure['error_message']
+    assert seen == []
+
+
+async def test_static_conflicting_bodies_fail_during_validation():
+    from magic_agents.spec import validate_spec
+    errors = validate_spec(post(binary=f'data:image/png;base64,{B64}', json_data={'a': 1}))
+    assert any(e['code'] == 'INVALID_DATA' and e.get('field') == 'binary' for e in errors)
+
+
+async def test_conflicting_body_from_input_still_fails_before_sending():
+    spec = post([given('binary')], [edge('c', 'binary', 'value', 'send', 'binary')], json_data={'a': 1})
+    async with server() as (base, seen):
+        _, events = await run(spec, inputs={'url': f'{base}/upload', 'binary': f'data:image/png;base64,{B64}'})
+    (failure,) = failures(events)
+    assert failure['error_type'] == 'TemplateError' and 'one body' in failure['error_message']
     assert seen == []

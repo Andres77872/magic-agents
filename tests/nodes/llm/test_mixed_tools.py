@@ -178,3 +178,50 @@ async def test_a_schema_only_call_with_broken_arguments_goes_back_to_the_model(m
     assert (error['role'], error['tool_call_id']) == ('tool', 'c2')
     assert out(built, 'handle-tool-calls')['tool_calls'] == []
     assert out(built, 'handle_generated_content') == 'Never mind.'
+
+
+class Inventory:
+    alias = 'supply'
+
+    def __init__(self):
+        self.rounds, self.calls = [], []
+
+    async def select(self, *, round_number, catalog):
+        self.rounds.append((round_number, catalog))
+        return {'tools': ['stock'] if round_number == 1 else ['ask_user']}
+
+    async def invoke(self, **kwargs):
+        self.calls.append(kwargs)
+        return {'units': 42}
+
+
+def remote_graph(stream):
+    schema = {'type': 'function', 'function': {'name': 'stock', 'description': 'Check stock',
+              'parameters': {'type': 'object', 'properties': {'sku': {'type': 'string'}}}}}
+    return llm_graph({'stream': stream, 'agent_config': {
+        'remote_tools': {'connection': 'supply', 'execute': ['stock']}}},
+        outputs=('content', 'tool_calls'),
+        tools=[node('stock', 'node_tool', {'tool': schema}), node('ask', 'node_tool', {'tool': ASK})])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_remote_tool_selection_and_pending_output(monkeypatch, stream):
+    service = Inventory()
+    wire = OpenAIWire(*replies(stream, (None, [('c1', 'stock', {'sku': '101'})]),
+                              (None, [('c2', 'ask_user', {'question': 'How many of 42?'})]))).install(monkeypatch)
+    built, events = await run(remote_graph(stream), deps={('llm',): {'tool_service': service}})
+    assert not failures(events), failures(events)
+    assert [r['tools'][0]['function']['name'] for r in wire.requests] == ['stock', 'ask_user']
+    assert all(len(r['tools']) == 1 for r in wire.requests)
+    assert service.rounds == [(i, ['ask_user', 'stock']) for i in (1, 2)]
+    assert service.calls == [dict(round_number=1, index=0, count=1, call_id='c1', name='stock',
+                                  arguments={'sku': '101'})]
+    assert json.loads(wire.requests[1]['messages'][-1]['content']) == {'units': 42}
+    assert [item['id'] for item in out(built, 'handle-tool-calls')['tool_calls']] == ['c2']
+
+
+async def test_remote_tool_graph_requires_a_bound_connection(monkeypatch):
+    wire = OpenAIWire().install(monkeypatch)
+    _, events = await run(remote_graph(True))
+    assert failures(events)
+    assert wire.requests == []

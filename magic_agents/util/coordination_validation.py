@@ -20,6 +20,7 @@ class CoordinationDiagnostic:
     node_path: tuple[str, ...] = ()
     dependency_path: tuple[str, ...] = ()
     edge_path: tuple[str, ...] = ()
+    loop_id: str | None = None
 
 
 class CoordinationValidationError(ValueError):
@@ -74,8 +75,8 @@ def validate_coordination_definition(definition: dict[str, Any], *, path: tuple[
     diagnostics: list[CoordinationDiagnostic] = []
     actors: dict[str, tuple[str, MessagingConfig]] = {}
 
-    def error(code, message, node_id=None, dependency=(), edge_ids=()):
-        diagnostics.append(CoordinationDiagnostic(code, message, path + ((node_id,) if node_id else ()), tuple(dependency), tuple(edge_ids)))
+    def error(code, message, node_id=None, dependency=(), edge_ids=(), *, loop_id=None):
+        diagnostics.append(CoordinationDiagnostic(code, message, path + ((node_id,) if node_id else ()), tuple(dependency), tuple(edge_ids), loop_id))
 
     if any(marker in graph for marker in ("unresolved_messaging", "unresolved_hook_target", "unresolved_hook_child_calls")):
         error("invalid_coordination_config", "Resolve editor draft references before execution")
@@ -107,11 +108,14 @@ def validate_coordination_definition(definition: dict[str, Any], *, path: tuple[
         return diagnostics
     if graph.get("type", "graph") not in ("graph", "chat"):
         error("unsupported_coordination_topology", "Coordination requires an ordinary concurrently scheduled graph")
-    in_body = _participant_in_loop_body(nodes, edges, {item[0] for item in actors.values()})
+    # The API checks authored v2 graphs. build() checks lowered graphs, where
+    # each node uses its own internal (possibly renamed) handles.
+    in_body = _participant_in_loop_body(nodes, edges, {item[0] for item in actors.values()},
+                                        v2=graph.get('schema_version') == 2)
     if in_body is not None:
         error("unsupported_coordination_topology",
               f"Participant '{in_body[0]}' is inside the body of loop node '{in_body[1]}'; a participant runs "
-              f"once per activation, not once per loop item", in_body[0])
+              f"once per activation, not once per loop item", in_body[0], loop_id=in_body[1])
     if set(actors) != set(policy.allowed_participants):
         error("invalid_coordination_config", "allowedParticipants must exactly name enabled roles in this scope")
     if len(nodes) != len(raw_nodes):
@@ -172,25 +176,22 @@ def validate_coordination_definition(definition: dict[str, Any], *, path: tuple[
     return diagnostics
 
 
-def _participant_in_loop_body(nodes: dict, edges: list, participant_ids: set):
+def _participant_in_loop_body(nodes: dict, edges: list, participant_ids: set, *, v2: bool):
     """The first ``(participant, loop)`` whose participant sits in that loop's body, or None."""
-    from magic_agents.util.loop_topology import loop_bodies, nodes_in_bodies
+    from magic_agents.util.loop_topology import loop_bodies, loop_wires, nodes_in_bodies
     loops = {}
     for node_id, node in nodes.items():
         if node.get("type") != "loop":
+            continue
+        if v2:
+            loops[node_id] = ('item', 'loop')
             continue
         handles = (node.get("data") or {}).get("handles") or {}
         loops[node_id] = (handles.get("output_item", handles.get("item", "handle_item")),
                           handles.get("input_loop", handles.get("loop", "handle_loop")))
     if not loops or not participant_ids:
         return None
-    wires = [(edge.get("source"), edge.get("sourceHandle"), edge.get("target"), edge.get("targetHandle"))
-             for edge in edges if isinstance(edge, dict)]
-    for edge in edges:
-        hooks = (edge.get("hooks") or {}) if isinstance(edge, dict) else {}
-        if hooks.get("enabled") and hooks.get("hook_node_id"):
-            wires.append((edge.get("source"), edge.get("sourceHandle"), hooks["hook_node_id"], None))
-    return nodes_in_bodies(loop_bodies(loops, wires), sorted(participant_ids))
+    return nodes_in_bodies(loop_bodies(loops, loop_wires(nodes, edges)), sorted(participant_ids))
 
 
 def require_valid_coordination(definition: dict[str, Any], *, invocation=False) -> None:

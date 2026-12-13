@@ -372,10 +372,10 @@ class FetchToolCallable:
         if 'headers' in literal:
             headers = renderer.literal(headers, 'headers')
         else:
-            headers = {key: renderer.text(value, 'headers') for key, value in headers.items()}
+            headers = {key: renderer.header(key, value, url) for key, value in headers.items()}
         if 'headers' in overrides:
             override = _json_parse_mapping(overrides['headers'], "headers", self._tool_name)
-            headers.update({key: renderer.text(value, 'headers') for key, value in override.items()})
+            headers.update({key: renderer.header(key, value, url) for key, value in override.items()})
         check_header_values(headers)
 
         params = overrides['params'] if 'params' in overrides else _json_parse_mapping(
@@ -681,7 +681,7 @@ class NodeFetch(Node):
         if 'headers' in literal:
             headers = renderer.literal(headers, 'headers')
         else:
-            headers = {key: renderer.text(value, 'headers') for key, value in headers.items()}
+            headers = {key: renderer.header(key, value, url) for key, value in headers.items()}
         check_header_values(headers, {"method": self.method})
 
         json_data = data = params = None

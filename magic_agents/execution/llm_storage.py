@@ -19,6 +19,7 @@ class CoreAttemptControl:
     def __init__(self, scope, node, delegate=None):
         self.scope, self.node, self.delegate = scope, node, delegate
         self.attempts = {}
+        self._failed_without_output = {}
 
     async def before_attempt(self, attempt):
         self.node.active_response_id = attempt.provider_attempt_id
@@ -35,9 +36,16 @@ class CoreAttemptControl:
         effect = EffectRecord(effect_id=attempt.provider_attempt_id,
             attempt_id=attempt.provider_attempt_id, kind='provider', status='prepared',
             request_digest=hashlib.sha256(canonical_bytes(request)).hexdigest(), cause=self.node.cause)
+        # A provider failure can leave usage unknown. Resolve that dispatch
+        # only when the engine admits a follow-up in the same logical call.
+        # Commit both changes together so recovery never sees a gap.
+        parent = (attempt.request_operation_id, request['parent_attempt_id'])
+        prior = self._failed_without_output.get(parent)
         await self.scope.record('effect_prepared', {'effect_id': effect.effect_id,
             'execution_id': attempt.provider_attempt_id, 'parent_execution_id': self.node.execution_id,
-            'request': request}, node_id=self.node.node_id, effect=effect)
+            'request': request}, node_id=self.node.node_id, effect=effect,
+            effect_records=(prior,) if prior is not None else ())
+        self._failed_without_output.pop(parent, None)
         effect = effect.model_copy(update={'status': 'dispatched'})
         self.attempts[attempt.provider_attempt_id] = effect
         await self.scope.record('llm_start', {'execution_id': attempt.provider_attempt_id,
@@ -94,6 +102,9 @@ class CoreAttemptControl:
                 raise
             if delegate_error is not None:
                 raise delegate_error
+            if outcome.status == 'failed' and not outcome.semantic_output:
+                key = (attempt.request_operation_id, attempt.provider_attempt_id)
+                self._failed_without_output[key] = effect.model_copy(update={'status': 'failed'})
 
 
 class CoreLoopControl:

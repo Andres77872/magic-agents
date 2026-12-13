@@ -431,6 +431,14 @@ class HookRelay(AgentHooks):
                 counts[name] = value
         return counts
 
+    def _reported_usage(self, usage: Any) -> bool:
+        # A provider's explicit zero report differs from a chunk's default
+        # UsageModel(). Keep the raw provider markers as well as positive counts.
+        if self._usage_counts(usage):
+            return True
+        data = self._usage_to_plain_dict(usage)
+        return isinstance(data.get("provider_usage"), dict) or bool(data.get("total_tokens_source"))
+
     def observe_stream_chunk(self, chunk: Any) -> None:
         """Record the usage a chunk of the current streamed LLM call reports.
 
@@ -440,7 +448,7 @@ class HookRelay(AgentHooks):
         """
         usage = getattr(chunk, 'usage', None)
         counts = self._usage_counts(usage)
-        if not counts:
+        if not counts and not self._reported_usage(usage):
             return
         previous = self._usage_counts(self._stream_usage)
         usage = copy.deepcopy(usage)
@@ -523,11 +531,11 @@ class HookRelay(AgentHooks):
         usage_outputs = self._usage_detail_outputs(usage, response_id=getattr(response, 'id', None))
         request_id = usage_outputs.get("provider_request_id")
         streamed = self._stream_usage is not None
-        if not self._usage_counts(usage) and streamed:
+        if not self._reported_usage(usage) and streamed:
             usage = self._stream_usage
             usage_outputs = {**self._usage_detail_outputs(usage), "provider_request_id": request_id}
         self._stream_usage = None
-        usage_reported = bool(self._usage_counts(usage))
+        usage_reported = self._reported_usage(usage)
         if not usage_reported:
             usage_outputs = {**self._usage_detail_outputs(None), "provider_request_id": request_id}
         self._current_provider_request_id = request_id

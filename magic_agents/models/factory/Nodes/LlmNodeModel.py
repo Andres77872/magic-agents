@@ -15,11 +15,27 @@ def normalize_reasoning_effort(value: Any) -> Optional[str]:
     return value.strip() or None
 
 
+class RemoteTools(BaseModel):
+    """An opaque host connection alias and the names it may execute from the node's tools."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    connection: str = Field(pattern=r'^[a-zA-Z0-9_-]+$')
+    execute: list[str] = Field(min_length=1)
+
+    @field_validator('execute')
+    @classmethod
+    def check_names(cls, value):
+        if any(not name.strip() for name in value) or len(set(value)) != len(value):
+            raise ValueError("Expected distinct tool names")
+        return value
+
+
 class AgentExecutionConfig(BaseModel):
     """Serializable limits for the agent loop, separate from provider kwargs."""
 
     model_config = ConfigDict(extra='forbid', strict=True, allow_inf_nan=False)
 
+    remote_tools: Optional[RemoteTools] = None
     max_iterations: int = Field(default=150, ge=1)
     wall_clock_timeout: Optional[float] = Field(default=None, gt=0)
     per_tool_timeout: float = Field(default=30.0, gt=0)

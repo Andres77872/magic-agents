@@ -78,6 +78,7 @@ class NodeLLM(Node):
                  node_id: str,
                  debug: bool = False,
                  handles: Optional[dict] = None,
+                 tool_service=None,
                  **kwargs):
         super().__init__(
             debug=debug,
@@ -121,6 +122,7 @@ class NodeLLM(Node):
         self._structured_output = data.structured_output
         self._base_extra_data = dict(data.extra_data or {})
         self._agent_config = data.agent_config
+        self._tool_service = tool_service
         self._tool_manifest = data.tool_manifest
         self.messaging = data.messaging.model_copy(deep=True) if data.messaging else None
         # History written on this node (data.history_messages), used when no chat
@@ -1175,6 +1177,14 @@ class NodeLLM(Node):
 
         # Collect tools from tool-prefixed input handles
         tools_schemas, tool_functions, mcp_instructions = await self._collect_tools()
+        remote = None
+        if self._agent_config is not None and self._agent_config.remote_tools is not None:
+            from magic_agents.remote_tools import RemoteToolPolicy
+            if tool_functions or self._agent_config.builtin_todo_tools or self._tool_manifest or self._skills_bundle:
+                raise ValueError('A remote tool catalog must contain only the connected function schemas')
+            remote = RemoteToolPolicy(self._agent_config.remote_tools, self._tool_service,
+                                      self._schema_only_names(tools_schemas, {}))
+            tool_functions.update({name: remote.bind(name) for name in remote.executable})
         client_tool_names = self._schema_only_names(tools_schemas, tool_functions)
         schema_only_tools_present = bool(client_tool_names)
         
@@ -1212,11 +1222,24 @@ class NodeLLM(Node):
         if self._skills_bundle is not None:
             yield {'type': 'debug', 'content': {'event_type': 'SKILLS_AVAILABLE', 'node_id': self.node_id,
                 'data': {'skills': {**self._skills_bundle.safe_summary(), 'loaded_ids': []}}}}
-        agent_loop_required = (bool(tool_functions) or subagent_bundle.registered_count > 0
+        agent_loop_required = (remote is not None or bool(tool_functions) or subagent_bundle.registered_count > 0
                               or coordination is not None and self.node_id in coordination.roles)
         from magic_agents.execution.llm_storage import configure_core_llm, core_generate, core_stream
         native_executor = configure_core_llm(native_options, provider_options, tool_functions,
             native_executor, agent_loop=agent_loop_required)
+
+        if remote is not None:
+            from magic_llm.agent.control import AgentControlError
+            from magic_llm.agent.tool_executor import ToolExecutor
+            if native_executor is None:
+                native_executor = ToolExecutor()
+            native_executor.propagate_errors(AgentControlError, TimeoutError)
+            native_options.update(tool_policy=remote, content_separator='')
+            if native_options.get('continuation') is None:
+                # Preserve the original profile's context limits on every iteration.
+                initial = copy.copy(chat)
+                initial.messages = copy.deepcopy([m for m in chat.get_messages() if m.get('role') != 'system'])
+                native_options['initial_chat'] = initial
 
         def loop_options():
             options = self._agent_loop_options(chat)
@@ -1604,7 +1627,10 @@ class NodeLLM(Node):
         if schema_only_tools_present:
             if pending_stop is not None:
                 final_tool_calls = hook_relay.pending_tool_calls(pending_stop.pending)
-                client_messages = hook_relay.client_messages()
+                # A service-bound terminal action closes this invocation. Sending
+                # its private retrieval history as a client continuation would
+                # expose results and invite a second run for the same turn.
+                client_messages = [] if remote is not None else hook_relay.client_messages()
             elif agent_loop_required:
                 final_tool_calls = []  # Every call was executed; the loop answered.
             else:
@@ -2026,6 +2052,8 @@ register_node(NodeDefinition(
                  'schema-only tool ends the run with the pending calls on the tool-calls output.'),
     node_class=NodeLLM,
     config_model=LlmNodeModel,
+    factory=lambda data, extra, context: NodeLLM(data=LlmNodeModel(**data), **extra,
+                                                  tool_service=context.node_deps().get('tool_service')),
     inputs=(
         Port(NodeLLM.DEFAULT_INPUT_CLIENT_PROVIDER, T.MODEL, 'The model client.', required=True,
              cardinality='one', rename=('client_provider', 'client'), name='client'),

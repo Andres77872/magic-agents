@@ -207,8 +207,7 @@ def _graph(spec: Any, path: tuple, ctx: _Context) -> None:
 
     _outputs(by_id, path, ctx)
     _loops(by_id, edges, path, ctx)
-    if ctx.inputs is not UNSET:
-        _named_inputs(by_id, path, ctx)
+    _named_inputs(by_id, path, ctx)
     if ctx.clients is not UNSET:
         _chat_roles(by_id, edges, path, ctx)
 
@@ -308,6 +307,14 @@ def _data(definition, node_id: str, data: dict, path: tuple, ctx: _Context) -> N
         return
     if data.get('policy') is not None:
         _policy(definition, node_id, data, path, ctx)
+    if node_type == 'fetch':
+        bodies = {field for field in ('binary', 'files', 'json_data', 'data') if data.get(field) is not None}
+        if 'binary' in bodies and len(bodies) > 1:
+            ctx.add('INVALID_DATA', 'A binary Fetch body cannot also use files, data or json_data.',
+                    path, node_id=node_id, field='binary')
+        elif {'files', 'json_data'} <= bodies:
+            ctx.add('INVALID_DATA', 'A multipart Fetch body cannot also use json_data.',
+                    path, node_id=node_id, field='files')
     if node_type == 'user_input' and data.get('input') is not None:
         port = data.get('port')
         if port in NON_INPUT_PORT_TYPES:
@@ -542,20 +549,22 @@ def _outputs(by_id: dict, path: tuple, ctx: _Context) -> None:
 
 def _loops(by_id: dict, edges: list, path: tuple, ctx: _Context) -> None:
     """Loop bodies nest or stay apart (LOOP_BODY_OVERLAP)."""
-    from magic_agents.util.loop_topology import LoopTopologyError, loop_bodies, loop_owners
+    from magic_agents.util.loop_topology import LoopTopologyError, loop_bodies, loop_owners, loop_wires
     loops = {node_id: ('item', 'loop') for node_id, node in by_id.items() if node.get('type') == 'loop'}
     if len(loops) < 2:
         return
-    wires = [(edge['source'], edge['sourceHandle'], edge['target'], edge['targetHandle']) for edge in edges
-             if isinstance(edge, Mapping) and all(isinstance(edge.get(key), str)
-                                                  for key in ('source', 'sourceHandle', 'target', 'targetHandle'))]
     try:
-        loop_owners(loop_bodies(loops, wires))
+        loop_owners(loop_bodies(loops, loop_wires(by_id, edges)))
     except LoopTopologyError as error:
         ctx.add(error.code, str(error), path, node_ids=list(error.loop_ids))
 
 
 def _named_inputs(by_id: dict, path: tuple, ctx: _Context) -> None:
+    chat = [key for key, node in by_id.items() if node.get('type') == 'user_input'
+            and isinstance(node.get('data') or {}, dict) and (node.get('data') or {}).get('input') is None]
+    if len(chat) > 1:
+        ctx.add('INPUT_DUPLICATE', 'Only one user_input can receive the chat message. Give the others an input name.',
+                path, node_ids=chat)
     declared: dict[str, tuple] = {}
     for node_id, node in by_id.items():
         data = node.get('data') or {}
@@ -567,7 +576,7 @@ def _named_inputs(by_id: dict, path: tuple, ctx: _Context) -> None:
                                        f"'{node_id}'.", path, input=name, node_id=node_id)
             continue
         declared[name] = (node_id, data)
-    if path:
+    if path or ctx.inputs is UNSET:
         return  # an inner flow's named inputs are ports of its inner node (checked there)
     provided = ctx.inputs
     if provided is None:

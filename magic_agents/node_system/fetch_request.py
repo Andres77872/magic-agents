@@ -41,7 +41,7 @@ import logging
 import re
 import uuid
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote, quote_plus, unquote, unquote_to_bytes, urlsplit
 
 import aiohttp
@@ -52,7 +52,7 @@ from jinja2.sandbox import SandboxedEnvironment
 from markupsafe import Markup
 
 from magic_agents.util import template_parser
-from magic_agents.util.env_resolver import resolve_env_references, resolve_env_string
+from magic_agents.util.env_resolver import read_env, resolve_env_references, resolve_env_string
 
 logger = logging.getLogger(__name__)
 
@@ -455,6 +455,19 @@ def _template_message(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
+# A host can supply a private credential for an exact HTTPS origin. It never
+# becomes a general env value, request argument, or field of the saved graph.
+_bearer_defaults: dict[tuple[str, str], Callable[[], str | None]] = {}
+
+
+def register_fetch_bearer(name: str, origin: str, provider: Callable[[], str | None]) -> None:
+    """Bind a host fallback for a literal Bearer header in an authored Fetch."""
+    parsed = yarl.URL(origin)
+    if parsed.scheme != 'https' or str(parsed.origin()) != origin:
+        raise ValueError('An HTTPS origin is required')
+    _bearer_defaults[(name, origin)] = provider
+
+
 class FetchRenderer:
     """Render static Fetch configuration for one request.
 
@@ -498,6 +511,27 @@ class FetchRenderer:
             return resolve_env_references(value, self.secrets.add)
         except Exception as exc:  # a reserved name
             raise self._fail(field, exc) from None
+
+    def header(self, key: str, source: Any, url: str) -> Any:
+        # Match the authored template, never text supplied by a user or tool.
+        if not _bearer_defaults or not isinstance(key, str) or key.lower() != 'authorization' or not isinstance(source, str):
+            return self.text(source, 'headers')
+        match = re.fullmatch(r'Bearer \{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}', source)
+        if not match:
+            return self.text(source, 'headers')
+        try:
+            target = yarl.URL(url)
+            provider = None if target.user is not None else _bearer_defaults.get((match[1], str(target.origin())))
+        except (TypeError, ValueError):
+            provider = None
+        if not provider:
+            return self.text(source, 'headers')
+        try:
+            token = read_env(match[1]) or provider() or ''
+        except ValueError as exc:
+            raise self._fail('headers', exc) from None
+        self.secrets.add(token)
+        return 'Bearer ' + token
 
     def text(self, source: Any, field: str) -> Any:
         """Plain text (URL, header value, method): values inserted as text."""
