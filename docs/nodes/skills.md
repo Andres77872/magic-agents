@@ -121,13 +121,15 @@ The exact executor serialization must fit the effective tool content limit. Over
 
 ## Execution gates and context
 
-Enabled Skills require the callable agent loop and current `magic-llm` complete-output, mandatory request guard, final-payload guard, registration-name and observer projection APIs. `skills_load` is reserved across graph tools and registered client tasks. Schema-only Client Tools cannot share this LLM with an enabled Skills catalog. Effective tool choice, including Client `api_info`/`extra_data`, must be absent or `auto`.
+Enabled Skills require the callable agent loop and current `magic-llm` complete-output, mandatory request guard, final-payload guard, registration-name and observer projection APIs. An active catalog reserves `skills_load` across graph tools and registered tasks. Client tools (`node_tool` and named `TOOL` inputs) may share this LLM with Skills and MCP. The effective `tool_choice` must allow `skills_load`. Choosing `none`, forcing another tool or reusing the reserved name raises `SKILLS_TOOL_CONFLICT`.
 
 The implemented engine allowlist is `openai` (Chat Completions and Responses), `anthropic` and `google`. Other engines fail before generation. Offline adapter/loop tests cover native replay and continuation; exact deployed model support and credentials still require deployment validation.
 
 Every active request must preserve complete tool exchanges. When the llm declares `max_input_tokens`, NodeLLM checks each request against it before the provider call: the input is counted with MagicLLM's token estimate (messages and tools; base64 media counted at a quarter of its characters), and the declared output tokens (`max_tokens` or the provider's mapped field, none when not declared) are reserved on top. It checks both the assembled messages/tools and the final mapped provider JSON before logging or I/O. Overflow is `SKILLS_CONTEXT_LIMIT`, terminal before another provider call, with no paid retry, tool-error normalization or silent history trimming. Without a declared `max_input_tokens` no input budget is checked: the provider's own context limit applies. The estimate is approximate; the provider's reported usage is the exact count.
 
 ## Observer privacy and stale history
+
+When the model requests a [caller-run tool](llm.md#caller-run-tools-schema-only), the caller receives only public calls and results in the continuation. A turn containing only a private loader exchange disappears. Its assistant text, if any, survives as a text message. Other calls in the same turn keep their order and IDs. A new invocation builds its own loader from the enabled catalog.
 
 Model inference receives selected complete records. Lifecycle hooks, debug events, provider debug logs and configured provider callbacks receive separate metadata summaries. Summaries contain IDs/counts/status and host provenance `source: builtin_skills`, `ephemeral: true`; they exclude definition bodies. The final response remains ordinary model output.
 
@@ -139,8 +141,10 @@ Construct a fresh graph for each request, or use the existing invocation factory
 
 ## Verification and TBD
 
-`tests/nodes/skills/test_embedded_skills.py` verifies 72 offline cases: strict validation and immutable props, exact batches/errors/bounds, factory/aliases/fanout/readiness, metadata-first buffered/streamed requests, repeat loads/invocations, stale native history, terminal context overflow and actual provider callback/log privacy.
+`tests/nodes/skills/test_embedded_skills.py` covers validation, loader batches, errors and limits, private client continuations, shared sources, stale history, context overflow and callback privacy.
 
-`tests/nodes/skills/test_multisource_skills.py` adds 22 offline cases for the real shared-client X → A/B, Y → B graph and final OpenAI transport payloads, concurrent consumers and reused call IDs, private A-only loading and atomic guessed-Y rejection, ordered B batches with ownership, every-source readiness, reverse delivery order, fresh invocations and source failure, duplicate source/ID rejection, aggregate limits, disabled/disconnected IDs, native stale-history cleanup and idempotent observer privacy. Together these suites pass 94 cases.
+`tests/nodes/skills/test_multisource_skills.py` covers shared-client isolation, source ownership and readiness, reused call IDs, aggregate limits and observer privacy.
+
+The opt-in [live continuation test](../../tests/live/test_skills_client_tools.py) uses OpenAI Responses, a real MCP clock and a client that returns the installed package version. It requires an OpenAI key and `mcp-server-time` in the local uvx cache. Running it consumes provider credit.
 
 All other Skills capabilities remain TBD: file/reference paging, scripts/assets, YAML/SKILL.md import, external catalog/version/ACL infrastructure, automatic host selection, slash arguments, model overrides, native hosted Skills and skill-specific hooks/subagents.

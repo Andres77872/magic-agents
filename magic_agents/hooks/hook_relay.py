@@ -171,8 +171,8 @@ class HookRelay(AgentHooks):
         self.provider_extra: Dict[str, Any] = {}
         self.last_response: Any = None
         self.final_response: Any = None
-        # Every assistant turn that called tools, in order: (text, calls in
-        # OpenAI format), and each executed call's result message by call id.
+        # Client continuation only: assistant text, public calls in OpenAI
+        # format and their executed results. The loop owns the full history.
         self._turns: List[tuple] = []
         self._turn_step: Optional[int] = None
         self._results_by_call: Dict[str, Dict[str, Any]] = {}
@@ -554,6 +554,11 @@ class HookRelay(AgentHooks):
         )
         self._safe_invoke_sync("on_llm_end", context)
 
+    def _is_skills_loader(self, tool_name: str) -> bool:
+        # The name belongs to the host only while this invocation has active Skills.
+        from magic_agents.skills import SKILLS_TOOL_NAME
+        return bool(self._skills_marker_fields) and tool_name == SKILLS_TOOL_NAME
+
     def on_tool_start(
         self,
         tool_name: str,
@@ -578,10 +583,10 @@ class HookRelay(AgentHooks):
             arguments: The parsed tool arguments.
             state: The current agent state (read-only).
         """
-        self._record_turn_call(tool_name, tool_call_id, arguments, state)
+        private_skills = self._is_skills_loader(tool_name)
+        self._record_turn_call(tool_name, tool_call_id, arguments, state, private=private_skills)
         if tool_name in self.client_tool_names:
             return  # Run by the caller: no tool hooks, not a runtime tool call.
-        private_skills = bool(self._skills_marker_fields) and tool_name == 'skills_load'
         marker = {}
         if private_skills:
             marker = dict(self._skills_marker_fields)
@@ -641,8 +646,9 @@ class HookRelay(AgentHooks):
             state: The current agent state (read-only).
         """
         tool_name = getattr(result, 'name', 'unknown')
+        private_skills = self._is_skills_loader(tool_name)
         marker = {}
-        if self._skills_marker_fields and tool_name == 'skills_load':
+        if private_skills:
             from magic_agents.skills import safe_loader_result
             result = safe_loader_result(result)
             summary = json.loads(result.content)
@@ -713,8 +719,9 @@ class HookRelay(AgentHooks):
                     self._tool_events.append({"type": "event", "event": event})
         code = self._tool_failure_codes.pop(entry["tool_call_id"], None) if result.is_error else None
         self._tool_events.append({"type": "tool_result", "data": entry, **({"error_code": code} if code else {})})
-        self._results_by_call[entry["tool_call_id"]] = {
-            "role": "tool", "tool_call_id": entry["tool_call_id"], "content": result.content}
+        if not private_skills:
+            self._results_by_call[entry["tool_call_id"]] = {
+                "role": "tool", "tool_call_id": entry["tool_call_id"], "content": result.content}
 
     def on_loop_complete(
         self, final_response: ModelChatResponse, state: AgentState
@@ -762,13 +769,16 @@ class HookRelay(AgentHooks):
 
     # === Calls the caller runs (schema-only tools beside executed ones) ===
 
-    def _record_turn_call(self, tool_name: str, tool_call_id: str, arguments: Any, state: AgentState) -> None:
-        """Group the calls of one model turn (all on_tool_start calls between two responses)."""
+    def _record_turn_call(self, tool_name: str, tool_call_id: str, arguments: Any, state: AgentState,
+                          *, private: bool) -> None:
+        """Keep the turn's text even when its first or only call is private."""
         self._last_state = state
         if self._turn_step is None:
             content = getattr(self.last_response, 'content', None)
             self._turns.append((content if isinstance(content, str) and content else None, []))
             self._turn_step = self._iteration_from_state(state)
+        if private:
+            return
         self._turns[-1][1].append({
             "id": tool_call_id, "type": "function",
             "function": {"name": tool_name,
@@ -806,9 +816,13 @@ class HookRelay(AgentHooks):
         return [dict(call) for call in (self._turns[-1][1] if self._turns else []) if call["id"] in ids]
 
     def client_messages(self) -> List[Dict[str, Any]]:
-        """Every tool-calling turn of the loop and its executed results, in OpenAI format."""
+        """Public turns and tool results to append before the caller's own results."""
         messages: List[Dict[str, Any]] = []
         for content, calls in self._turns:
+            if not calls:
+                if content:
+                    messages.append({"role": "assistant", "content": content})
+                continue
             messages.append({"role": "assistant", "content": content, "tool_calls": [dict(call) for call in calls]})
             messages.extend(dict(self._results_by_call[call["id"]]) for call in calls
                             if call["id"] in self._results_by_call)

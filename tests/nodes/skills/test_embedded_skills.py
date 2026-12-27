@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 from magic_llm import MagicLLM
+from magic_llm.agent.bundle import SubagentBundle
 from magic_llm.agent.request import AgentRequestContext
 from magic_llm.agent.tool_executor import ToolExecutor
-from magic_llm.agent.types import CanonicalToolCall, ToolResult, TaskManifest
+from magic_llm.agent.types import AgentState, CanonicalToolCall, ToolResult, TaskManifest
 from magic_llm.model import ModelChat
 from magic_llm.model.ModelChatResponse import ModelChatResponse
 from magic_agents.agt_flow import build, create_node
@@ -251,7 +252,34 @@ async def test_no_source_and_all_disabled_keep_direct_baseline(disabled):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case',['missing','schema_only','collision','choice_none','inherited_choice','unsupported_provider','registered_collision'])
+async def test_skill_load_is_private_when_a_client_call_stops_the_same_turn():
+    """MA-6 live version lookup, exercising the pending-turn callback with the real loader."""
+    client = MagicLLM(engine='openai', model='gpt-4o-mini', endpoint='responses')
+    node = llm_node(client, bundle())
+    node._prepare_skills()
+    schemas = [{'type': 'function', 'function': {'name': 'get_client_version'}}]
+    functions = {}
+    node._install_skills(client, ModelChat(), schemas, functions, SubagentBundle())
+    relay = node._loop_relay(client, {'get_client_version'}, functions)
+    executor = ToolExecutor()
+    executor.register('skills_load', functions['skills_load'])
+    load = CanonicalToolCall(id='load', name='skills_load', arguments={'skill_ids': ['release-notes']})
+    version = CanonicalToolCall(id='version', name='get_client_version', arguments={})
+    state = AgentState()
+    for call in (load, version):
+        relay.on_tool_start(call.name, call.id, call.arguments, state)
+    result = await executor.execute_async(load)
+    relay.complete_pending_turn([result])
+
+    assert PRIVATE in result.content and PROPS_PRIVATE in result.content
+    assert relay.skills_loaded_ids == ['release-notes']
+    pending = relay.pending_tool_calls([version])
+    assert [item['id'] for item in pending] == ['version']
+    assert relay.client_messages() == [{'role': 'assistant', 'content': None, 'tool_calls': pending}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case',['missing','client_name_collision','collision','choice_none','inherited_choice','unsupported_provider','registered_collision'])
 async def test_active_catalog_preflight_fails_before_provider(case):
     client,wire=client_with_wire_responses([None])
     node=llm_node(client,bundle())
@@ -264,7 +292,7 @@ async def test_active_catalog_preflight_fails_before_provider(case):
         assert not wire
         return
     node._prepare_skills()
-    if case=='schema_only': schemas=[{'type':'function','function':{'name':'client_tool','parameters':{'type':'object','properties':{}}}}]
+    if case=='client_name_collision': schemas=[{'type':'function','function':{'name':'skills_load','parameters':{'type':'object','properties':{}}}}]
     if case=='collision': functions={'skills_load':lambda:None}
     if case=='choice_none': node.extra_data={'tool_choice':'none'}
     if case=='inherited_choice': client.llm.kwargs['tool_choice']='none'

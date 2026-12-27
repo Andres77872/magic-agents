@@ -348,8 +348,6 @@ class NodeLLM(Node):
         bundle = self._skills_bundle
         if not bundle or not bundle.skills:
             return
-        if self._has_schema_only_tools(schemas, functions):
-            raise OperationFailure('SKILLS_TOOL_CONFLICT', 'Skills loader cannot be combined with schema-only client tools')
         names = {self._extract_tool_name(schema) or getattr(schema, '__name__', '')
                  for schema in [*schemas, *getattr(subagent_bundle, 'tool_schemas', [])]} | set(functions)
         registered_names = client.registered_tool_names() if callable(getattr(client, 'registered_tool_names', None)) else frozenset()
@@ -583,9 +581,6 @@ class NodeLLM(Node):
         return frozenset(name for schema in tools_schemas if isinstance(schema, dict)
                          and (name := self._extract_tool_name(schema)) and name not in tool_functions)
 
-    def _has_schema_only_tools(self, tools_schemas: list, tool_functions: dict) -> bool:
-        return bool(self._schema_only_names(tools_schemas, tool_functions))
-
     @staticmethod
     def _extract_tool_name(schema: Any) -> str | None:
         if not isinstance(schema, dict):
@@ -681,8 +676,8 @@ class NodeLLM(Node):
         """The calls the caller runs, as the tool-calls output carries them.
 
         ``messages`` (OpenAI format) is what the caller adds to the history
-        before its ``role: tool`` results: every assistant turn of this run
-        and the results of the calls it executed. Empty when nothing is pending.
+        before its ``role: tool`` results: public assistant turns and executed
+        results, excluding private Skills exchanges. Empty when nothing is pending.
         """
         if messages is None:
             messages = [_assistant_call_message(self.generated, tool_calls)] if tool_calls else []

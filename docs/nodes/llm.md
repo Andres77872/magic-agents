@@ -330,22 +330,24 @@ A `node_tool` (or a TOOL named input) is a definition only: the caller runs it.
   goes on, so the model can retry.
 
 `tool_calls` then carries
-`{"execution": "client", "source": "schema_only", "node_id", "tool_calls": [...], "messages": [...]}`:
-`tool_calls` are the pending calls (OpenAI format), `messages` what the caller
-adds to its history before its own `{"role": "tool", "tool_call_id", "content"}`
-results: every assistant turn of this run that called tools (OpenAI format)
-followed by the results of the calls the runtime executed. Both are empty when
-nothing is pending (the loop answered). To continue, run the graph again with
-that history ending in the tool results and no message; it reaches the llm
+`{"execution": "client", "source": "schema_only", "node_id", "tool_calls": [...], "messages": [...]}`.
+The caller executes the pending `tool_calls` and appends `messages` to its history
+before adding its own `{"role": "tool", "tool_call_id", "content"}` results.
+The messages preserve public assistant text, calls and executed results in order.
+Both lists are empty when the loop answered without pending calls.
+To continue, run the graph again with
+that history ending in the tool results and no message. It reaches the llm
 through the chat input's `history` (or a chat node) wired to its `chat` input
 (see `library/examples/handoff_continuation.json`). A graph where nothing takes
 the conversation is refused by `build()` (`HISTORY_NOT_CONNECTED`).
 Tool hooks and `TOOL_CALL`/`TOOL_RESULT` events cover the executed calls; the
 pending ones appear only in the envelope (and its `TOOL_CALL` event).
 
-Not supported with schema-only tools: Skills (`SKILLS_TOOL_CONFLICT`: the
-`skills_load` exchange is private and cannot be returned in `messages`), task
-subagents and coordination participants.
+[Skills](skills.md#observer-privacy-and-stale-history) can share an llm with
+caller-run tools and MCP. The private `skills_load` call and result stay out
+of the continuation, even if the model asked for a client tool in that turn.
+On a new invocation the model can load the currently enabled Skills again.
+Task subagents and coordination participants still exclude caller-run tools.
 
 ## Canonical output
 
